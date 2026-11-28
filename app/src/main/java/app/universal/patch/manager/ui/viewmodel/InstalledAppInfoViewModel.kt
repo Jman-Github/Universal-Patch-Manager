@@ -86,6 +86,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -139,6 +140,7 @@ class InstalledAppInfoViewModel(
     private var externalInstallFinalizationJob: Job? = null
     private var externalInstallTimeoutJob: Job? = null
     private var internalInstallTimeoutJob: Job? = null
+    private var installPreparationJob: Job? = null
     private var externalInstallBaseline: Pair<Long?, Long?>? = null
     private var externalInstallStartTime: Long? = null
     private var externalPackageWasPresentAtStart: Boolean = false
@@ -238,6 +240,7 @@ class InstalledAppInfoViewModel(
         ) {
             return
         }
+        installPreparationJob?.cancel()
         finalizePendingExternalMount(installed = false)
         pendingExternalInstall?.let(installerManager::cleanup)
         pendingExternalInstall = null
@@ -699,6 +702,7 @@ class InstalledAppInfoViewModel(
     }
 
     fun installSavedApp(token: InstallerManager.Token? = null) = viewModelScope.launch {
+        if (isInstalling || installPreparationJob != null) return@launch
         val app = installedApp ?: return@launch
 
         val apk = savedApkFile(app)
@@ -706,52 +710,68 @@ class InstalledAppInfoViewModel(
             markInstallFailure(context.getString(R.string.saved_app_install_missing))
             return@launch
         }
-        pendingInstallToken = token
+        isInstalling = true
+        val targetPackage: String
+        val sourceLabel: String?
+        installPreparationJob = currentCoroutineContext()[Job]
+        val (plan, signatureMismatch) = try {
+            pendingInstallToken = token
 
-        finalizePendingExternalMount(installed = false)
-        awaitPendingExternalMountFinalization()
-        pendingExternalInstall?.let(installerManager::cleanup)
-        pendingExternalInstall = null
-        externalInstallTimeoutJob?.cancel()
-        externalInstallBaseline = null
-        externalInstallStartTime = null
-        val targetPackage = resolveDevicePackageName(app, apk)
-        val sourceLabel = appLabel ?: pm.getArchiveLabel(apk)
-        val allowMount = app.supportsRootMount(targetPackage)
-        val plan = if (token != null) {
-            installerManager.resolvePlanForToken(
-                token = token,
-                target = InstallerManager.InstallTarget.SAVED_APP,
-                sourceFile = apk,
-                expectedPackage = targetPackage,
-                sourceLabel = sourceLabel,
-                allowMount = allowMount
-            ) ?: run {
-                markInstallFailure(context.getString(R.string.install_app_fail, context.getString(R.string.installer_status_not_supported)))
-                return@launch
+            finalizePendingExternalMount(installed = false)
+            awaitPendingExternalMountFinalization()
+            pendingExternalInstall?.let(installerManager::cleanup)
+            pendingExternalInstall = null
+            externalInstallTimeoutJob?.cancel()
+            externalInstallBaseline = null
+            externalInstallStartTime = null
+            val label = appLabel
+            val (resolvedPackage, resolvedLabel) = withContext(Dispatchers.IO) {
+                resolveDevicePackageName(app, apk) to (label ?: pm.getArchiveLabel(apk))
             }
-        } else {
-            installerManager.resolvePlan(
-                InstallerManager.InstallTarget.SAVED_APP,
-                apk,
-                targetPackage,
-                sourceLabel,
-                allowMount = allowMount
-            )
+            targetPackage = resolvedPackage
+            sourceLabel = resolvedLabel
+            val allowMount = app.supportsRootMount(targetPackage)
+            val resolvedPlan = if (token != null) {
+                installerManager.resolvePlanForToken(
+                    token = token,
+                    target = InstallerManager.InstallTarget.SAVED_APP,
+                    sourceFile = apk,
+                    expectedPackage = targetPackage,
+                    sourceLabel = sourceLabel,
+                    allowMount = allowMount
+                ) ?: run {
+                    markInstallFailure(context.getString(R.string.install_app_fail, context.getString(R.string.installer_status_not_supported)))
+                    return@launch
+                }
+            } else {
+                installerManager.resolvePlan(
+                    InstallerManager.InstallTarget.SAVED_APP,
+                    apk,
+                    targetPackage,
+                    sourceLabel,
+                    allowMount = allowMount
+                )
+            }
+            val signatureMismatch = resolvedPlan !is InstallerManager.InstallPlan.Mount &&
+                isInstalledOnDevice &&
+                installerManager.inspectPreparedPlan(resolvedPlan) { hasSignatureMismatch(targetPackage, apk) }
+            resolvedPlan to signatureMismatch
+        } catch (cancelled: CancellationException) {
+            isInstalling = false
+            throw cancelled
+        } catch (error: Exception) {
+            markInstallFailure(context.getString(R.string.install_app_fail, error.simpleMessage()))
+            return@launch
+        } finally {
+            installPreparationJob = null
         }
-        if (plan !is InstallerManager.InstallPlan.Mount &&
-            isInstalledOnDevice &&
-            hasSignatureMismatch(targetPackage, apk)
-        ) {
+        if (signatureMismatch) {
+            if (plan is InstallerManager.InstallPlan.External) installerManager.cleanup(plan)
             showSignatureMismatchPrompt(targetPackage)
             return@launch
         }
-        isInstalling = true
         deferInstallProgressToasts = plan is InstallerManager.InstallPlan.Internal
         startInstallProgressToasts(mounting = plan is InstallerManager.InstallPlan.Mount)
-        if (plan is InstallerManager.InstallPlan.External) {
-            runCatching { apk.copyTo(plan.sharedFile, overwrite = true) }
-        }
         when (plan) {
             is InstallerManager.InstallPlan.Internal -> {
                 if (!pm.requestInstallPackagesPermission()) {
@@ -767,13 +787,14 @@ class InstalledAppInfoViewModel(
                     isInstalling = false
                     return@launch
                 } catch (_: SessionDeadException) {
-                    val fallbackPlan = installerManager.createSystemFallbackPlan(
-                        target = InstallerManager.InstallTarget.SAVED_APP,
-                        sourceFile = apk,
-                        expectedPackage = targetPackage,
-                        sourceLabel = sourceLabel
-                    )
-                    launchExternalInstaller(fallbackPlan)
+                    launchExternalInstaller {
+                        installerManager.createSystemFallbackPlan(
+                            target = InstallerManager.InstallTarget.SAVED_APP,
+                            sourceFile = apk,
+                            expectedPackage = targetPackage,
+                            sourceLabel = sourceLabel
+                        )
+                    }
                     return@launch
                 }
                 when (result) {
@@ -927,26 +948,51 @@ class InstalledAppInfoViewModel(
                 }
             }
 
-            is InstallerManager.InstallPlan.External -> launchExternalInstaller(plan)
+            is InstallerManager.InstallPlan.External -> launchExternalInstaller { plan }
         }
     }
 
-    private suspend fun launchExternalInstaller(plan: InstallerManager.InstallPlan.External) {
-        finalizePendingExternalMount(installed = false)
-        awaitPendingExternalMountFinalization()
-        pendingExternalInstall?.let(installerManager::cleanup)
-        externalInstallTimeoutJob?.cancel()
-        internalInstallTimeoutJob?.cancel()
+    private suspend fun launchExternalInstaller(preparePlan: suspend () -> InstallerManager.InstallPlan.External) {
+        val plan: InstallerManager.InstallPlan.External
+        installPreparationJob = currentCoroutineContext()[Job]
+        val (baselineInfo, installedSignature, archiveSignature) = try {
+            plan = preparePlan()
+            try {
+                finalizePendingExternalMount(installed = false)
+                awaitPendingExternalMountFinalization()
+            } catch (error: Exception) {
+                installerManager.cleanup(plan)
+                throw error
+            }
+            pendingExternalInstall?.let(installerManager::cleanup)
+            pendingExternalInstall = null
+            externalInstallTimeoutJob?.cancel()
+            internalInstallTimeoutJob?.cancel()
 
+            installerManager.inspectPreparedPlan(plan) {
+                Triple(
+                    pm.getPackageInfo(plan.expectedPackage),
+                    readInstalledSignatureBytes(plan.expectedPackage),
+                    readArchiveSignatureBytes(plan.sharedFile)
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            isInstalling = false
+            throw cancelled
+        } catch (error: Exception) {
+            markInstallFailure(context.getString(R.string.install_app_fail, error.simpleMessage()))
+            return
+        } finally {
+            installPreparationJob = null
+        }
         pendingExternalInstall = plan
         externalInstallStartTime = System.currentTimeMillis()
-        val baselineInfo = pm.getPackageInfo(plan.expectedPackage)
         externalPackageWasPresentAtStart = baselineInfo != null
         externalInstallBaseline = baselineInfo?.let { info ->
             pm.getVersionCode(info) to info.lastUpdateTime
         }
-        baselineInstallSignature = readInstalledSignatureBytes(plan.expectedPackage)
-        expectedInstallSignature = readArchiveSignatureBytes(plan.sharedFile)
+        baselineInstallSignature = installedSignature
+        expectedInstallSignature = archiveSignature
         // Ensure the staged APK still exists; if not, fail fast.
         if (!plan.sharedFile.exists()) {
             installerManager.cleanup(plan)

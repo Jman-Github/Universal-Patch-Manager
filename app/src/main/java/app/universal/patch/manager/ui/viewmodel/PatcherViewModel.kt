@@ -725,8 +725,9 @@ class PatcherViewModel(
     }
         private set
 
-    var isInstalling by mutableStateOf(ongoingPmSession)
-        private set
+    private var installInProgress by mutableStateOf(ongoingPmSession)
+    private var installPreparationJob by mutableStateOf<Job?>(null)
+    val isInstalling: Boolean get() = installInProgress || installPreparationJob != null
     private var autoInstallTriggered: Boolean by savedStateHandle.saveableVar { false }
     private var signatureWorkflowJob: Job? = null
     private val mutableSignatureWorkflowProgress = MutableStateFlow(SignatureMetadataWorkflowProgress())
@@ -747,7 +748,7 @@ class PatcherViewModel(
 
     private fun updateInstallingState(value: Boolean) {
         ongoingPmSession = value
-        isInstalling = value
+        installInProgress = value
         if (!value) {
             externalInstallTimeoutJob?.cancel()
             externalInstallTimeoutJob = null
@@ -761,9 +762,7 @@ class PatcherViewModel(
             packageInstallerStatus = null
             expectedInstallSignature = null
             baselineInstallSignature = null
-            pendingSignatureMismatchPlan = null
-            pendingSignatureMismatchPackage = null
-            signatureMismatchPackage = null
+            dismissSignatureMismatchPrompt()
             stopUninstallProgressToasts()
             deferInstallProgressToasts = false
         } else {
@@ -782,10 +781,8 @@ class PatcherViewModel(
         app.toast(app.getString(R.string.patched_app_install_success))
     }
 
-    private fun handleUninstallFailure(message: String) {
-        pendingSignatureMismatchPlan = null
-        pendingSignatureMismatchPackage = null
-        signatureMismatchPackage = null
+    private suspend fun handleUninstallFailure(message: String) {
+        dismissSignatureMismatchPrompt()
         stopUninstallProgressToasts()
         showInstallFailure(message)
     }
@@ -1421,35 +1418,27 @@ class PatcherViewModel(
         recordInstallPlan(token, target, resolvedPackage, sourceLabel)
     }
 
-    private fun buildFallbackPrompt(message: String): FallbackInstallPrompt? {
+    private fun buildFallbackPrompt(
+        message: String,
+        target: InstallerManager.InstallTarget,
+        lastToken: InstallerManager.Token,
+        expectedPackage: String,
+        useMount: Boolean
+    ): FallbackInstallPrompt? {
         if (prefs.chooseInstallerPerInstall.getBlocking()) return null
-        val target = lastInstallTarget ?: return null
-        val lastToken = lastInstallToken ?: return null
         val primaryToken = installerManager.getPrimaryToken()
         if (!tokensEqual(primaryToken, lastToken)) return null
         val fallbackToken = installerManager.getFallbackToken()
-        if (fallbackToken == InstallerManager.Token.None) return null
-        if (!isInstallerTokenAllowed(fallbackToken)) return null
+        if (!installerTokenMatchesPatchMode(fallbackToken, useMount)) return null
         if (tokensEqual(primaryToken, fallbackToken)) return null
         val fallbackEntry = installerManager.describeEntry(fallbackToken, target) ?: return null
         if (!fallbackEntry.availability.available) return null
-        val expectedPackage = lastInstallExpectedPackage ?: packageName
         if (installerManager.baseInstallerToken(fallbackToken) ==
             InstallerManager.Token.AutoSaved && expectedPackage != packageName
         ) {
             return null
         }
-        val plan = installerManager.resolvePlanForToken(
-            token = fallbackToken,
-            target = target,
-            sourceFile = outputFile,
-            expectedPackage = expectedPackage,
-            sourceLabel = lastInstallSourceLabel,
-            allowMount = usingMountInstall && expectedPackage == packageName
-        ) ?: return null
-        if (plan is InstallerManager.InstallPlan.Internal && fallbackToken is InstallerManager.Token.Component) {
-            return null
-        }
+        if (!installerManager.canUseFallbackForFile(fallbackToken, outputFile)) return null
         return FallbackInstallPrompt(
             failureMessage = message,
             fallbackLabel = fallbackEntry.label,
@@ -1573,7 +1562,7 @@ class PatcherViewModel(
         cleanupFailedInstall()
     }
 
-    private fun showInstallFailure(
+    private suspend fun showInstallFailure(
         message: String,
         allowFallback: Boolean = true,
         attemptedInstallType: InstallType? = null
@@ -1591,13 +1580,57 @@ class PatcherViewModel(
                 .replace("Failed to install app:", "Failed to mount app:", ignoreCase = true)
                 .replace("for install", "for mount", ignoreCase = true)
         } else message
+        val target = lastInstallTarget
+        val lastToken = lastInstallToken
+        val fallbackPrompt = if (allowFallback && target != null && lastToken != null) {
+            val expectedPackage = lastInstallExpectedPackage
+            val useMount = usingMountInstall
+            val previousStatus = installStatus
+            val previousExternalPlan = pendingExternalInstall
+            val previousPreparation = installPreparationJob
+            val previousInstallJob = activeInstallJob
+            val wasInstalling = installInProgress
+            val prompt = try {
+                withContext(Dispatchers.IO) {
+                    buildFallbackPrompt(adjusted, target, lastToken, expectedPackage ?: packageName, useMount)
+                }
+            } catch (cancelled: CancellationException) {
+                // An error handler can be cancelled after its install's cancellation handler has been bypassed.
+                if (previousInstallJob != null &&
+                    currentCoroutineContext()[Job] === previousInstallJob &&
+                    activeInstallJob === previousInstallJob &&
+                    installStatus === previousStatus &&
+                    installInProgress
+                ) {
+                    installStatus = null
+                    installFailureMessage = null
+                    cleanupFailedInstall()
+                }
+                throw cancelled
+            }
+            // The install may finish, be cancelled, or be replaced during the lookup.
+            if (installStatus !== previousStatus ||
+                pendingExternalInstall !== previousExternalPlan ||
+                installPreparationJob !== previousPreparation ||
+                activeInstallJob !== previousInstallJob ||
+                installInProgress != wasInstalling ||
+                lastInstallTarget != target ||
+                lastInstallToken != lastToken ||
+                lastInstallExpectedPackage != expectedPackage ||
+                usingMountInstall != useMount
+            ) {
+                return
+            }
+            prompt
+        } else {
+            null
+        }
         if (failureInstallType == InstallType.MOUNT) {
             rootMountDiagnosticsContext = adjusted
         }
         if (failureInstallType != null) {
             lastInstallType = failureInstallType
         }
-        val fallbackPrompt = if (allowFallback) buildFallbackPrompt(adjusted) else null
         if (fallbackPrompt != null) {
             pendingInstallFailureMessage = adjusted
             installFailureMessage = null
@@ -1613,6 +1646,7 @@ class PatcherViewModel(
         packageName: String,
         plan: InstallerManager.InstallPlan
     ) {
+        dismissSignatureMismatchPrompt()
         stopInstallProgressToasts()
         if (isInstalling || installStatus != null) {
             updateInstallingState(false)
@@ -1881,11 +1915,14 @@ class PatcherViewModel(
         signature?.toByteArray()
     }.getOrNull()
 
-    private fun hasSignatureMismatch(packageName: String, file: File): Boolean {
-        if (!installerManager.apkSignatureChecksEnabled) return false
-        val installed = readInstalledSignatureBytes(packageName) ?: return false
-        val expected = readArchiveSignatureBytes(file) ?: return false
-        return !installed.contentEquals(expected)
+    private suspend fun hasSignatureMismatch(plan: InstallerManager.InstallPlan, packageName: String): Boolean {
+        if (plan is InstallerManager.InstallPlan.Mount) return false
+        return installerManager.inspectPreparedPlan(plan) {
+            if (!installerManager.apkSignatureChecksEnabled) return@inspectPreparedPlan false
+            val installed = readInstalledSignatureBytes(packageName) ?: return@inspectPreparedPlan false
+            val expected = readArchiveSignatureBytes(outputFile) ?: return@inspectPreparedPlan false
+            !installed.contentEquals(expected)
+        }
     }
     private fun tryMarkInstallIfPresent(packageName: String?): Boolean {
         if (packageName.isNullOrBlank()) return false
@@ -3061,6 +3098,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     override fun onCleared() {
         super.onCleared()
         app.unregisterReceiver(packageChangeReceiver)
+        dismissSignatureMismatchPrompt()
         val rootInstallerStillOpen =
             pendingExternalInstall?.token == InstallerManager.Token.PlayStore &&
                 pendingExternalMountSuspension != null
@@ -3104,15 +3142,18 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         val preparation = prePatchPreparationJob
         val startup = workerLaunchJob
         val injection = signatureWorkflowJob
+        val installerPreparation = installPreparationJob
         listOfNotNull(preparation, startup, injection).forEach {
             it.cancel(CancellationException("Patching stopped"))
         }
+        installerPreparation?.cancel(CancellationException("Left during install preparation"))
         clearPendingActivityInteractions()
         // Outlive the screen: startup may be completing a WorkManager submission.
         CoroutineScope(Dispatchers.Main.immediate).launch {
             preparation?.join()
             startup?.join()
             injection?.join()
+            installerPreparation?.join()
             val workId = patcherWorkerId?.uuid
             if (workId != null) {
                 workManager.cancelWorkById(workId)
@@ -3748,12 +3789,14 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                         return
                     } catch (error: SessionDeadException) {
                         Log.w(TAG, "PackageInstaller session died; using intent fallback", error)
-                        val fallbackPlan = installerManager.createSystemFallbackPlan(
-                            target = InstallerManager.InstallTarget.PATCHER,
-                            sourceFile = outputFile,
-                            expectedPackage = currentPackageInfo.packageName,
-                            sourceLabel = null
-                        )
+                        val fallbackPlan = prepareInstallPlan {
+                            installerManager.createSystemFallbackPlan(
+                                target = InstallerManager.InstallTarget.PATCHER,
+                                sourceFile = outputFile,
+                                expectedPackage = currentPackageInfo.packageName,
+                                sourceLabel = null
+                            )
+                        }
                         launchExternalInstaller(fallbackPlan)
                         return
                     }
@@ -3778,14 +3821,16 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                             if (installerManager.apkSignatureChecksEnabled &&
                                 installerManager.isSignatureMismatch(backendReason)
                             ) {
-                                val plan = installerManager.resolvePlan(
-                                    InstallerManager.InstallTarget.PATCHER,
-                                    outputFile,
-                                    currentPackageInfo.packageName,
-                                    null,
-                                    allowMount = usingMountInstall &&
-                                        currentPackageInfo.packageName == packageName
-                                )
+                                val plan = prepareInstallPlan {
+                                    installerManager.resolvePlan(
+                                        InstallerManager.InstallTarget.PATCHER,
+                                        outputFile,
+                                        currentPackageInfo.packageName,
+                                        null,
+                                        allowMount = usingMountInstall &&
+                                            currentPackageInfo.packageName == packageName
+                                    )
+                                }
                                 showSignatureMismatchPrompt(currentPackageInfo.packageName, plan)
                                 return
                             }
@@ -4237,7 +4282,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         automatic: Boolean = false
     ) {
         Log.d(TAG, "executeInstallPlan(plan=${plan::class.java.simpleName})")
-        restorePendingExternalMount()
+        if (plan !is InstallerManager.InstallPlan.External) restorePendingExternalMount()
         recordInstallPlan(plan, lastInstallExpectedPackage ?: packageName, lastInstallSourceLabel)
         when (plan) {
             is InstallerManager.InstallPlan.Internal -> {
@@ -4298,20 +4343,37 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     }
 
     private suspend fun launchExternalInstaller(plan: InstallerManager.InstallPlan.External) {
-        restorePendingExternalMount()
+        if (leavingScreen) {
+            installerManager.cleanup(plan)
+            throw CancellationException("Left during install preparation")
+        }
+        val (baselineInfo, installedSignature, archiveSignature) = prepareInstallPlan {
+            try {
+                restorePendingExternalMount()
+            } catch (error: Exception) {
+                installerManager.cleanup(plan)
+                throw error
+            }
+            installerManager.inspectPreparedPlan(plan) {
+                Triple(
+                    pm.getPackageInfo(plan.expectedPackage),
+                    readInstalledSignatureBytes(plan.expectedPackage),
+                    readArchiveSignatureBytes(plan.sharedFile)
+                )
+            }
+        }
         pendingExternalInstall?.let { installerManager.cleanup(it) }
         externalInstallTimeoutJob?.cancel()
         externalInstallTimeoutJob = null
 
         pendingExternalInstall = plan
         externalInstallStartTime = System.currentTimeMillis()
-        val baselineInfo = pm.getPackageInfo(plan.expectedPackage)
         externalPackageWasPresentAtStart = baselineInfo != null
         externalInstallBaseline = baselineInfo?.let { info ->
             pm.getVersionCode(info) to info.lastUpdateTime
         }
-        baselineInstallSignature = readInstalledSignatureBytes(plan.expectedPackage)
-        expectedInstallSignature = readArchiveSignatureBytes(plan.sharedFile)
+        baselineInstallSignature = installedSignature
+        expectedInstallSignature = archiveSignature
         internalInstallBaseline = null
         pendingExternalMountSuspension =
             if (plan.token == InstallerManager.Token.PlayStore) {
@@ -4535,6 +4597,10 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
 
     fun cancelInstall() {
         if (!isInstalling) return
+        installPreparationJob?.let {
+            it.cancel(CancellationException("Installation cancelled"))
+            return
+        }
         if (
             pendingExternalInstall?.token == InstallerManager.Token.PlayStore &&
             pendingExternalMountSuspension != null
@@ -4569,8 +4635,18 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         }
     }
 
+    private suspend fun <T> prepareInstallPlan(build: suspend () -> T): T {
+        if (leavingScreen) throw CancellationException("Left during install preparation")
+        installPreparationJob = checkNotNull(currentCoroutineContext()[Job])
+        try {
+            return build()
+        } finally {
+            installPreparationJob = null
+        }
+    }
+
     override fun install() {
-        if (isInstalling) return
+        if (leavingScreen || isInstalling) return
         rootMountDiagnosticsContext = null
         if (usingMountInstall) {
             installWithToken(InstallerManager.Token.AutoSaved)
@@ -4592,19 +4668,22 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         }
         viewModelScope.launch {
             runCatching {
-                val expectedPackage = pm.getPackageInfo(outputFile)?.packageName ?: packageName
-                Log.d(TAG, "install() requested, expected=$expectedPackage, outputExists=${outputFile.exists()}")
-                val plan = installerManager.resolvePlan(
-                    InstallerManager.InstallTarget.PATCHER,
-                    outputFile,
-                    expectedPackage,
-                    null,
-                    allowMount = usingMountInstall && expectedPackage == packageName
-                )
+                val (expectedPackage, plan, signatureMismatch) = prepareInstallPlan {
+                    val expectedPackage = withContext(Dispatchers.IO) {
+                        pm.getPackageInfo(outputFile)?.packageName ?: packageName
+                    }
+                    Log.d(TAG, "install() requested, expected=$expectedPackage, outputExists=${outputFile.exists()}")
+                    val plan = installerManager.resolvePlan(
+                        InstallerManager.InstallTarget.PATCHER,
+                        outputFile,
+                        expectedPackage,
+                        null,
+                        allowMount = usingMountInstall && expectedPackage == packageName
+                    )
+                    Triple(expectedPackage, plan, hasSignatureMismatch(plan, expectedPackage))
+                }
                 Log.d(TAG, "install() resolved plan=${plan::class.java.simpleName}")
-                if (plan !is InstallerManager.InstallPlan.Mount &&
-                    hasSignatureMismatch(expectedPackage, outputFile)
-                ) {
+                if (signatureMismatch) {
                     showSignatureMismatchPrompt(expectedPackage, plan)
                     return@runCatching
                 }
@@ -4788,6 +4867,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     }
 
     fun installWithSelectedToken(token: InstallerManager.Token) {
+        if (leavingScreen || isInstalling) return
         val crossModeMountRequested =
             installerManager.baseInstallerToken(token) == InstallerManager.Token.AutoSaved &&
                 !usingMountInstall
@@ -4799,16 +4879,17 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             )
             return
         }
-        if (isInstalling) return
         viewModelScope.launch {
-            supportsRootMountModeOverride = withContext(Dispatchers.IO) {
-                try {
-                    canSelectRootMountForPatchedOutput()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    Log.w(TAG, "Failed to validate Rooted Mount compatibility", error)
-                    false
+            supportsRootMountModeOverride = prepareInstallPlan {
+                withContext(Dispatchers.IO) {
+                    try {
+                        canSelectRootMountForPatchedOutput()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Failed to validate Rooted Mount compatibility", error)
+                        false
+                    }
                 }
             }
             installWithTokenInternal(
@@ -4824,7 +4905,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         automatic: Boolean,
         allowModeOverride: Boolean
     ) {
-        if (isInstalling) return
+        if (leavingScreen || isInstalling) return
         rootMountDiagnosticsContext = null
         val requestedMount =
             installerManager.baseInstallerToken(token) == InstallerManager.Token.AutoSaved
@@ -4835,32 +4916,37 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             isInstallerTokenAllowed(token)
         }
         if (!tokenAllowed) {
-            showInstallFailure(
-                app.getString(R.string.installer_patch_mode_mismatch),
-                allowFallback = false,
-                attemptedInstallType = attemptedInstallType
-            )
+            viewModelScope.launch {
+                showInstallFailure(
+                    app.getString(R.string.installer_patch_mode_mismatch),
+                    allowFallback = false,
+                    attemptedInstallType = attemptedInstallType
+                )
+            }
             return
         }
         viewModelScope.launch {
             runCatching {
-                val expectedPackage = pm.getPackageInfo(outputFile)?.packageName ?: packageName
-                check(!requestedMount || expectedPackage == packageName) {
-                    app.getString(R.string.root_mount_renamed_package_not_supported)
+                val (expectedPackage, plan, signatureMismatch) = prepareInstallPlan {
+                    val expectedPackage = withContext(Dispatchers.IO) {
+                        pm.getPackageInfo(outputFile)?.packageName ?: packageName
+                    }
+                    check(!requestedMount || expectedPackage == packageName) {
+                        app.getString(R.string.root_mount_renamed_package_not_supported)
+                    }
+                    Log.d(TAG, "installWithToken() requested, token=$token, expected=$expectedPackage, outputExists=${outputFile.exists()}")
+                    val plan = installerManager.resolvePlanForToken(
+                        token = token,
+                        target = InstallerManager.InstallTarget.PATCHER,
+                        sourceFile = outputFile,
+                        expectedPackage = expectedPackage,
+                        sourceLabel = null,
+                        allowMount = requestedMount && expectedPackage == packageName
+                    ) ?: throw IllegalStateException("Selected installer is unavailable")
+                    Triple(expectedPackage, plan, hasSignatureMismatch(plan, expectedPackage))
                 }
-                Log.d(TAG, "installWithToken() requested, token=$token, expected=$expectedPackage, outputExists=${outputFile.exists()}")
-                val plan = installerManager.resolvePlanForToken(
-                    token = token,
-                    target = InstallerManager.InstallTarget.PATCHER,
-                    sourceFile = outputFile,
-                    expectedPackage = expectedPackage,
-                    sourceLabel = null,
-                    allowMount = requestedMount && expectedPackage == packageName
-                ) ?: throw IllegalStateException("Selected installer is unavailable")
                 Log.d(TAG, "installWithToken() resolved plan=${plan::class.java.simpleName}")
-                if (plan !is InstallerManager.InstallPlan.Mount &&
-                    hasSignatureMismatch(expectedPackage, outputFile)
-                ) {
+                if (signatureMismatch) {
                     if (!tryAutoUninstallSignatureConflict(
                             expectedPackage,
                             plan,
@@ -4895,8 +4981,8 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         plan: InstallerManager.InstallPlan? = null,
         automatic: Boolean = false
     ): Boolean {
-        if (!automatic || !prefs.autoUninstallWithShizuku.get()) return false
         if (plan != null && plan !is InstallerManager.InstallPlan.Shizuku) return false
+        if (!automatic || !prefs.autoUninstallWithShizuku.get()) return false
         if (!installerManager.shizukuStatus(InstallerManager.InstallTarget.PATCHER).availability.available) {
             return false
         }
@@ -4929,16 +5015,29 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     }
 
     override fun reinstall() {
-        if (isInstalling) return
+        if (leavingScreen || isInstalling) return
         viewModelScope.launch {
-            val expectedPackage = pm.getPackageInfo(outputFile)?.packageName ?: packageName
-            val plan = installerManager.resolvePlan(
-                InstallerManager.InstallTarget.PATCHER,
-                outputFile,
-                expectedPackage,
-                null,
-                    allowMount = usingMountInstall && expectedPackage == packageName
-            )
+            val (expectedPackage, plan) = try {
+                prepareInstallPlan {
+                    val expectedPackage = withContext(Dispatchers.IO) {
+                        pm.getPackageInfo(outputFile)?.packageName ?: packageName
+                    }
+                    val plan = installerManager.resolvePlan(
+                        InstallerManager.InstallTarget.PATCHER,
+                        outputFile,
+                        expectedPackage,
+                        null,
+                        allowMount = usingMountInstall && expectedPackage == packageName
+                    )
+                    expectedPackage to plan
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(tag, "Failed to prepare reinstall", error)
+                app.toast(app.getString(R.string.reinstall_app_fail, error.simpleMessage()))
+                return@launch
+            }
             recordInstallPlan(plan, expectedPackage, null)
             when (plan) {
                 is InstallerManager.InstallPlan.Internal -> {
@@ -5000,12 +5099,14 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     }
 
     fun dismissSignatureMismatchPrompt() {
+        (pendingSignatureMismatchPlan as? InstallerManager.InstallPlan.External)?.let(installerManager::cleanup)
         signatureMismatchPackage = null
         pendingSignatureMismatchPlan = null
         pendingSignatureMismatchPackage = null
     }
 
     fun confirmSignatureMismatchInstall() {
+        if (leavingScreen) return
         val targetPackage = pendingSignatureMismatchPackage ?: return
         val plan = pendingSignatureMismatchPlan ?: return
         signatureMismatchPackage = null
@@ -5016,6 +5117,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         startUninstallProgressToasts()
         viewModelScope.launch {
             var suspendedMount: RootMountSuspension? = null
+            var uninstallSucceeded = false
             try {
                 if (plan is InstallerManager.InstallPlan.RootPlayStore) {
                     suspendedMount = suspendRootMountForPackageInstall(
@@ -5058,6 +5160,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                         suspendedMount = null
                         stopUninstallProgressToasts()
                         recordInstallPlan(plan, targetPackage, null)
+                        uninstallSucceeded = true
                         if (plan is InstallerManager.InstallPlan.RootPlayStore) {
                             performRootPlayStoreInstall(retryMountSuspension)
                         } else {
@@ -5077,6 +5180,10 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 handleUninstallFailure(
                     app.getString(R.string.uninstall_app_fail, error.simpleMessage().orEmpty())
                 )
+            } finally {
+                if (!uninstallSucceeded && plan is InstallerManager.InstallPlan.External) {
+                    installerManager.cleanup(plan)
+                }
             }
         }
     }
@@ -5141,27 +5248,38 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     }
 
     fun confirmFallbackInstallPrompt() {
+        if (leavingScreen || isInstalling) return
         val prompt = fallbackInstallPrompt ?: return
         val expectedPackage = lastInstallExpectedPackage ?: packageName
-        val plan = installerManager.resolvePlanForToken(
-            token = prompt.fallbackToken,
-            target = prompt.target,
-            sourceFile = outputFile,
-            expectedPackage = expectedPackage,
-            sourceLabel = lastInstallSourceLabel,
-            allowMount = usingMountInstall && expectedPackage == packageName
-        )
+        val sourceLabel = lastInstallSourceLabel
         fallbackInstallPrompt = null
         pendingInstallFailureMessage = null
         installFailureMessage = null
         installStatus = null
-        if (plan == null) {
-            val message = app.getString(R.string.installer_hint_generic)
-            applyInstallFailure(message)
-            return
-        }
-        recordInstallPlan(plan, expectedPackage, lastInstallSourceLabel)
         viewModelScope.launch {
+            val plan = try {
+                prepareInstallPlan {
+                    installerManager.resolvePlanForToken(
+                        token = prompt.fallbackToken,
+                        target = prompt.target,
+                        sourceFile = outputFile,
+                        expectedPackage = expectedPackage,
+                        sourceLabel = sourceLabel,
+                        allowMount = usingMountInstall && expectedPackage == packageName
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(TAG, "Failed to prepare fallback installer", error)
+                applyInstallFailure(app.getString(R.string.install_app_fail, error.simpleMessage()))
+                return@launch
+            }
+            if (plan == null) {
+                applyInstallFailure(app.getString(R.string.installer_hint_generic))
+                return@launch
+            }
+            recordInstallPlan(plan, expectedPackage, sourceLabel)
             executeInstallPlan(plan)
         }
     }
