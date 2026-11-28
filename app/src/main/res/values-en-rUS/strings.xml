@@ -2820,5 +2820,8 @@ Details: %2$s</string>
     <string name="patch_selection_expand_categories_title">Expand custom sections</string>
     <string name="patch_selection_expand_categories_description">Open patch selection with bundle categories expanded instead of collapsed. Changing this resets the categories you opened or closed yourself.</string>
     <string name="patch_selection_categories_keywords">categories collapsed expanded</string>
-    <string name="patch_section_selected_count">%1$d selected</string>
+    <string name="patch_section_selected_count">%1$d of %2$d patches selected</string>
+    <string name="patch_section_select_all">All</string>
+    <string name="patch_selection_action_select_section">select section “%1$s”</string>
+    <string name="patch_selection_action_deselect_section">deselect section “%1$s”</string>
 </resources>

@@ -431,20 +431,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
         if (effectiveLockState(bundle, patch) != PatchLockState.NONE) return@launch
         hasModifiedSelection = true
 
-        // Materialize required patches before toggling so removing the last optional patch
-        // cannot also remove patches that the UI shows as locked on.
-        // Start from exactly the states displayed by isSelected, including defaults for
-        // bundles whose default selection has not loaded yet. Only this identity changes.
-        val displayedSelection = customPatchSelection ?: currentBundles.associate { scoped ->
-            scoped.uid to scoped.patchSequence(allowIncompatiblePatches)
-                .filter { isSelected(scoped.uid, it) }
-                .map(PatchInfo::name)
-                .toPersistentSet()
-        }.toPersistentMap()
-        val baseSelection = displayedSelection
-            .toPatchSelection()
-            .applyCurrentAvailability()
-            .toPersistentPatchSelection()
+        val baseSelection = displayedSelection()
         val currentPatches = baseSelection[bundle] ?: persistentSetOf()
         val isSelected = patch.name in currentPatches
         if (!isSelected) {
@@ -472,6 +459,75 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
             return@launch
         }
 
+        customPatchSelection = nextSelection
+            .toPatchSelection()
+            .applyCurrentAvailability()
+            .toPersistentPatchSelection()
+    }
+
+    /**
+     * Materializes required patches before a change so removing the last optional patch cannot
+     * also remove patches that the UI shows as locked on. Starts from exactly the states
+     * isSelected displays, including defaults for bundles whose default selection hasn't loaded.
+     */
+    private fun displayedSelection(): PersistentPatchSelection {
+        val displayed = customPatchSelection ?: currentBundles.associate { scoped ->
+            scoped.uid to scoped.patchSequence(allowIncompatiblePatches)
+                .filter { isSelected(scoped.uid, it) }
+                .map(PatchInfo::name)
+                .toPersistentSet()
+        }.toPersistentMap()
+        return displayed
+            .toPatchSelection()
+            .applyCurrentAvailability()
+            .toPersistentPatchSelection()
+    }
+
+    /**
+     * Selects or deselects [patches] of one bundle together, as a section's "All" toggle does.
+     * Locked patches keep their state, and [sectionTitle] names the change in undo history.
+     */
+    fun setPatchesSelected(
+        bundle: Int,
+        patches: List<PatchInfo>,
+        selected: Boolean,
+        sectionTitle: String
+    ) = viewModelScope.launch {
+        val changeable = patches
+            .filter { effectiveLockState(bundle, it) == PatchLockState.NONE }
+            .map(PatchInfo::name)
+        if (changeable.isEmpty()) return@launch
+
+        val baseSelection = displayedSelection()
+        val currentPatches = baseSelection[bundle] ?: persistentSetOf()
+        val newPatches = if (selected) currentPatches.addAll(changeable) else currentPatches.removeAll(changeable)
+        if (newPatches == currentPatches) return@launch
+        if (selected) {
+            val targetType = currentBundles.firstOrNull { it.uid == bundle }?.bundleType
+            if (!canMixBundleType(baseSelection, targetType)) {
+                notifyMixedPatchBundles()
+                return@launch
+            }
+        }
+
+        val nextSelection = if (newPatches.isEmpty()) {
+            baseSelection.remove(bundle)
+        } else {
+            baseSelection.put(bundle, newPatches)
+        }
+        if (selected && hasMixedRevancedPatcherVersions(nextSelection)) {
+            notifyMixedRevancedPatcherVersions()
+            return@launch
+        }
+
+        recordSnapshot(
+            actionLabel(
+                if (selected) R.string.patch_selection_action_select_section
+                else R.string.patch_selection_action_deselect_section,
+                sectionTitle
+            )
+        )
+        hasModifiedSelection = true
         customPatchSelection = nextSelection
             .toPatchSelection()
             .applyCurrentAvailability()

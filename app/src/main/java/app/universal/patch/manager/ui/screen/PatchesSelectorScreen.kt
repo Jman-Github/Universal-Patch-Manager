@@ -148,6 +148,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.net.Uri
+import android.view.HapticFeedbackConstants
 import android.os.Build
 import java.util.Locale
 import kotlin.math.max
@@ -193,6 +194,7 @@ import app.universal.patch.manager.util.PatchSelection
 import app.universal.patch.manager.util.isScrollingUp
 import app.universal.patch.manager.util.openUrl
 import app.universal.patch.manager.util.toast
+import app.universal.patch.manager.util.withHapticFeedback
 import kotlinx.coroutines.flow.collectLatest
 import app.universal.patch.manager.util.transparentListItemColors
 import kotlinx.coroutines.launch
@@ -1196,15 +1198,30 @@ fun PatchesSelectorScreen(
                 (sectionKey in sectionOverrides) != defaultExpanded
             }
             item(key = "section:$uid:$id", contentType = 0) {
-                // Matches the rows: incompatible patches count only when they can be selected.
-                val selectedCount = compatibleRows.count { viewModel.isSelected(uid, it) } +
-                    if (viewModel.allowIncompatiblePatches) {
-                        incompatibleRows.count { viewModel.isSelected(uid, it) }
-                    } else 0
+                val title = categoryTitle ?: pluralStringResource(quantityRes, count)
+                // Counted like the bundle tab's total: patches that can be selected at all, so
+                // incompatible ones only when allowed, and never ones locked off.
+                val selectableRows = (
+                    if (viewModel.allowIncompatiblePatches) compatibleRows + incompatibleRows
+                    else compatibleRows
+                ).filter { viewModel.lockState(uid, it) != PatchLockState.LOCKED_OFF }
+                val selectedCount = selectableRows.count { viewModel.isSelected(uid, it) }
+                val canChange = selectableRows.any { viewModel.lockState(uid, it) == PatchLockState.NONE }
                 PatchSectionHeader(
-                    title = categoryTitle ?: pluralStringResource(quantityRes, count),
-                    patchCount = count,
+                    title = title,
                     selectedCount = selectedCount,
+                    totalCount = selectableRows.size,
+                    allSelected = selectableRows.isNotEmpty() && selectedCount == selectableRows.size,
+                    onAllSelectedChange = if (!canChange) null else { select ->
+                        if (viewModel.selectionWarningEnabled) {
+                            showSelectionWarning = true
+                        } else {
+                            viewModel.setPatchesSelected(uid, selectableRows, select, title)
+                            if (collapseActionsOnSelection) {
+                                actionsExpanded = false
+                            }
+                        }
+                    },
                     expanded = expanded,
                     onToggle = {
                         if (searching) {
@@ -3148,8 +3165,10 @@ private enum class PatchSortSelectionMode {
 @Composable
 private fun PatchSectionHeader(
     title: String,
-    patchCount: Int,
     selectedCount: Int,
+    totalCount: Int,
+    allSelected: Boolean,
+    onAllSelectedChange: ((Boolean) -> Unit)?,
     expanded: Boolean,
     onToggle: () -> Unit,
     onHelpClick: (() -> Unit)?
@@ -3165,7 +3184,8 @@ private fun PatchSectionHeader(
                 .clickable(role = Role.Button, onClick = onToggle)
                 .semantics { stateDescription = state }
                 .heightIn(min = 48.dp)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                // The "All" chip's 48dp touch target already gives the row its height.
+                .padding(horizontal = 16.dp, vertical = if (onAllSelectedChange != null) 0.dp else 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -3183,15 +3203,12 @@ private fun PatchSectionHeader(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    pluralStringResource(R.plurals.patch_count, patchCount, patchCount),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1
-                )
+                if (totalCount > 0) {
+                    PatchSectionCount(selectedCount, totalCount)
+                }
             }
-            if (selectedCount > 0) {
-                PatchSectionSelectedBadge(selectedCount)
+            if (onAllSelectedChange != null) {
+                PatchSectionSelectAll(allSelected, onAllSelectedChange)
             }
             Icon(
                 if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
@@ -3211,25 +3228,45 @@ private fun PatchSectionHeader(
     }
 }
 
-/** How many patches in a section are selected, as a check and a number. */
+/** How many of a section's selectable patches are selected, as `selected/total`. */
 @Composable
-private fun PatchSectionSelectedBadge(selectedCount: Int) {
-    val description = stringResource(R.string.patch_section_selected_count, selectedCount)
+private fun PatchSectionCount(selectedCount: Int, totalCount: Int) {
+    val description = stringResource(R.string.patch_section_selected_count, selectedCount, totalCount)
     Surface(
         shape = RoundedCornerShape(50),
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        color = if (selectedCount > 0) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant
+        },
+        contentColor = if (selectedCount > 0) {
+            MaterialTheme.colorScheme.onSecondaryContainer
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
         modifier = Modifier.clearAndSetSemantics { contentDescription = description }
     ) {
-        Row(
+        Text(
+            "$selectedCount/$totalCount",
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(14.dp))
-            Text(selectedCount.toString(), style = MaterialTheme.typography.labelMedium)
-        }
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1
+        )
     }
+}
+
+/**
+ * The "All" toggle that selects or deselects every patch a section can change. It's the app's
+ * checked filter chip, so it reads as one control and shows a check while every patch is on.
+ */
+@Composable
+private fun PatchSectionSelectAll(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    val toggle = onCheckedChange.withHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+    CheckedFilterChip(
+        selected = checked,
+        onClick = { toggle(!checked) },
+        label = { Text(stringResource(R.string.patch_section_select_all)) }
+    )
 }
 
 @Composable

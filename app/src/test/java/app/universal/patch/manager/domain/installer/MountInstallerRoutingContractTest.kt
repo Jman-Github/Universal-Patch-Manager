@@ -411,6 +411,10 @@ class MountInstallerRoutingContractTest {
     fun `patcher and saved installs pass mount eligibility`() {
         val patcher = source("ui/viewmodel/PatcherViewModel.kt")
         val saved = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        // The fallback prompt only checks the installer's mode; the plan, with mount eligibility,
+        // is resolved once the prompt is accepted.
+        val fallbackAccept = patcher.substringAfter("fun confirmFallbackInstallPrompt()")
+            .substringBefore("fun dismissFallbackInstallPrompt()")
 
         assertTrue(
             Regex(
@@ -418,8 +422,9 @@ class MountInstallerRoutingContractTest {
                     """(expectedPackage|currentPackageInfo\.packageName)\s*==\s*packageName"""
             )
                 .findAll(patcher)
-                .count() >= 5
+                .count() >= 4
         )
+        assertTrue(fallbackAccept.contains("allowMount = usingMountInstall && expectedPackage == packageName"))
         assertTrue(saved.contains("val allowMount = app.supportsRootMount(targetPackage)"))
         assertTrue(saved.contains("allowMount = allowMount"))
     }
@@ -428,12 +433,13 @@ class MountInstallerRoutingContractTest {
     fun `root recovery states never offer the fallback installer`() {
         val patcher = source("ui/viewmodel/PatcherViewModel.kt")
         val patcherScreen = source("ui/screen/PatcherScreen.kt")
-        val failureHandler = patcher.substringAfter("private fun showInstallFailure(")
+        val failureHandler = patcher.substringAfter("private suspend fun showInstallFailure(")
             .substringBefore("private fun showSignatureMismatchPrompt(")
         val rootMount = patcher.substringAfter("private suspend fun performRootMount(")
             .substringBefore("fun confirmRootDowngrade()")
 
-        assertTrue(failureHandler.contains("if (allowFallback) buildFallbackPrompt(adjusted) else null"))
+        assertTrue(failureHandler.contains("val fallbackPrompt = if (allowFallback && target != null && lastToken != null)"))
+        assertTrue(failureHandler.contains("buildFallbackPrompt(adjusted, target, lastToken, expectedPackage ?: packageName, useMount)"))
         assertTrue(rootMount.contains("is RootMountResult.Busy ->"))
         assertTrue(rootMount.contains("R.string.root_mount_recovery_in_progress"))
         assertTrue(rootMount.contains("result.reason ?: \"Persisted phase: \""))
