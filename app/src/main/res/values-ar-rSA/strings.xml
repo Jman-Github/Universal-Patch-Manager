@@ -371,13 +371,7 @@
     <string name="patch_selection_version_tags_description">إظهار علامات الإصدار على التصحيحات في شاشة الاختيار</string>
     <string name="patch_selection_action_visibility_title">إخفاء أزرار إجراءات اختيار التصحيحات</string>
     <string name="patch_selection_action_visibility_description">اختر أزرار إجراءات اختيار التصحيحات التي سيتم عرضها</string>
-    <string name="patch_selection_action_visibility_reset">إظهار جميع أزرار الإجراءات</string>
-    <string name="patch_selection_action_order_reset">إعادة تعيين إلى الترتيب الافتراضي</string>
-    <string name="patch_bundle_action_order_reset">إعادة تعيين إلى الترتيب الافتراضي</string>
     <string name="patch_bundle_action_toggle_label">تمكين/تعطيل</string>
-    <string name="patch_bundle_action_visibility_reset">إظهار جميع أزرار الإجراءات</string>
-    <string name="saved_app_action_order_reset">إعادة تعيين إلى الترتيب الافتراضي</string>
-    <string name="saved_app_action_visibility_reset">إظهار جميع أزرار الإجراءات</string>
     <string name="patch_selection_confirm_deselect_bundle_title">إلغاء تحديد الحزمة؟</string>
     <string name="patch_selection_confirm_deselect_all_title">إلغاء تحديد جميع التصحيحات؟</string>
     <string name="patch_selection_confirm_deselect_all_message">هذا يمسح كل تصحيح محدد عبر جميع الحزم.</string>
@@ -483,7 +477,6 @@
     <string name="reset_to_default">إعادة تعيين إلى الافتراضي</string>
     <string name="patcher_auto_collapse_steps">طي خطوات المُعدِّل المكتملة تلقائيًا</string>
     <string name="patcher_auto_collapse_steps_description">طي كل عنصر واجهة تقدم المُعدِّل تلقائيًا بعد انتهاء جميع خطواته</string>
-    <string name="patcher_auto_expand_steps">توسيع الخطوات قيد التشغيل تلقائيًا</string>
     <string name="patcher_auto_expand_steps_description">توسيع عنصر واجهة تقدم المُعدِّل تلقائيًا عندما يبدأ في العمل</string>
     <string name="patcher_auto_expand_running_steps_exclusive">توسيع الفئة الرئيسية النشطة فقط تلقائيًا</string>
     <string name="patcher_auto_expand_running_steps_exclusive_description">عند تمكين التوسيع التلقائي، احتفظ فقط بفئة المُعدِّل الرئيسية قيد التشغيل الحالية موسعة ولا تقم بتوسيع الخطوات الفرعية تلقائيًا</string>
@@ -640,7 +633,6 @@
     <string name="split_installer_log_empty">لا توجد سجلات للمثبت بعد.</string>
     <string name="tools_keystore_creator_title">منشئ مخزن المفاتيح</string>
     <string name="tools_keystore_creator_description">إنشاء مخزن مفاتيح جديد باسم مستعار وكلمات مرور وتنسيق إخراج خاص بك.</string>
-    <string name="tools_keystore_creator_info">إنشاء مخزن مفاتيح توقيع جديد، ثم حفظه باستخدام وضع منتقي الملفات المحدد.</string>
     <string name="tools_keystore_creator_format_title">تنسيق مخزن المفاتيح</string>
     <string name="tools_keystore_creator_action">إنشاء مخزن مفاتيح</string>
     <string name="tools_keystore_creator_created">تم إنشاء مخزن المفاتيح.</string>
@@ -1127,7 +1119,6 @@
     <string name="manual_update_check_description">التحقق يدويًا من وجود تحديثات</string>
     <string name="patches_and_manager">حزم التصحيحات والمدير</string>
     <string name="update_on_metered_connections">التحديث على الاتصالات المحددة (المقننة)</string>
-    <string name="update_on_metered_connections_description">السماح بتحديثات التصحيحات والمدير عبر الشبكات المحددة (المقننة)</string>
     <string name="update_checking_manager">التحقق من وجود تحديثات عند التشغيل</string>
     <string name="manager_prereleases">استخدام الإصدارات الأولية</string>
     <string name="update_published">تم النشر %s</string>

@@ -435,7 +435,6 @@
     <string name="export_manager_settings_fail">매니저 설정을 내보낼 수 없습니다: %s</string>
     <string name="export_manager_settings_success">매니저 설정을 내보냈습니다</string>
     <string name="export_everything">모두 내보내기</string>
-    <string name="export_everything_description">패치 선택 목록, 패치 번들, 패치 프로필 그리고 관리자 설정을 단일 JSON 파일으로 내보냅니다 (키스토어는 포함되지 않음)</string>
     <string name="export_everything_fail">백업 파일을 내보낼 수 없습니다: %s</string>
     <string name="export_everything_success">백업 파일을 내보냈습니다</string>
     <string name="reset_patch_selection">패치 선택 목록 초기화</string>
@@ -488,21 +487,13 @@
     <string name="patch_profile_action_order_description">패치 프로필 작업 버튼의 레이아웃 순서를 선택하세요</string>
     <string name="patch_profile_action_visibility_title">패치 프로필 작업 버튼 숨기기</string>
     <string name="patch_profile_action_visibility_description">표시할 패치 프로필 작업 버튼을 선택하세요</string>
-    <string name="patch_profile_action_visibility_reset">모든 작업 버튼 숨기기</string>
-    <string name="patch_profile_action_order_reset">기본 순서로 초기화</string>
     <string name="patch_selection_version_tags_title">패치 버전 태그 표시</string>
     <string name="patch_selection_version_tags_description">패치 선택 화면에서 버전 태그를 표시합니다</string>
     <string name="patch_selection_action_visibility_title">패치 선택 동작 버튼 숨기기</string>
     <string name="patch_selection_action_visibility_description">표시될 패치 선택 액션 버튼을 선택하세요</string>
     <string name="patch_selection_action_visibility_forced_note">일부 작업은 다른 설정에 의해 강제로 숨겨집니다</string>
     <string name="patch_selection_action_forced_hidden_profiles_disabled">일반 설정에서 패치 프로필이 숨겨져 있으므로 강제로 숨겨집니다</string>
-    <string name="patch_selection_action_visibility_reset">모든 동작 버튼 표시</string>
-    <string name="patch_selection_action_order_reset">기본 순서로 초기화</string>
-    <string name="patch_bundle_action_order_reset">기본 순서로 초기화</string>
     <string name="patch_bundle_action_toggle_label">활성화/비활성화</string>
-    <string name="patch_bundle_action_visibility_reset">모든 동작 버튼 표시</string>
-    <string name="saved_app_action_order_reset">기본 순서로 초기화</string>
-    <string name="saved_app_action_visibility_reset">모든 동작 버튼 표시</string>
     <string name="patch_selection_confirm_deselect_bundle_title">번들 패치 선택 해제</string>
     <string name="patch_selection_confirm_deselect_bundle_message">\'%1$s\'에서 제공하는 모든 선택된 패치를 지웁니다.</string>
     <string name="patch_selection_confirm_deselect_all_title">모든 패치 선택 해제</string>
@@ -559,8 +550,6 @@
     <string name="downloader_import_url_hint">https://github.com/...</string>
     <string name="downloader_no_url_sources">추가된 URL 소스가 없습니다</string>
     <string name="downloader_source_auto_update">자동 업데이트</string>
-    <string name="downloader_source_latest">최신</string>
-    <string name="downloader_source_prerelease">사전 릴리즈</string>
     <string name="downloader_source_repo_url">리포지토리 URL</string>
     <string name="downloader_source_settings_title">%1$s 설정</string>
     <string name="downloader_source_delete_title">삭제</string>
@@ -638,7 +627,6 @@
     <string name="storage_ui_temporary_workspace">UI 임시 워크스페이스</string>
     <string name="storage_ui_temporary_workspace_description">활성 UI 흐름에 대해 보관되는 임시 파일</string>
     <string name="storage_other_internal_data">기타 외부 데이터</string>
-    <string name="storage_other_internal_data_description">다른 저장소 행에 나열되지 않은 개인 앱 데이터</string>
     <string name="storage_external_cache">외부 캐시</string>
     <string name="storage_external_cache_description">외부 앱 폴더에 저장된 캐시 파일</string>
     <string name="storage_external_files">외부 파일</string>
@@ -654,14 +642,12 @@
     <string name="storage_clear_area_dialog_title">%1$s를 지우시겠습니까?</string>
     <string name="storage_clear_area_warning_title">%1$s를 영구적으로 지우시겠습니까?</string>
     <string name="storage_area_cleared">%1$s이 지워짐: %2$s</string>
-    <string name="storage_manage_area">관리</string>
     <string name="storage_cache_cleared">캐시에서 %1$s이 지워짐</string>
     <string name="storage_cache_clear_failed">캐시를 지울 수 없음</string>
     <string name="storage_open_app_storage_settings">안드로이드 앱 저장소 설정 열기</string>
     <string name="storage_open_app_storage_settings_failed">안드로이드 앱 저장소 설정을 실행할 수 없음</string>
     <string name="storage_calculating">계산하는 중...</string>
     <string name="storage_empty">비어 있음</string>
-    <string name="storage_item_count">%1$d 개의 파일, %2$d 개의 폴더</string>
     <string name="storage_not_available">사용할 수 없음</string>
     <string name="system">시스템</string>
     <string name="light">밝은</string>
@@ -681,12 +667,10 @@
     <string name="morphe_bytecode_mode">Morphe 바이트 코드 처리 모드</string>
     <string name="morphe_bytecode_mode_description">패치 과정에서 Morphe 런타임이 바이트코드를 처리하는 방식을 제어합니다. Morphe 런타임에만 적용됩니다</string>
     <string name="morphe_bytecode_mode_fast">빠름 (권장)</string>
-    <string name="morphe_bytecode_mode_full">최대</string>
     <string name="reset_to_recommended">권장값으로 초기화</string>
     <string name="reset_to_default">기본값으로 초기화</string>
     <string name="patcher_auto_collapse_steps">완료된 패처 단계 자동 접기</string>
     <string name="patcher_auto_collapse_steps_description">모든 단계가 완료된 후에 각 패처 진행 위젯을 자동으로 접습니다</string>
-    <string name="patcher_auto_expand_steps">실행 중인 패처 단계 자동 펼치기</string>
     <string name="patcher_auto_expand_steps_description">패처 진행 위젯이 실행되기 시작하면 자동으로 펼칩니다</string>
     <string name="patcher_auto_expand_running_steps_exclusive">활성화된 메인 카테고리만 자동 펼치기</string>
     <string name="patcher_auto_expand_running_steps_exclusive_description">자동 펼치기가 활성화되면, 현재 실행 중인 메인 패처 카테고리만 펼쳐두고 하위 단계는 자동으로 펼치지 않습니다</string>
@@ -901,7 +885,6 @@
     <string name="split_installer_log_empty">아직 설치 프로그램 로그가 없습니다</string>
     <string name="tools_keystore_creator_title">키스토어 생성</string>
     <string name="tools_keystore_creator_description">사용자가 원하는 별칭, 암호 그리고 출력 형식으로 새 키 저장소를 생성할 수 있습니다</string>
-    <string name="tools_keystore_creator_info">새 서명이 사용된 키스토어를 생성한 다음에 선택한 파일 선택 모드를 사용하여 저장하세요</string>
     <string name="tools_keystore_creator_format_title">키스토어 형식</string>
     <string name="tools_keystore_creator_action">키스토어 생성</string>
     <string name="tools_keystore_creator_created">키스토어를 생성하였습니다</string>
@@ -1462,7 +1445,6 @@
     <string name="manual_update_check_description">수동으로 업데이트를 확인할 수 있습니다</string>
     <string name="patches_and_manager">패치 번들 및 매니저</string>
     <string name="update_on_metered_connections">모바일 네트워크에서 업데이트</string>
-    <string name="update_on_metered_connections_description">모바일 네트워크에서 패치 및 매니저 업데이트를 허용합니다</string>
     <string name="update_checking_manager">시작 시 업데이트 확인</string>
     <string name="manager_prereleases">개발자 버전 사용</string>
     <string name="update_published">%s 게시됨</string>
@@ -1637,8 +1619,6 @@
     <string name="export">내보내기</string>
     <string name="confirm">확인하기</string>
     <string name="patcher_runtime_plugins">패처 런타임</string>
-    <string name="patcher_runtime_import_url">런타임 소스 가져오기</string>
-    <string name="patcher_runtime_import_url_description">GitHub 리포지토리 또는 릴리스 APK URL에서 런타임 플러그인을 추가합니다</string>
     <string name="patcher_runtime_import_url_hint">https://github.com/...</string>
     <string name="patcher_runtime_import_failed">런타임 소스를 가져올 수 없습니다: %1$s</string>
     <string name="patcher_runtime_update_failed">런타임 소스를 업데이트할 수 없습니다: %1$s</string>
@@ -1661,7 +1641,6 @@
     <string name="patcher_runtime_uninstall_description">%1$s를 제거하시겠습니까?</string>
     <string name="patcher_runtime_uninstall_success">%1$s를 제거하였습니다</string>
     <string name="patcher_runtime_uninstall_failed">%1$s가 제거할 수 없습니다</string>
-    <string name="patcher_runtime_type_label">유형:</string>
     <string name="patcher_runtime_trust_dialog_title">신뢰</string>
     <string name="import_button">가져오기</string>
     <string name="use_latest_release">최신 버전 사용</string>

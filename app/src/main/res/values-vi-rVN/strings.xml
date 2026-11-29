@@ -241,8 +241,6 @@
     <string name="patch_selection_version_tags_description">Hiện nhãn phiên bản trên bản vá trong màn hình chọn</string>
     <string name="patch_selection_action_visibility_title">Ẩn nút thao tác chọn bản vá</string>
     <string name="patch_selection_action_visibility_description">Chọn các nút thao tác chọn bản vá sẽ hiển thị.</string>
-    <string name="patch_selection_action_visibility_reset">Hiện toàn bộ nút thao tác</string>
-    <string name="patch_selection_action_order_reset">Đặt lại về mặc định</string>
     <string name="patch_selection_confirm_deselect_bundle_title">Bỏ chọn gói?</string>
     <string name="patch_selection_confirm_deselect_all_title">Bỏ chọn tất cả bản vá?</string>
     <string name="patch_selection_confirm_deselect_all_message">Thao tác này sẽ bỏ chọn tất cả bản vá đã chọn từ mọi gói.</string>
@@ -302,7 +300,6 @@
     <string name="reset_to_recommended">Đặt lại</string>
     <string name="patcher_auto_collapse_steps">Tự thu gọn bước đã hoàn tất</string>
     <string name="patcher_auto_collapse_steps_description">Tự động thu gọn từng tiến trình vá sau khi chúng kết thúc.</string>
-    <string name="patcher_auto_expand_steps">Tự động mở rộng các bước đang chạy</string>
     <string name="patcher_auto_expand_steps_description">Tự động mở rộng bảng tiến trình của trình vá khi bắt đầu chạy.</string>
     <string name="patcher_saved_apps_title">Lưu ứng dụng đã vá</string>
     <string name="patch_bundle_rename">Đổi tên gói vá</string>
@@ -685,7 +682,6 @@ Chi tiết: %2$s</string>
     <string name="manual_update_check_description">Tự kiểm tra bản cập nhật</string>
     <string name="patches_and_manager">Gói vá &amp; Trình quản lý</string>
     <string name="update_on_metered_connections">Cập nhật qua dữ liệu di động</string>
-    <string name="update_on_metered_connections_description">Cho bản vá và trình quản lý cập nhật qua dữ liệu di động</string>
     <string name="update_checking_manager">Tự động kiểm tra cập nhật khi khởi động</string>
     <string name="manager_prereleases">Dùng bản phát hành trước</string>
     <string name="update_published">Đã phát hành %s</string>

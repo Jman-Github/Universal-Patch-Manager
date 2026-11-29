@@ -333,13 +333,7 @@
     <string name="patch_selection_version_tags_description">Mostra le etichette di versione sulle patch nella schermata di selezione</string>
     <string name="patch_selection_action_visibility_title">Nasconde i pulsanti azione della selezione patch</string>
     <string name="patch_selection_action_visibility_description">Scegli quali pulsanti di azione sono mostrati per la selezione delle patch</string>
-    <string name="patch_selection_action_visibility_reset">Mostra tutti i pulsanti di azione</string>
-    <string name="patch_selection_action_order_reset">Ripristina all\'ordine predefinito</string>
-    <string name="patch_bundle_action_order_reset">Ripristina all\'ordine predefinito</string>
     <string name="patch_bundle_action_toggle_label">Abilita/Disabilita</string>
-    <string name="patch_bundle_action_visibility_reset">Mostra tutti i pulsanti di azione</string>
-    <string name="saved_app_action_order_reset">Ripristina all\'ordine predefinito</string>
-    <string name="saved_app_action_visibility_reset">Mostra tutti i pulsanti di azione</string>
     <string name="patch_selection_confirm_deselect_bundle_title">Deselezioni il bundle?</string>
     <string name="patch_selection_confirm_deselect_all_title">Deselezionare tutte le patch?</string>
     <string name="patch_selection_confirm_deselect_all_message">Questo cancella ogni patch selezionata su tutti i bundle.</string>
@@ -370,8 +364,6 @@ I profili patch non subiscono modifiche.</string>
     <string name="downloader_auto_save_latest_only_title">Mantenere solo il plugin più recente</string>
     <string name="downloader_url_sources">Sorgenti URL</string>
     <string name="downloader_source_auto_update">Aggiornamento automatico</string>
-    <string name="downloader_source_latest">Più recente</string>
-    <string name="downloader_source_prerelease">Pre-release</string>
     <string name="downloader_source_repo_url">Url Del Repository</string>
     <string name="downloader_source_settings_title">Impostazioni %1$s</string>
     <string name="downloader_source_delete_title">Elimina</string>
@@ -420,7 +412,6 @@ I profili patch non subiscono modifiche.</string>
     <string name="storage_auto_clear_cache_run_now">Esegui pulizia</string>
     <string name="storage_clear_area_dialog_title">Cancellare %1$s?</string>
     <string name="storage_clear_area_warning_title">Cancellare %1$s permanentemente?</string>
-    <string name="storage_manage_area">Gestisci</string>
     <string name="storage_calculating">Calcolando...</string>
     <string name="storage_empty">Vuoto</string>
     <string name="system">Sistema</string>
@@ -433,12 +424,10 @@ I profili patch non subiscono modifiche.</string>
     <string name="skip_unneeded_split_apks">Salta APK divisi non necessari</string>
     <string name="skip_unneeded_split_apks_description">Salta i moduli APK divisi che non corrispondono a questo dispositivo (ad es. lingua o densità)</string>
     <string name="patcher_log_mode_default">Predefinito</string>
-    <string name="morphe_bytecode_mode_full">Pieno</string>
     <string name="reset_to_recommended">Ripristina a raccomandato</string>
     <string name="reset_to_default">Ripristina a predefinito</string>
     <string name="patcher_auto_collapse_steps">Collasso automatico dei passaggi del patcher quando completato</string>
     <string name="patcher_auto_collapse_steps_description">Comprime automaticamente ogni widget del progresso patcher dopo che tutti i suoi passaggi finiscono</string>
-    <string name="patcher_auto_expand_steps">Espansione automatica dei passaggi in esecuzione</string>
     <string name="patcher_auto_expand_steps_description">Espande automaticamente un widget di progresso patcher quando viene avviato</string>
     <string name="patcher_auto_expand_running_steps_exclusive">Espandi automaticamente solo la categoria principale attiva</string>
     <string name="patcher_auto_expand_running_steps_exclusive_description">Quando l\'espansione automatica è abilitata, mantieni espansa solo la categoria patcher principale attualmente in esecuzione e non espandere automaticamente i sottopassaggi</string>
@@ -586,7 +575,6 @@ I profili patch non subiscono modifiche.</string>
     <string name="split_installer_log_empty">Ancora nessun registro dell\'installatore.</string>
     <string name="tools_keystore_creator_title">Creatore Keystore</string>
     <string name="tools_keystore_creator_description">Crea un nuovo keystore con il tuo alias, password e formato di output.</string>
-    <string name="tools_keystore_creator_info">Genera un nuovo keystore firmato, salvalo utilizzando la modalità di selezione file selezionato.</string>
     <string name="tools_keystore_creator_format_title">Formato Keystore</string>
     <string name="tools_keystore_creator_action">Crea keystore</string>
     <string name="tools_keystore_creator_created">Keystore creato.</string>
@@ -1050,7 +1038,6 @@ Dettagli: %2$s</string>
     <string name="manual_update_check_description">Controlla manualmente gli aggiornamenti</string>
     <string name="patches_and_manager">Bundle Patch &amp; Manager</string>
     <string name="update_on_metered_connections">Aggiornamento sulle connessioni misurate</string>
-    <string name="update_on_metered_connections_description">Consenti aggiornamenti di patch e manager su reti misurate</string>
     <string name="update_checking_manager">Controlla gli aggiornamenti all\'avvio</string>
     <string name="manager_prereleases">Usa la pre-release</string>
     <string name="update_published">Pubblicato %s</string>
@@ -1228,7 +1215,6 @@ Dettagli: %2$s</string>
     <string name="patcher_runtime_missing">File mancante</string>
     <string name="patcher_runtime_source_delete_title">Elimina</string>
     <string name="patcher_runtime_uninstall_title">Disinstalla</string>
-    <string name="patcher_runtime_type_label">Tipo:</string>
     <string name="import_button">Importa</string>
     <!-- Batch patching. Code adapted from Morphe PR #795; see third-party/NOTICE. -->
     <!-- Code adapted from Morphe, see third-party/NOTICE for more information. -->

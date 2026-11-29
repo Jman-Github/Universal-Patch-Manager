@@ -213,7 +213,6 @@
     <string name="patch_selection_collapse_on_toggle_description">选择或取消选择补丁时，自动隐藏补丁选择操作按钮。</string>
     <string name="patch_selection_action_order_title">补丁选择操作按钮顺序</string>
     <string name="patch_selection_action_order_description">选择补丁选择操作按钮的布局顺序</string>
-    <string name="patch_selection_action_order_reset">重置为默认顺序</string>
     <string name="patch_selection_confirm_deselect_bundle_title">取消选择包？</string>
     <string name="patch_selection_confirm_deselect_all_title">取消选择所有补丁？</string>
     <string name="patch_selection_confirm_deselect_all_message">这将清除所有包中每个已选择的补丁。</string>
@@ -556,7 +555,6 @@
     <string name="manual_update_check_description">手动检查更新</string>
     <string name="patches_and_manager">补丁包 &amp; 管理器</string>
     <string name="update_on_metered_connections">在计量连接下更新</string>
-    <string name="update_on_metered_connections_description">允许在计量网络下进行补丁和管理器更新</string>
     <string name="update_checking_manager">启动时检查更新</string>
     <string name="manager_prereleases">使用预发布版本</string>
     <string name="update_published">发布于 %s</string>
