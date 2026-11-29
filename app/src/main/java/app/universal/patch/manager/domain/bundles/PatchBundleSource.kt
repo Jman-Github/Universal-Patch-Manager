@@ -7,9 +7,7 @@ import app.universal.patch.manager.patcher.patch.ReseamBundleFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FilterOutputStream
 import java.io.IOException
-import java.io.OutputStream
 
 /**
  * A [PatchBundle] source.
@@ -61,26 +59,63 @@ sealed class PatchBundleSource(
 
     protected fun hasInstalled() = patchesFile.exists()
 
-    protected fun patchBundleOutputStream(): OutputStream = with(patchesFile) {
-        // Android 14+ requires dex containers to be readonly.
-        setWritable(true, true)
-        val base = outputStream()
-        object : FilterOutputStream(base) {
-            override fun close() {
-                try {
-                    super.close()
-                } finally {
-                    setReadOnly()
-                }
-            }
-        }
+    protected fun stagingFile(): File {
+        directory.mkdirs()
+        // A download cut short by the process dying leaves its staging file behind
+        val staleBefore = System.currentTimeMillis() - STALE_STAGING_MS
+        directory.listFiles { file ->
+            file.name.startsWith(STAGING_PREFIX) && file.name.endsWith(".tmp") && file.lastModified() < staleBefore
+        }?.forEach { runCatching { it.delete() } }
+        return File.createTempFile(STAGING_PREFIX, ".tmp", directory)
     }
 
-    protected fun requireNonEmptyPatchesFile(context: String) {
-        val length = runCatching { patchesFile.length() }.getOrDefault(0L)
-        if (length < MIN_PATCH_BUNDLE_BYTES) {
-            runCatching { patchesFile.delete() }
-            throw IOException("$context produced an empty or truncated patch bundle (size=$length)")
+    private val signingPin get() = directory.resolve(SIGNING_PIN_FILE)
+
+    /**
+     * Lets the next bundle published here choose the signer it is pinned to, for a source the
+     * user pointed at another link. The bundle installed from the old link proves nothing about it.
+     */
+    internal fun resetTrustedSigner() = synchronized(publishLock) {
+        directory.mkdirs()
+        signingPin.writeText("")
+    }
+
+    protected fun publishBundle(candidate: File) {
+        java.util.zip.ZipFile(candidate).use { archive ->
+            if (!archive.entries().hasMoreElements()) throw IOException("Empty patch bundle archive")
+        }
+        val signer = PatchBundleSignature.verify(candidate)
+        synchronized(publishLock) {
+            val pin = signingPin
+            // A blank pin was reset by resetTrustedSigner, which trusts whatever comes next
+            val pinned = pin.takeIf { it.exists() }?.readText()?.trim()
+            val expected = when {
+                pinned != null -> pinned.ifEmpty { null }
+                // Installed before signers were pinned. One that fails its own check vouches for nothing
+                patchesFile.isFile -> try {
+                    PatchBundleSignature.verify(patchesFile)
+                } catch (_: Exception) {
+                    null
+                }
+                else -> null
+            }
+            if (expected != null && signer != expected) {
+                val expectedKey = PatchBundleSignature.fingerprint(expected)
+                throw SecurityException("Patch bundle signer changed for $displayTitle (expected $expectedKey)")
+            }
+            if (!candidate.setReadOnly()) throw IOException("Could not protect the patch bundle")
+            java.nio.file.Files.move(candidate.toPath(), patchesFile.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            if (signer != null && signer != pinned) {
+                val temporary = File.createTempFile("signer-", ".tmp", directory)
+                try {
+                    temporary.writeText(signer)
+                    java.nio.file.Files.move(temporary.toPath(), pin.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                } finally {
+                    temporary.delete()
+                }
+            }
         }
     }
 
@@ -91,7 +126,10 @@ sealed class PatchBundleSource(
     }
 
     companion object Extensions {
-        private const val MIN_PATCH_BUNDLE_BYTES = 8L
+        private val publishLock = Any()
+        private const val SIGNING_PIN_FILE = "morphe-signing.key"
+        private const val STAGING_PREFIX = "bundle-"
+        private const val STALE_STAGING_MS = 24L * 60 * 60 * 1000
         val PatchBundleSource.asRemoteOrNull inline get() = this as? RemotePatchBundle
         val PatchBundleSource.actualName inline get() = name
     }

@@ -675,12 +675,12 @@ class BatchPatcherViewModel(
                             workspace = fs.tempDir
                         )
                         try {
-                            extracted?.file?.let(pm::getPackageInfo)
+                            extracted?.file?.let(pm::getPatchInputInfo)
                         } finally {
                             extracted?.cleanup?.invoke()
                         }
                     } else {
-                        pm.getPackageInfo(file)
+                        pm.getPatchInputInfo(file)
                     }
                 }
                 val resolved = coordinator.attachSource(

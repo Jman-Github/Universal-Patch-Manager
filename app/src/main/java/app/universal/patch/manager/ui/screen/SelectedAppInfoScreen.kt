@@ -7,6 +7,7 @@ import app.universal.patch.manager.ui.component.settings.ExpressiveSettingsDivid
 import app.universal.patch.manager.ui.component.settings.ExpressiveSettingsCard
 import app.universal.patch.manager.ui.component.design.ListItemRadioButton
 import app.universal.patch.manager.ui.component.design.TextButton
+import androidx.lifecycle.repeatOnLifecycle
 import app.universal.patch.manager.util.openUrl
 import android.content.pm.PackageInfo
 import android.net.Uri
@@ -478,6 +479,7 @@ fun SelectedAppInfoScreen(
                 onSelectApkDownloadHelper = vm::searchUsingApkDownloadHelper,
                 onSelectDownloaded = vm::selectDownloadedApp,
                 onSelectLocal = vm::requestLocalSelection,
+                onBrowserApk = vm::handleStorageFile,
                 onSelect = {
                     vm.selectedApp = it
                     vm.dismissSourceSelector()
@@ -1337,8 +1339,21 @@ internal fun AppSourceSelectorDialog(
     onSelectApkDownloadHelper: (ApkDownloadHelperContract.Helper) -> Unit = {},
     onSelectDownloaded: (DownloadedApp) -> Unit,
     onSelectLocal: (() -> Unit)?,
+    onBrowserApk: (java.io.File) -> Unit,
     onSelect: (SelectedApp) -> Unit,
 ) {
+    val pm = org.koin.compose.koinInject<app.universal.patch.manager.util.PM>()
+    var browserSince by rememberSaveable(searchApp, requiredVersion) { mutableStateOf<Long?>(null) }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(browserSince, lifecycle) {
+        val since = browserSince ?: return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            val file = app.universal.patch.manager.util.awaitBrowserApk(pm, searchApp.packageName,
+                requiredVersion ?: searchApp.version, setOfNotNull(searchApp.versionCode), since)
+            browserSince = null
+            onBrowserApk(file)
+        }
+    }
     val browserContext = LocalContext.current
     val browserPrefs: app.universal.patch.manager.domain.manager.PreferencesManager = org.koin.compose.koinInject()
     val browserSearchHost by browserPrefs.searchEngineHost.getAsState()
@@ -1464,8 +1479,8 @@ internal fun AppSourceSelectorDialog(
                             val host = browserSearchHost.trim().removePrefix("https://")
                                 .removePrefix("http://").substringBefore('/').substringBefore('?')
                                 .substringBefore('#').trim().ifBlank { "google.com" }
+                            browserSince = System.currentTimeMillis()
                             browserContext.openUrl("https://$host/search?q=" + android.net.Uri.encode(query))
-                            onDismissRequest()
                         },
                         headlineContent = { Text(stringResource(R.string.source_search_browser)) },
                         supportingContent = { Text(stringResource(R.string.source_search_browser_description)) },

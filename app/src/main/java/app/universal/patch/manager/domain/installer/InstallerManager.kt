@@ -1279,13 +1279,39 @@ class InstallerManager(
         else -> token
     }
 
-    fun formatFailureHint(status: Int, extraMessage: String?): String? {
+    /** A package left on the system image or owned only by another user cannot be replaced by uninstalling here. */
+    @Suppress("DEPRECATION")
+    fun retainedPackageHint(packageName: String): String? {
+        val info = try {
+            packageManager.getApplicationInfo(packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+        } catch (_: PackageManager.NameNotFoundException) {
+            return null
+        } catch (_: SecurityException) {
+            return null
+        }
+        val archived = Build.VERSION.SDK_INT >= 35 && info.isArchived
+        return when {
+            info.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0 ->
+                app.getString(R.string.installer_conflict_system, packageName)
+            !archived && info.flags and ApplicationInfo.FLAG_INSTALLED == 0 ->
+                app.getString(R.string.installer_conflict_profile, packageName)
+            else -> null
+        }
+    }
+
+    private fun duplicatePermission(message: String?) =
+        message?.contains("INSTALL_FAILED_DUPLICATE_PERMISSION", ignoreCase = true) == true
+
+    fun formatFailureHint(status: Int, extraMessage: String?, packageName: String? = null): String? {
         val normalizedExtra = extraMessage?.takeIf { it.isNotBlank() }
         val base = when (status) {
             PackageInstaller.STATUS_FAILURE -> app.getString(R.string.installer_hint_generic)
             PackageInstaller.STATUS_FAILURE_ABORTED -> app.getString(R.string.installer_hint_aborted)
             PackageInstaller.STATUS_FAILURE_BLOCKED -> app.getString(R.string.installer_hint_blocked)
             PackageInstaller.STATUS_FAILURE_CONFLICT -> when {
+                duplicatePermission(normalizedExtra) -> app.getString(R.string.installer_conflict_permission)
+                packageName != null && isSignatureMismatch(normalizedExtra) ->
+                    retainedPackageHint(packageName) ?: app.getString(R.string.installer_hint_conflict)
                 isVersionDowngrade(normalizedExtra) -> app.getString(R.string.installer_hint_downgrade)
                 isPackageAlreadyInstalledConflict(normalizedExtra) -> app.getString(R.string.installer_hint_conflict)
                 else -> app.getString(R.string.installer_hint_conflict_generic)
@@ -1306,10 +1332,13 @@ class InstallerManager(
 
     // Code adapted from Morphe, see third-party/NOTICE for more information
     // https://github.com/MorpheApp/morphe-manager/pull/734
-    fun formatShizukuFailure(status: Int, message: String?): String {
+    fun formatShizukuFailure(status: Int, message: String?, packageName: String? = null): String {
         val raw = message?.takeIf { it.isNotBlank() }
         val lower = raw.orEmpty().lowercase(Locale.ROOT)
         val summary = when {
+            duplicatePermission(raw) -> app.getString(R.string.installer_conflict_permission)
+            packageName != null && isSignatureMismatch(raw) ->
+                retainedPackageHint(packageName) ?: app.getString(R.string.installer_shizuku_error_signature)
             status == PackageInstaller.STATUS_FAILURE_BLOCKED ||
                 "permission" in lower || "denied" in lower ->
                 app.getString(R.string.installer_shizuku_error_permission)

@@ -257,6 +257,7 @@ dependencies {
     implementation(libs.ackpine.ktx)
 
     testImplementation(kotlin("test-junit"))
+    testImplementation(libs.koin.test)
     testImplementation(libs.arsclib)
 }
 
@@ -407,6 +408,7 @@ android {
     }
 
 
+    if (project.hasProperty("recordProfile")) sourceSets.named("main") { baselineProfiles.directories.clear() }
     sourceSets {
         getByName("main").kotlin.directories.add(rootProject.file("shared/merger/src/main/java").path)
         getByName("main").res.directories.add(legalResourcesDir.get().asFile.path)
@@ -452,6 +454,13 @@ val generateManagerIcons = tasks.register<GenerateManagerAppIcons>("generateMana
 
 androidComponents {
     onVariants { variant ->
+        if (!variant.debuggable && !project.hasProperty("recordProfile")) {
+            val variantName = variant.name.replaceFirstChar(Char::uppercase)
+            val profile = tasks.register<EmbeddedProfileAssetsTask>("${variant.name}EmbeddedProfileAssets") {
+                compiledProfile.from(provider { tasks.named("compile${variantName}ArtProfile") })
+            }
+            variant.sources.assets?.addGeneratedSourceDirectory(profile, EmbeddedProfileAssetsTask::outputDirectory)
+        }
         variant.sources.res?.addGeneratedSourceDirectory(generateManagerIcons, GenerateManagerAppIcons::resourcesDir)
         variant.sources.kotlin?.addGeneratedSourceDirectory(generateManagerIcons, GenerateManagerAppIcons::sourcesDir)
         variant.sources.manifests.addGeneratedManifestFile(generateManagerIcons, GenerateManagerAppIcons::manifestFile)

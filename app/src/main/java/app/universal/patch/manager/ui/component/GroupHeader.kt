@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Api
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
@@ -63,6 +64,7 @@ object SettingsSectionIcons {
     val StabilityUpdateControls: ImageVector = Icons.Outlined.Update
     val Keystore: ImageVector = Icons.Outlined.VpnKey
     val SettingsSelectionsBundles: ImageVector = Icons.Outlined.SettingsBackupRestore
+    val AutoBackup: ImageVector = Icons.Outlined.Backup
     val Reset: ImageVector = Icons.Outlined.Restore
     val NetworkDelivery: ImageVector = Icons.Outlined.Api
     val UpdateChecks: ImageVector = Icons.Outlined.Update

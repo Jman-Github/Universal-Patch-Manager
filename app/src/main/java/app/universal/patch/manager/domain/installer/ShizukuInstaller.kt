@@ -79,6 +79,21 @@ class ShizukuInstaller(private val app: Application) {
         expectedPackage: String?,
         installerPackageNameOverride: String? = null
     ): OperationResult = withContext(Dispatchers.IO) {
+        val profile = sourceFiles.firstOrNull()?.let(::installProfileOf)
+        try {
+            commitInstall(sourceFiles, expectedPackage, installerPackageNameOverride, profile)
+        } catch (failure: InstallerOperationException) {
+            if (profile == null || !isDexMetadataRejection(failure.message)) throw failure
+            commitInstall(sourceFiles, expectedPackage, installerPackageNameOverride, null)
+        }
+    }
+
+    private suspend fun commitInstall(
+        sourceFiles: List<File>,
+        expectedPackage: String?,
+        installerPackageNameOverride: String?,
+        profile: ByteArray?
+    ): OperationResult {
         if (sourceFiles.isEmpty()) {
             throw IllegalArgumentException("No APK files provided")
         }
@@ -127,6 +142,7 @@ class ShizukuInstaller(private val app: Application) {
                 }
             }
 
+            profile?.let { session.writeDexMetadata(it) }
             val resultDeferred = CompletableDeferred<OperationResult>()
             val intentSender = IntentSenderCompat.create { intent ->
                 val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
@@ -151,7 +167,7 @@ class ShizukuInstaller(private val app: Application) {
             if (result.status != PackageInstaller.STATUS_SUCCESS) {
                 throw InstallerOperationException(result.status, result.message)
             }
-            result
+            return result
         } finally {
             if (!committed) runCatching { session.abandon() }
             runCatching { session.close() }

@@ -3369,6 +3369,7 @@ private fun OptionsDialog(
     onDismissRequest: () -> Unit,
     selectionWarningEnabled: Boolean
 ) = FullscreenDialog(onDismissRequest = onDismissRequest) {
+    var query by rememberSaveable(patch.name) { mutableStateOf("") }
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.surface,
@@ -3392,6 +3393,13 @@ private fun OptionsDialog(
         ) {
             if (patch.options == null) return@LazyColumnWithScrollbar
 
+            if (patch.options.size > 1) {
+                item(key = "options_search") {
+                    TextField(value = query, onValueChange = { query = it },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text(stringResource(R.string.search)) })
+                }
+            }
             item(key = "options_header") {
                 ListHeader(
                     title = stringResource(R.string.options)
@@ -3423,7 +3431,10 @@ private fun OptionsDialog(
                     }
                 }
             }
-            items(patch.options, key = { it.key }) { option ->
+            items(patch.options.filter { option ->
+                query.isBlank() || option.title.contains(query, ignoreCase = true) ||
+                    option.description.contains(query, ignoreCase = true) || option.key.contains(query, ignoreCase = true)
+            }, key = { it.key }) { option ->
                 val key = option.key
                 val value =
                     if (values == null || !values.contains(key)) option.default else values[key]

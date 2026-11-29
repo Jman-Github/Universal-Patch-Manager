@@ -46,6 +46,7 @@ import kotlin.math.abs
 class HttpService(
     val json: Json,
     val http: HttpClient,
+    private val isOnline: () -> Boolean = { true },
     private val downloadWarning: (String, Throwable) -> Unit = { message, error ->
         Log.w("HttpService", message, error)
     },
@@ -229,12 +230,19 @@ class HttpService(
                 } else false
                 if (!parallelComplete) {
                     onProgress?.invoke(0L, null)
-                    FileOutputStream(partial, false).use { output ->
-                        streamTo(output, {
-                            builder()
-                            header(HttpHeaders.AcceptEncoding, "identity")
-                            timeout { socketTimeoutMillis = DOWNLOAD_IDLE_TIMEOUT_MS }
-                        }, onProgress)
+                    while (true) {
+                        try {
+                            FileOutputStream(partial, false).use { output ->
+                                streamTo(output, {
+                                    builder()
+                                    header(HttpHeaders.AcceptEncoding, "identity")
+                                    timeout { socketTimeoutMillis = DOWNLOAD_IDLE_TIMEOUT_MS }
+                                }, onProgress)
+                            }
+                            break
+                        } catch (failure: IOException) {
+                            if (isOnline() || !waitForConnection()) throw failure
+                        }
                     }
                 }
                 Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
@@ -376,46 +384,68 @@ class HttpService(
 
         ranges.map { (start, end) ->
             async(Dispatchers.IO) {
-                runWith429Retry("downloadRange") {
-                    http.prepareGet {
-                        builder()
-                        header(HttpHeaders.Range, "bytes=$start-$end")
-                        header(HttpHeaders.AcceptEncoding, "identity")
-                        validator?.let { header(HttpHeaders.IfRange, it) }
-                        timeout { socketTimeoutMillis = DOWNLOAD_IDLE_TIMEOUT_MS }
-                    }.execute { httpResponse ->
-                        when {
-                            httpResponse.status == HttpStatusCode.TooManyRequests ->
-                                throw TooManyRequestsException(httpResponse.retryAfterMillis())
-                            httpResponse.status == HttpStatusCode.PartialContent -> {
-                                val expected = end - start + 1
-                                if (parseContentRange(httpResponse.headers[HttpHeaders.ContentRange]) !=
-                                    ContentRange(start, end, totalSize)) {
-                                    throw IOException("Server returned an unexpected byte range")
-                                }
-                                val channel: ByteReadChannel = httpResponse.body()
-                                RandomAccessFile(saveLocation, "rw").use { raf ->
-                                    raf.seek(start)
-                                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                                    var received = 0L
-                                    while (true) {
-                                        val count = channel.readAvailable(buffer)
-                                        if (count == -1) break
-                                        if (count == 0) continue
-                                        if (count > expected - received) {
-                                            throw IOException("Server exceeded the requested byte range")
+                var position = start
+                while (position <= end) {
+                    val previous = position
+                    try {
+                        runWith429Retry("downloadRange") {
+                            http.prepareGet {
+                                builder()
+                                header(HttpHeaders.Range, "bytes=$position-$end")
+                                header(HttpHeaders.AcceptEncoding, "identity")
+                                validator?.let { header(HttpHeaders.IfRange, it) }
+                                timeout { socketTimeoutMillis = DOWNLOAD_IDLE_TIMEOUT_MS }
+                            }.execute { httpResponse ->
+                                when {
+                                    httpResponse.status == HttpStatusCode.TooManyRequests ->
+                                        throw TooManyRequestsException(httpResponse.retryAfterMillis())
+                                    httpResponse.status == HttpStatusCode.PartialContent -> {
+                                        val range = parseContentRange(httpResponse.headers[HttpHeaders.ContentRange])
+                                        if (range == null || range.start != position || range.total != totalSize ||
+                                            range.end > end || (range.end != end && validator == null)) {
+                                            throw RangeProtocolException("Server returned an unexpected byte range")
                                         }
-                                        raf.write(buffer, 0, count)
-                                        received += count
-                                        totalRead.addAndGet(count.toLong())
-                                        reportProgress()
+                                        val returnedValidator = if (validator?.startsWith('"') == true)
+                                            httpResponse.headers[HttpHeaders.ETag] else httpResponse.headers[HttpHeaders.LastModified]
+                                        if (validator != null && returnedValidator != null && validator != returnedValidator) {
+                                            throw RangeProtocolException("Server changed the range validator")
+                                        }
+                                        val expected = range.end - position + 1
+                                        val channel: ByteReadChannel = httpResponse.body()
+                                        RandomAccessFile(saveLocation, "rw").use { raf ->
+                                            raf.seek(position)
+                                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                                            var received = 0L
+                                            while (true) {
+                                                val count = channel.readAvailable(buffer)
+                                                if (count == -1) break
+                                                if (count == 0) continue
+                                                if (count > expected - received) {
+                                                    throw RangeProtocolException("Server exceeded the requested byte range")
+                                                }
+                                                raf.write(buffer, 0, count)
+                                                position += count
+                                                received += count
+                                                totalRead.addAndGet(count.toLong())
+                                                reportProgress()
+                                            }
+                                            if (received == 0L) {
+                                                throw IOException("Incomplete byte range: $received of $expected bytes")
+                                            }
+                                        }
                                     }
-                                    if (received != expected) {
-                                        throw IOException("Incomplete byte range: $received of $expected bytes")
-                                    }
+                                    else -> throw HttpException(httpResponse.status)
                                 }
                             }
-                            else -> throw HttpException(httpResponse.status)
+                        }
+                        if (position <= end && validator == null) throw IOException("Short unvalidated byte range")
+                    } catch (error: IOException) {
+                        if (error is RangeProtocolException || position > end || validator == null) throw error
+                        if (!isOnline()) {
+                            if (!waitForConnection()) throw error
+                        } else if (position == previous) {
+                            // No bytes to resume. Let the caller try its single-stream fallback.
+                            throw error
                         }
                     }
                 }
@@ -424,6 +454,13 @@ class HttpService(
 
         reportProgress(force = true)
     }
+
+    private class RangeProtocolException(message: String) : IOException(message)
+
+    private suspend fun waitForConnection(): Boolean = withTimeoutOrNull(300_000L) {
+        while (!isOnline()) delay(1_000L)
+        true
+    } ?: false
 
     companion object {
         private const val MAX_RETRY_ATTEMPTS = 3

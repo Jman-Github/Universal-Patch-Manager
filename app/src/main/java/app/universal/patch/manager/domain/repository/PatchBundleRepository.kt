@@ -63,6 +63,7 @@ import app.universal.patch.manager.patcher.runtime.reseam.ReseamRuntimeAssets
 import app.universal.patch.manager.patcher.runtime.morphe.MorpheRuntimeAssets
 import app.universal.patch.manager.patcher.runtime.revanced.Revanced21RuntimeAssets
 import app.universal.patch.manager.patcher.runtime.revanced.Revanced22RuntimeAssets
+import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.util.DownloadProgressNotifier
 import app.universal.patch.manager.util.removeUpdatedBundleNotifications
 import app.universal.patch.manager.util.PatchSelection
@@ -136,6 +137,7 @@ class PatchBundleRepository(
     private val dao = db.patchBundleDao()
     // Construct Filesystem first so stale bundle DEX caches are gone before a bundle loads.
     private val bundlesDir = filesystem.patchBundlesDir
+    private val loadGuard by lazy { PatchBundleLoadGuard(bundlesDir).apply { prepare() } }
 
     private val scope = CoroutineScope(Dispatchers.Default)
     private val store = Store(scope, State(metadataLoaded = false))
@@ -216,13 +218,30 @@ class PatchBundleRepository(
     fun scopedBundleInfoFlow(
         packageName: String,
         version: String?,
-        versionCode: Long? = null
-    ) = enabledBundlesInfoFlow.map {
-        it.map { (_, bundleInfo) ->
+        versionCode: Long? = null,
+        selectedApp: SelectedApp? = null
+    ) = enabledBundlesInfoFlow.map { bundles ->
+        val factors = if (selectedApp == null) emptySet() else bundles.values.asSequence()
+            .filter { it.bundleType == PatchBundleType.MORPHE }
+            .flatMap { it.patches }.flatMap { it.compatiblePackages.orEmpty() }
+            .filter { it.packageName == packageName }.mapNotNull { it.formFactor }.toSet()
+        val factor = if (factors.size < 2) null else withContext(Dispatchers.IO) {
+            val apk = when (selectedApp) {
+                is SelectedApp.Local -> selectedApp.file
+                is SelectedApp.Installed -> runCatching {
+                    @Suppress("DEPRECATION")
+                    File(app.packageManager.getApplicationInfo(packageName, 0).sourceDir)
+                }.getOrNull()
+                else -> null
+            }
+            apk?.let(MorpheRuntimeBridge::apkFormFactor)
+        }
+        bundles.map { (_, bundleInfo) ->
             bundleInfo.forPackage(
                 packageName,
                 version,
-                versionCode
+                versionCode,
+                factor
             )
         }
     }
@@ -1247,11 +1266,11 @@ class PatchBundleRepository(
         source: PatchBundleSource? = null
     ): Pair<PatchBundleType, List<PatchInfo>> {
         ensureBundleCacheValid(uid, bundle)
-        val initial = runCatching { loadBundleMetadataInternal(bundle, source) }
-        if (initial.isSuccess) return initial.getOrThrow()
+        val initial = runCatching { loadGuard.read(uid, File(bundle.patchesJar)) { loadBundleMetadataInternal(bundle, source) } }
+        if (initial.isSuccess || initial.exceptionOrNull() is PatchBundleHeldBackException) return initial.getOrThrow()
 
         clearBundleOdex(uid)
-        val retry = runCatching { loadBundleMetadataInternal(bundle, source) }
+        val retry = runCatching { loadGuard.read(uid, File(bundle.patchesJar)) { loadBundleMetadataInternal(bundle, source) } }
         if (retry.isSuccess) return retry.getOrThrow()
 
         val error = IllegalStateException("Failed to load patch bundle metadata")
@@ -1761,6 +1780,7 @@ class PatchBundleRepository(
     suspend fun remove(vararg bundles: PatchBundleSource) =
         dispatchAction("Remove (${bundles.map { it.uid }.joinToString(",")})") { state ->
             val removedUids = bundles.map(PatchBundleSource::uid).toSet()
+            removedUids.forEach(loadGuard::forget)
             bundles.forEach {
                 dao.remove(it.uid)
                 directoryOf(it.uid).deleteRecursively()
@@ -1921,6 +1941,8 @@ class PatchBundleRepository(
                     updatedAt = updatedProps.updatedAt
                 )
                 val updatedSource = entity.load()
+                // The new link is another source: the signer pinned for the old one says nothing about it
+                updatedSource.resetTrustedSigner()
                 manualUpdateInfoFlow.update { current -> current - src.uid }
                 endpointChanged = true
                 State(
@@ -2108,17 +2130,10 @@ class PatchBundleRepository(
                         bytesTotal = replaceTotal,
                     )
 
-                    val entity = createEntity(
-                        name = manifestName ?: existingProps?.name.orEmpty(),
-                        source = SourceInfo.Local,
-                        uid = uid,
-                        displayName = existingProps?.displayName
+                    val localBundle = LocalPatchBundle(
+                        displayName, uid, existingProps?.displayName, null, null, null, directoryOf(uid), true
                     )
-                    writeLocalBundleHint(
-                        uid, if (ReseamBundleFormat.isCandidate(tempFile, sourceNameHint)) "bundle.reseam" else sourceNameHint
-                    )
-                    val localBundle = entity.load() as LocalPatchBundle
-
+                    val fileHint = if (ReseamBundleFormat.isCandidate(tempFile, sourceNameHint)) "bundle.reseam" else sourceNameHint
                     try {
                         val moved = localBundle.replaceFromTempFile(
                             tempFile,
@@ -2150,6 +2165,13 @@ class PatchBundleRepository(
                                 }
                             }
                         }
+                        writeLocalBundleHint(uid, fileHint)
+                        createEntity(
+                            name = manifestName ?: existingProps?.name.orEmpty(),
+                            source = SourceInfo.Local,
+                            uid = uid,
+                            displayName = existingProps?.displayName
+                        )
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                         Log.e(tag, "Got exception while importing bundle", e)
@@ -2157,14 +2179,7 @@ class PatchBundleRepository(
                             app.toast(app.getString(R.string.patches_replace_fail, e.simpleMessage()))
                         }
 
-                        withContext(Dispatchers.IO) {
-                            runCatching {
-                                localBundle.patchesJarFile.setWritable(true, true)
-                            }
-                            runCatching {
-                                localBundle.patchesJarFile.delete()
-                            }
-                        }
+
                     }
                 } finally {
                     tempFile.delete()

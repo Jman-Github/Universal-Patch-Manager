@@ -143,7 +143,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
                 selectedApp.versionCode.takeIf { selectedApp.version == version }
             version to (resolvedVersionCode ?: knownVersionCode)
         }.flatMapLatest { (version, versionCode) ->
-            patchBundleRepository.scopedBundleInfoFlow(packageName, version, versionCode)
+            patchBundleRepository.scopedBundleInfoFlow(packageName, version, versionCode, selectedApp)
         }.combine(allowUniversalPatchesFlow) { bundles, allowUniversal ->
             bundles.map { bundle ->
                 (if (allowUniversal) bundle else bundle.withoutUniversalPatches()).forSelection()
@@ -1274,12 +1274,12 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
                             filesystem.tempDir
                         ) ?: return@withContext null
                         try {
-                            pm.getPackageInfo(extracted.file)
+                            pm.getPatchInputInfo(extracted.file)
                         } finally {
                             extracted.cleanup()
                         }
                     } else {
-                        pm.getPackageInfo(source.file)
+                        pm.getPatchInputInfo(source.file)
                     }
                 }
 

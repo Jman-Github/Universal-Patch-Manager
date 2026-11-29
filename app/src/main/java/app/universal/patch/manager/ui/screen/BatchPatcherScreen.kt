@@ -472,6 +472,7 @@ fun BatchPatcherScreen(
             onSelectPlugin = viewModel::searchUsingPlugin,
             onSelectDownloaded = viewModel::selectDownloadedApp,
             onSelectLocal = viewModel::requestLocalSelection,
+            onBrowserApk = viewModel::onApkFilePicked,
             onSelect = {}
         )
     }

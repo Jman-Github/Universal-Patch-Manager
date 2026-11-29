@@ -121,7 +121,7 @@ sealed class RemotePatchBundle(
     // PR #35: https://github.com/Jman-Github/Universal-Patch-Manager/pull/35
     protected open suspend fun download(info: ReVancedAsset, onProgress: PatchBundleDownloadProgress? = null) =
         withContext(Dispatchers.IO) {
-            val tempFile = directory.resolve("${patchesFile.name}.download")
+            val tempFile = stagingFile()
             try {
                 tempFile.parentFile?.mkdirs()
                 runCatching { tempFile.setWritable(true, true) }
@@ -132,13 +132,7 @@ sealed class RemotePatchBundle(
                     onProgress = onProgress
                 )
                 validateDownloadedPatchBundle(tempFile, info.downloadUrl)
-                runCatching { patchesFile.setWritable(true, true) }
-                Files.move(
-                    tempFile.toPath(),
-                    patchesFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
-                )
-                patchesFile.setReadOnly()
+                publishBundle(tempFile)
             } catch (t: Throwable) {
                 runCatching { tempFile.setWritable(true, true) }
                 runCatching { tempFile.delete() }
@@ -314,7 +308,7 @@ sealed class RemotePatchBundle(
         return noBuild.ifBlank { null }
     }
 
-    private fun validateDownloadedPatchBundle(file: File, fileNameHint: String) {
+    protected fun validateDownloadedPatchBundle(file: File, fileNameHint: String) {
         val length = runCatching { file.length() }.getOrDefault(0L)
         if (length < 8L) {
             runCatching { file.delete() }
@@ -862,13 +856,14 @@ class GitHubPullRequestBundle(
             }
         }
 
+        val staged = stagingFile()
         try {
             with(customHttpClient) {
                 prepareGet {
                     url(info.downloadUrl)
                     header("Authorization", "Bearer $gitHubPat")
                 }.execute { httpResponse ->
-                    patchBundleOutputStream().use { patchOutput ->
+                    staged.outputStream().use { patchOutput ->
                         ZipInputStream(httpResponse.bodyAsChannel().toInputStream()).use { zis ->
                             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                             var copiedBytes = 0L
@@ -907,11 +902,10 @@ class GitHubPullRequestBundle(
                     }
                 }
             }
-            requireNonEmptyPatchesFile("Downloading patch bundle")
-        } catch (t: Throwable) {
-            runCatching { patchesFile.delete() }
-            throw t
+            validateDownloadedPatchBundle(staged, info.downloadUrl)
+            publishBundle(staged)
         } finally {
+            staged.delete()
             runCatching { customHttpClient.close() }
         }
 

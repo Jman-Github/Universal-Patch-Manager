@@ -9,7 +9,12 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.pm.PackageManager
+import app.universal.patch.manager.worker.AutoBackupFrequency
+import app.universal.patch.manager.worker.AutoBackupItem
+import app.universal.patch.manager.worker.AutoBackupWorker
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.text.format.DateUtils
 import android.os.Build
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -52,6 +57,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -76,6 +82,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.documentfile.provider.DocumentFile
 import app.universal.patch.manager.R
@@ -129,6 +136,41 @@ fun ImportExportSettingsScreen(
     vm: ImportExportViewModel = koinViewModel()
 ) {
     val context = LocalContext.current
+    // The worker records each backup in its preferences, which keeps the times shown here current
+    var autoBackupRevision by remember { mutableStateOf(0) }
+    DisposableEffect(context) {
+        val stopObserving = AutoBackupWorker.observe(context) { autoBackupRevision++ }
+        onDispose { stopObserving() }
+    }
+    // Access to the folder can be taken away outside the app, so look again whenever the screen returns
+    val autoBackupLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(autoBackupLifecycle) {
+        var resumedBefore = false
+        autoBackupLifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            if (resumedBefore) autoBackupRevision++
+            resumedBefore = true
+        }
+    }
+    val autoBackupFolder = remember(autoBackupRevision) { AutoBackupWorker.folder(context) }
+    val autoBackupFolderAccess = remember(autoBackupRevision) { AutoBackupWorker.hasFolderAccess(context) }
+    val autoBackupSuggestedFolder = remember(autoBackupRevision) { AutoBackupWorker.suggestedFolder(context) }
+    val autoBackupSchedule = remember(autoBackupRevision) {
+        AutoBackupItem.entries.associateWith { item ->
+            AutoBackupWorker.frequency(context, item) to AutoBackupWorker.lastBackup(context, item)
+        }
+    }
+    var autoBackupFrequencyItem by rememberSaveable { mutableStateOf<AutoBackupItem?>(null) }
+    var autoBackupPathPickerOpen by rememberSaveable { mutableStateOf(false) }
+    val autoBackupFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { folder ->
+        if (folder != null) {
+            runCatching { AutoBackupWorker.setFolder(context, folder) }.onFailure { error ->
+                context.toast(
+                    context.getString(R.string.auto_backup_folder_failed, error.localizedMessage ?: error.javaClass.simpleName),
+                    android.widget.Toast.LENGTH_LONG
+                )
+            }
+        }
+    }
     val prefs: PreferencesManager = koinInject()
     val installerManager: InstallerManager = koinInject()
     val appEntries: AppEntryArchiveViewModel = koinViewModel()
@@ -153,6 +195,18 @@ fun ImportExportSettingsScreen(
         }
     }
     val useCustomFilePicker by prefs.useCustomFilePicker.getAsState()
+
+    // The backup folder is chosen the way every other file of this screen is
+    fun chooseAutoBackupFolder() {
+        if (useCustomFilePicker) {
+            autoBackupPathPickerOpen = true
+        } else {
+            // Opens where the folder is, or where imported settings said it was
+            autoBackupFolderPicker.launch(
+                (autoBackupFolder ?: autoBackupSuggestedFolder)?.takeIf(AutoBackupWorker::isTree)?.let(::autoBackupPickerStart)
+            )
+        }
+    }
     val keystoreImportDirectory by prefs.keystoreImportLastDirectory.getAsState()
     val patchBundlesImportDirectory by prefs.patchBundlesImportLastDirectory.getAsState()
     val patchProfilesImportDirectory by prefs.patchProfilesImportLastDirectory.getAsState()
@@ -526,6 +580,7 @@ fun ImportExportSettingsScreen(
             activeExportPicker = null
             exportFileDialogState = null
             pendingExportConfirmation = null
+            autoBackupPathPickerOpen = false
         } else {
             pendingDocumentImportPicker = null
             pendingDocumentExportPicker = null
@@ -637,6 +692,41 @@ fun ImportExportSettingsScreen(
                         val result = vm.tryKeystoreImport(alias, storePass, keyPass)
                         if (!result) context.toast(context.getString(R.string.import_keystore_wrong_credentials))
                     }
+                }
+            }
+        )
+    }
+
+    if (autoBackupPathPickerOpen && useCustomFilePicker) {
+        PathSelectorDialog(
+            roots = storageRoots,
+            // Only folders are shown, and the one open is the one chosen
+            fileFilter = { false },
+            allowDirectorySelection = true,
+            onSelect = { selected ->
+                autoBackupPathPickerOpen = false
+                selected?.toFile()?.let { if (it.isDirectory) it else it.parentFile }?.let { directory ->
+                    runCatching { AutoBackupWorker.setFolder(context, directory) }.onFailure { error ->
+                        context.toast(
+                            context.getString(R.string.auto_backup_folder_failed, error.localizedMessage ?: error.javaClass.simpleName),
+                            android.widget.Toast.LENGTH_LONG
+                        )
+                    }
+                }
+            }
+        )
+    }
+
+    autoBackupFrequencyItem?.let { item ->
+        AutoBackupFrequencyDialog(
+            item = item,
+            current = autoBackupSchedule.getValue(item).first,
+            onDismiss = { autoBackupFrequencyItem = null },
+            onConfirm = { frequency ->
+                AutoBackupWorker.setFrequency(context, item, frequency)
+                // A schedule writes nowhere until it has a folder, so ask for one straight away
+                if (frequency != AutoBackupFrequency.NEVER && autoBackupFolder == null) {
+                    chooseAutoBackupFolder()
                 }
             }
         )
@@ -1242,6 +1332,71 @@ fun ImportExportSettingsScreen(
             }
 
             SettingsSearchHighlight(
+                targetKey = R.string.auto_backup_section,
+                activeKey = highlightTarget,
+                onHighlightComplete = { highlightTarget = null }
+            ) { highlightModifier ->
+                GroupHeader(
+                    stringResource(R.string.auto_backup_section),
+                    icon = SettingsSectionIcons.AutoBackup,
+                    modifier = highlightModifier
+                )
+            }
+            ExpressiveSettingsCard(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                SettingsSearchHighlight(
+                    targetKey = R.string.auto_backup_folder,
+                    activeKey = highlightTarget,
+                    onHighlightComplete = { highlightTarget = null }
+                ) { highlightModifier ->
+                    ExpressiveSettingsItem(
+                        modifier = highlightModifier,
+                        headlineContent = stringResource(R.string.auto_backup_folder),
+                        supportingContent = when {
+                            autoBackupFolder == null -> autoBackupSuggestedFolder
+                                ?.let { stringResource(R.string.auto_backup_folder_suggested, autoBackupFolderLabel(it)) }
+                                ?: stringResource(R.string.auto_backup_folder_not_set)
+                            !autoBackupFolderAccess ->
+                                stringResource(R.string.auto_backup_folder_lost, autoBackupFolderLabel(autoBackupFolder))
+                            else -> stringResource(R.string.auto_backup_folder_current, autoBackupFolderLabel(autoBackupFolder))
+                        },
+                        onClick = ::chooseAutoBackupFolder
+                    )
+                }
+                AutoBackupItem.entries.forEach { item ->
+                    val (frequency, lastBackup) = autoBackupSchedule.getValue(item)
+                    val frequencyName = stringResource(frequency.displayName)
+                    ExpressiveSettingsDivider()
+                    SettingsSearchHighlight(
+                        targetKey = item.title,
+                        activeKey = highlightTarget,
+                        onHighlightComplete = { highlightTarget = null }
+                    ) { highlightModifier ->
+                        ExpressiveSettingsItem(
+                            modifier = highlightModifier,
+                            headlineContent = stringResource(item.title),
+                            supportingContent = when {
+                                frequency != AutoBackupFrequency.NEVER && autoBackupFolder == null ->
+                                    stringResource(R.string.auto_backup_frequency_needs_folder, frequencyName)
+                                lastBackup > 0L -> stringResource(
+                                    R.string.auto_backup_frequency_with_last,
+                                    frequencyName,
+                                    DateUtils.formatDateTime(
+                                        context,
+                                        lastBackup,
+                                        DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH
+                                    )
+                                )
+                                else -> frequencyName
+                            },
+                            onClick = { autoBackupFrequencyItem = item }
+                        )
+                    }
+                }
+            }
+
+            SettingsSearchHighlight(
                 targetKey = R.string.reset,
                 activeKey = highlightTarget,
                 onHighlightComplete = { highlightTarget = null }
@@ -1451,6 +1606,80 @@ private fun GroupItem(
         supportingContent = description?.let { stringResource(it) },
         supportingContentSlot = supportingContent,
         onClick = onClick
+    )
+}
+
+/** Where the system picker opens for the folder [tree]: the folder itself, which it takes as a document. */
+private fun autoBackupPickerStart(tree: String): Uri {
+    val uri = Uri.parse(tree)
+    return runCatching { DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri)) }
+        .getOrDefault(uri)
+}
+
+/** The backup folder as it reads to people: a path as it is, a tree URI such as primary:Documents/UPM as Documents/UPM. */
+private fun autoBackupFolderLabel(tree: String): String {
+    if (!AutoBackupWorker.isTree(tree)) return tree
+    val documentId = runCatching { DocumentsContract.getTreeDocumentId(Uri.parse(tree)) }.getOrNull() ?: return tree
+    return documentId.substringAfter(':').ifBlank { documentId }
+}
+
+@Composable
+private fun AutoBackupFrequencyDialog(
+    item: AutoBackupItem,
+    current: AutoBackupFrequency,
+    onDismiss: () -> Unit,
+    onConfirm: (AutoBackupFrequency) -> Unit
+) {
+    var selected by rememberSaveable(item, current) { mutableStateOf(current) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = stringResource(item.title),
+                modifier = Modifier.fillMaxWidth(),
+                textAlign = TextAlign.Center
+            )
+        },
+        text = {
+            Column {
+                Text(
+                    text = stringResource(item.description),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+                AutoBackupFrequency.entries.forEach { frequency ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { selected = frequency }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = selected == frequency,
+                            onClick = { selected = frequency }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(frequency.displayName),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(selected); onDismiss() }) {
+                Text(stringResource(R.string.apply))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel))
+            }
+        }
     )
 }
 

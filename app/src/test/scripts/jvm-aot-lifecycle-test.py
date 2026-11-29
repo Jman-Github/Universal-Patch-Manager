@@ -100,7 +100,7 @@ class JvmInstallation(app: android.app.Application) {
  }
 }
 data class JvmLaunch(val command: List<String>, val options: List<String>,
- val mainClass: String, val entryClass: String)
+ val mainClass: String, val entryClass: String, val localeDirectory: String? = null)
 """,
 "Koin.kt": """
 package org.koin.core.context

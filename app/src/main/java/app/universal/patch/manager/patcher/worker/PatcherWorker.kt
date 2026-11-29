@@ -1888,7 +1888,7 @@ class PatcherWorker(
                     }
                     // Code adapted from Morphe, see third-party/NOTICE for more information.
                     // https://github.com/MorpheApp/morphe-manager/pull/1202
-                    val runtime = MorpheJvmRuntime(applicationContext)
+                    val runtime = MorpheJvmRuntime(applicationContext, inputFile.path.takeIf { manualSplitSelectionApplied })
                     activeMorpheRuntime = runtime
                     runtime.execute(
                         runtimeInputFile.absolutePath,

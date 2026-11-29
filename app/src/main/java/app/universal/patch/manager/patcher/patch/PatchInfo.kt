@@ -100,7 +100,7 @@ data class PatchInfo(
                         ?.toImmutableSet()
                         ?.takeIf { it.isNotEmpty() }
                     val versionCodes = parseVersionCodes(map["versionCodes"])
-                    CompatiblePackage(packageName, versions, experimentalVersions, versionCodes)
+                    CompatiblePackage(packageName, versions, experimentalVersions, versionCodes, map["formFactor"] as? String)
                 }
                 ?.toImmutableList()
                 ?.takeIf { it.isNotEmpty() }
@@ -162,7 +162,8 @@ data class CompatiblePackage(
     val packageName: String,
     val versions: ImmutableSet<String>?,
     val experimentalVersions: ImmutableSet<String>? = null,
-    val versionCodes: ImmutableMap<String, ImmutableSet<Long>>? = null
+    val versionCodes: ImmutableMap<String, ImmutableSet<Long>>? = null,
+    val formFactor: String? = null
 )
 
 // Code adapted from Morphe, see third-party/NOTICE for more information

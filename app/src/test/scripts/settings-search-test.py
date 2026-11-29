@@ -88,13 +88,27 @@ fun main() {
         check(results(query as String).any { it.category == category && it.targetId == target &&
             it.title == title && it.destination == Settings.General }) { query }
     }
+    for ((query, title) in listOf(
+        listOf("auto backup", R.string.auto_backup_section),
+        listOf("auto-backup", R.string.auto_backup_section),
+        listOf("backup folder", R.string.auto_backup_folder),
+        listOf("backup keystore", R.string.auto_backup_keystore),
+        listOf("back up everything", R.string.auto_backup_everything),
+        listOf("backup patch bundles", R.string.auto_backup_patch_bundles),
+        listOf("auto backup patch profiles", R.string.auto_backup_patch_profiles),
+        listOf("backup manager settings", R.string.auto_backup_manager_settings),
+        listOf("keystore schedule", R.string.auto_backup_keystore)
+    )) {
+        check(results(query as String).any { it.title == title && it.targetId == title &&
+            it.destination == Settings.ImportExport }) { query }
+    }
     check(results("").isEmpty())
     check(results("  ").isEmpty())
     check(results("unmatched-feature-xyz").isEmpty())
     check(results("merger pin graphs").none { it.title == R.string.patcher_resource_graphs_pinned_title })
     check(matchesSettingsSearch("Pin patcher resource graphs", " graphs\\tpatcher\\npin "))
     check(!matchesSettingsSearch("Pin patcher resource graphs", "pin absent"))
-    println("PASS: pinning and dashboard reset searches, word order, whitespace, and safe navigation")
+    println("PASS: pinning, dashboard reset and auto-backup searches, word order, whitespace, and safe navigation")
 }
 '''
 a = compat.artifact

@@ -26,5 +26,6 @@ data class JvmLaunch(
     val mainClass: String,
     val entryClass: String,
     val runtimeClassPath: String? = null,
-    val nativeLibraryDir: String? = null
+    val nativeLibraryDir: String? = null,
+    val localeDirectory: String? = null
 ) : Parcelable

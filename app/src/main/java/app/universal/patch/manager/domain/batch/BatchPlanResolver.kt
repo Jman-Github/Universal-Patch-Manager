@@ -188,13 +188,13 @@ class BatchPlanResolver(
                         workspace = fs.tempDir
                     )
                     try {
-                        extracted?.file?.let(pm::getPackageInfo)
+                        extracted?.file?.let(pm::getPatchInputInfo)
                     } finally {
                         extracted?.cleanup?.invoke()
                     }
                 }.getOrNull()
             } else {
-                pm.getPackageInfo(file)
+                pm.getPatchInputInfo(file)
             }
         }
         val validRememberedSource = rememberedSourceFile?.takeIf {
@@ -249,13 +249,13 @@ class BatchPlanResolver(
                         workspace = fs.tempDir
                     )
                     try {
-                        extracted?.file?.let(pm::getPackageInfo)
+                        extracted?.file?.let(pm::getPatchInputInfo)
                     } finally {
                         extracted?.cleanup?.invoke()
                     }
                 }.getOrNull()
             } else {
-                pm.getPackageInfo(file)
+                pm.getPatchInputInfo(file)
             }
         }
         val validRetainedOriginal = retainedOriginalFile?.takeIf {
@@ -285,7 +285,7 @@ class BatchPlanResolver(
                 attachedInput
             }
             attachedFile != null -> {
-                val info = pm.getPackageInfo(attachedFile)
+                val info = pm.getPatchInputInfo(attachedFile)
                 if (info == null || info.packageName != resolvedPackageName) {
                     return@withContext blocked(
                         packageName = resolvedPackageName,
@@ -324,7 +324,7 @@ class BatchPlanResolver(
             )
             profile != null -> {
                 val profileFile = File(requireNotNull(profile.apkPath))
-                val profileInfo = pm.getPackageInfo(profileFile)
+                val profileInfo = pm.getPatchInputInfo(profileFile)
                 val profileVersionCode = profileInfo?.let(PackageInfoCompat::getLongVersionCode)
                 if (
                     profileInfo == null ||
@@ -378,7 +378,7 @@ class BatchPlanResolver(
         val bundles = patchBundleRepository.scopedBundleInfoFlow(
             resolvedPackageName,
             input.version,
-            input.versionCode
+            input.versionCode, input
         ).first().filter { it.enabled && it.patches.isNotEmpty() }
 
         if (bundles.isEmpty()) {
@@ -677,7 +677,7 @@ class BatchPlanResolver(
         val bundles = patchBundleRepository.scopedBundleInfoFlow(
             item.packageName,
             input.version,
-            input.versionCode
+            input.versionCode, input
         ).first()
         val selectableByBundle = item.bundles.associate { it.uid to it.patchNames }
         val availabilityEnabled = prefs.patchAvailabilityEnabled.get()

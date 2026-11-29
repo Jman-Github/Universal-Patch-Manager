@@ -167,6 +167,7 @@ data object Patcher : ComplexParameter<Patcher.ViewModelParams> {
         val rememberSignatureWorkflow: Boolean = false,
         val sourceEntryKey: String? = null,
         val useMount: Boolean = false,
+        val deferredRenameSelection: Boolean = false,
     ) : Parcelable
 }
 

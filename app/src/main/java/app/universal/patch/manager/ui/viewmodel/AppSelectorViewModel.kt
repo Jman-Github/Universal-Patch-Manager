@@ -1,5 +1,6 @@
 package app.universal.patch.manager.ui.viewmodel
 
+import app.universal.patch.manager.util.awaitBrowserApk
 import android.app.Application
 import android.content.pm.PackageInfo
 import android.net.Uri
@@ -217,7 +218,21 @@ class AppSelectorViewModel(
         }
     }
 
+    data class BrowserDownload(val pkg: String, val version: String?, val codes: Set<Long>, val since: Long)
+    var browserDownload by androidx.compose.runtime.mutableStateOf<BrowserDownload?>(null)
+        private set
+
+    fun expectDownload(pkg: String, version: String?, codes: Set<Long>) {
+        browserDownload = BrowserDownload(pkg, version, codes, System.currentTimeMillis())
+    }
+
+    suspend fun watchDownload(expected: BrowserDownload) {
+        val file = awaitBrowserApk(pm, expected.pkg, expected.version, expected.codes, expected.since)
+        if (browserDownload == expected) handleStorageFile(file)
+    }
+
     fun handleStorageFile(file: File) = viewModelScope.launch {
+        browserDownload = null
         storageSelectionInProgress = true
         val loadResult = runCatching {
             withContext(Dispatchers.IO) {
@@ -340,12 +355,12 @@ class AppSelectorViewModel(
             val extracted = SplitApkInspector.extractRepresentativeApk(file, splitWorkspace)
                 ?: return null
             try {
-                pm.getPackageInfo(extracted.file)
+                pm.getPatchInputInfo(extracted.file)
             } finally {
                 extracted.cleanup()
             }
         } else {
-            pm.getPackageInfo(file)
+            pm.getPatchInputInfo(file)
         }
 }
 

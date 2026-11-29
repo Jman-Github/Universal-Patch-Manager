@@ -72,6 +72,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
@@ -128,6 +129,13 @@ fun AppSelectorScreen(
     onReviewQueue: () -> Unit = {},
     vm: AppSelectorViewModel = koinViewModel()
 ) {
+    val pending = vm.browserDownload
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(pending, lifecycle) {
+        if (pending != null) lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            vm.watchDownload(pending)
+        }
+    }
     val prefs = koinInject<PreferencesManager>()
     val appNames = koinInject<app.universal.patch.manager.domain.repository.AppNameRepository>()
     val cachedAppNames by appNames.names.collectAsStateWithLifecycle()
@@ -1006,6 +1014,7 @@ private fun VersionSearchChip(
     highlighted: Boolean = false,
     experimental: Boolean = false
 ) {
+    val selector: AppSelectorViewModel = koinViewModel()
     val context = LocalContext.current
     val background = if (highlighted) {
         MaterialTheme.colorScheme.primaryContainer
@@ -1026,6 +1035,7 @@ private fun VersionSearchChip(
     }
     Surface(
         onClick = {
+            selector.expectDownload(packageName, version, versionCodes)
             context.openUrl(buildSearchUrl(packageName, version, versionCodes, searchEngineHost))
         },
         modifier = chipModifier,

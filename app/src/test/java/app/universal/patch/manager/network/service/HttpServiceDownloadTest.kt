@@ -99,6 +99,30 @@ class HttpServiceDownloadTest {
         }
     }
 
+    @Test fun shortenedResponseResumesFromFirstMissingByte() {
+        val next = AtomicInteger(-1)
+        val resumed = AtomicInteger()
+        val fullRequests = AtomicInteger()
+        serve({ exchange ->
+            if (!head(exchange)) {
+                val header = exchange.requestHeaders.getFirst("Range")
+                if (header == null) fullRequests.incrementAndGet()
+                if (header?.startsWith("bytes=0-") == true) {
+                    val end = header.substringAfter('-').toInt()
+                    next.set((end + 1) / 2)
+                    range(exchange, "short")
+                } else {
+                    if (header?.startsWith("bytes=${next.get()}-") == true) resumed.incrementAndGet()
+                    range(exchange)
+                }
+            }
+        }) { address ->
+            assertArrayEquals(payload, download(address))
+            assertEquals(1, resumed.get())
+            assertEquals(0, fullRequests.get())
+        }
+    }
+
     @Test fun ignoredRangesFallBackToOneStream() {
         val fullRequests = AtomicInteger()
         serve({ exchange ->

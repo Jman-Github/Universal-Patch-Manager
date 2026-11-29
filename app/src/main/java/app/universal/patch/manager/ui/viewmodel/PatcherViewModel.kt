@@ -5,6 +5,8 @@ import app.universal.patch.manager.patcher.runtime.PatcherJvm
 import android.app.Activity
 
 import android.app.Application
+import app.universal.patch.manager.util.processExits
+import app.universal.patch.manager.util.describe
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -490,7 +492,7 @@ class PatcherViewModel(
         val bundles = patchBundleRepository.scopedBundleInfoFlow(
             packageName,
             sourceVersionName,
-            sourceVersionCode
+            sourceVersionCode, input.selectedApp
         ).first().associateBy { it.uid }
         if (appliedSelection.isNotEmpty() && bundles.isEmpty()) return false
         val allowIncompatible = prefs.disablePatchVersionCompatCheck.get() ||
@@ -1642,7 +1644,7 @@ class PatcherViewModel(
         applyInstallFailure(adjusted)
     }
 
-    private fun showSignatureMismatchPrompt(
+    private suspend fun showSignatureMismatchPrompt(
         packageName: String,
         plan: InstallerManager.InstallPlan
     ) {
@@ -1654,6 +1656,10 @@ class PatcherViewModel(
             installStatus = null
             packageInstallerStatus = null
             installFailureMessage = null
+        }
+        installerManager.retainedPackageHint(packageName)?.let { hint ->
+            showInstallFailure(hint)
+            return
         }
         pendingSignatureMismatchPlan = plan
         pendingSignatureMismatchPackage = packageName
@@ -2136,7 +2142,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         return patchBundleRepository.scopedBundleInfoFlow(
             packageName,
             input.selectedApp.version,
-            input.selectedApp.versionCode
+            input.selectedApp.versionCode, input.selectedApp
         ).first().associateBy { it.uid }
     }
 
@@ -2657,9 +2663,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             }
 
             val globalBundlesFinal = patchBundleRepository.allBundlesInfoFlow.first()
-            val seenPatchesByBundle = globalBundlesFinal.mapValues { (_, bundle) ->
-                bundle.patches.map { it.name }.toSet()
-            }
             val sanitizedSelectionFinal = sanitizeSelection(appliedSelection, globalBundlesFinal)
             val sanitizedOptionsFinal = sanitizeOptions(appliedOptions, globalBundlesFinal)
             val sanitizedSelectionOriginal = sanitizeSelection(appliedSelection, globalBundlesFinal)
@@ -3001,10 +3004,18 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             runPostCommitPersistenceStep(
                 "Failed to update patch configuration after persistence"
             ) {
-                if (finalPackageName != packageName) {
-                    patchOptionsRepository.saveOptions(finalPackageName, sanitizedOptionsFinal)
+                val scoped = gatherScopedBundles()
+                val preserve = scoped.mapValues { it.value.otherBuildPatches }
+                if (input.deferredRenameSelection) {
+                    val seen = scoped.mapValues { (_, bundle) -> bundle.patches.mapTo(mutableSetOf()) { it.name } }
+                    patchSelectionRepository.updateSelectionWithSeenPatches(finalPackageName, sanitizedSelectionFinal, seen, preserve)
                 }
-                patchOptionsRepository.saveOptions(packageName, sanitizedOptionsOriginal)
+                if (finalPackageName != packageName) {
+                    patchOptionsRepository.saveOptions(finalPackageName, sanitizedOptionsFinal, preserve)
+                }
+                if (finalPackageName == packageName || !input.deferredRenameSelection) {
+                    patchOptionsRepository.saveOptions(packageName, sanitizedOptionsOriginal, preserve)
+                }
                 appliedSelection = sanitizedSelectionOriginal
                 appliedOptions = sanitizedOptionsOriginal
             }
@@ -3463,6 +3474,12 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             appendLine("Information:")
             appendLine("------------")
             appendLine("UPM version: ${BuildConfig.VERSION_NAME}")
+            appendLine("Manager process: ${if (android.os.Process.is64Bit()) "64-bit" else "32-bit"}")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { app.processExits(limit = 5) }.getOrDefault(emptyList()).forEach { exit ->
+                    appendLine("Previous exit: ${exit.processName} (${exit.timestamp}): ${exit.describe()}")
+                }
+            }
             appendLine("Device architecture: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
             appendLine("Device name: $deviceName")
             appendLine("Device model: ${Build.MODEL}")
@@ -4254,7 +4271,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 return
             }
             val backendReason = error.message ?: error.javaClass.simpleName
-            val message = installerManager.formatShizukuFailure(error.status, backendReason)
+            val message = installerManager.formatShizukuFailure(error.status, backendReason, currentPackage)
             packageInstallerStatus = null
             showInstallFailure(message)
         } catch (error: Exception) {
@@ -4983,6 +5000,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     ): Boolean {
         if (plan != null && plan !is InstallerManager.InstallPlan.Shizuku) return false
         if (!automatic || !prefs.autoUninstallWithShizuku.get()) return false
+        if (installerManager.retainedPackageHint(packageName) != null) return false
         if (!installerManager.shizukuStatus(InstallerManager.InstallTarget.PATCHER).availability.available) {
             return false
         }

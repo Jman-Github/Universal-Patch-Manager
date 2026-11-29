@@ -612,6 +612,10 @@ class InstalledAppInfoViewModel(
         stopInstallProgressToasts()
         installResult = null
         isInstalling = false
+        installerManager.retainedPackageHint(packageName)?.let { hint ->
+            markInstallFailure(hint)
+            return
+        }
         pendingSignatureMismatchPackage = packageName
         signatureMismatchPackage = packageName
     }

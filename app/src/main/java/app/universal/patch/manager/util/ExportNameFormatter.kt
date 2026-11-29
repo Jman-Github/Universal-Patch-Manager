@@ -61,7 +61,9 @@ object ExportNameFormatter {
         val sanitizedTemplate = replaceVariables(resolvedTemplate, data)
         val ensuredExtension = ensureExtension(sanitizedTemplate, data.fileExtension)
         val clean = ensuredExtension.trim().ifEmpty { defaultTemplate }
-        return FilenameUtils.sanitize(clean)
+        return FilenameUtils.sanitize(clean, keepScripts = true)
+            .takeIf { it.substringBeforeLast('.').trim('.', '_', '-').isNotBlank() }
+            ?: ensureExtension(FilenameUtils.sanitize(data.packageName), data.fileExtension)
     }
 
     fun preview(

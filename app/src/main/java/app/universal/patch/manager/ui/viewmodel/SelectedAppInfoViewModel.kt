@@ -50,6 +50,7 @@ import app.universal.patch.manager.domain.repository.PatchSelectionRepository.Re
 import app.universal.patch.manager.domain.repository.remapLocalBundles
 import app.universal.patch.manager.domain.repository.toConfiguration
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo
+import app.universal.patch.manager.patcher.patch.PatchBundleInfo.Extensions.selectsPackageRename
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo.Extensions.toPatchSelection
 import app.universal.patch.manager.patcher.patch.PatchBundleType
 import app.universal.patch.manager.patcher.patch.PatchInfo
@@ -382,7 +383,7 @@ class SelectedAppInfoViewModel(
             val target = selectedAppState.value
             val restoredOptions = withContext(Dispatchers.Default) {
                 val bundlePatches = bundleRepository
-                    .scopedBundleInfoFlow(target.packageName, target.version, target.versionCode)
+                    .scopedBundleInfoFlow(target.packageName, target.version, target.versionCode, target)
                     .first()
                     .associate { scoped ->
                         scoped.uid to scoped.forSelection().patches.associateBy(PatchInfo::name)
@@ -457,7 +458,7 @@ class SelectedAppInfoViewModel(
             bundleRepository.awaitReady()
             selectedAppState
                 .flatMapLatest { app ->
-                    bundleRepository.scopedBundleInfoFlow(app.packageName, app.version, app.versionCode)
+                    bundleRepository.scopedBundleInfoFlow(app.packageName, app.version, app.versionCode, app)
                 }
                 .combine(allowUniversalFlow.distinctUntilChanged()) { bundles, allowUniversal ->
                     allowUniversal to bundles
@@ -1103,11 +1104,11 @@ class SelectedAppInfoViewModel(
         if (!file.exists()) return PackageInfoResolution(null)
         val hasApkExtension = file.extension.equals("apk", ignoreCase = true)
         if (hasApkExtension) {
-            pm.getPackageInfo(file)?.let { return PackageInfoResolution(it) }
+            pm.getPatchInputInfo(file)?.let { return PackageInfoResolution(it) }
         }
         if (!SplitApkPreparer.isSplitArchive(file)) {
             return PackageInfoResolution(
-                if (hasApkExtension) null else pm.getPackageInfo(file)
+                if (hasApkExtension) null else pm.getPatchInputInfo(file)
             )
         }
 
@@ -1122,7 +1123,7 @@ class SelectedAppInfoViewModel(
             )
         }
 
-        return PackageInfoResolution(pm.getPackageInfo(file))
+        return PackageInfoResolution(pm.getPatchInputInfo(file))
     }
 
     private data class PackageInfoResolution(
@@ -1741,6 +1742,8 @@ class SelectedAppInfoViewModel(
         return Patcher.ViewModelParams(
             selectedApp = selectedApp,
             selectedPatches = getPatches(bundles, allowIncompatible),
+            deferredRenameSelection = persistConfiguration && (selectionState as? SelectionState.Customized)
+                ?.let { bundles.selectsPackageRename(it.patchSelection) } == true,
             options = getOptionsFiltered(bundles),
             profileId = profile?.uid,
             profileInstallerToken = profileInstallerToken,
@@ -1810,18 +1813,22 @@ class SelectedAppInfoViewModel(
 
             if (!persistConfiguration || !persistState) return@launch
             withContext(Dispatchers.Default) {
-                val seenPatchesByBundle = bundleInfoFlow.first().associate { bundle ->
+                val scoped = bundleInfoFlow.first()
+                // A rename patch chooses its package during execution. Save its configuration once the APK exists.
+                if (selection != null && scoped.selectsPackageRename(selection)) return@withContext
+                val preserve = scoped.associate { it.uid to it.otherBuildPatches }.filterValues { it.isNotEmpty() }
+                val seenPatchesByBundle = scoped.associate { bundle ->
                     bundle.uid to bundle.patches.map(PatchInfo::name).toSet()
                 }
-                selection?.let {
+                if (selection != null || preserve.isNotEmpty()) {
                     selectionRepository.updateSelectionWithSeenPatches(
                         packageName,
-                        it,
-                        seenPatchesByBundle
+                        selection.orEmpty(),
+                        seenPatchesByBundle, preserve
                     )
-                } ?: selectionRepository.resetSelectionForPackage(packageName)
+                } else selectionRepository.resetSelectionForPackage(packageName)
 
-                optionsRepository.saveOptions(packageName, filteredOptions)
+                optionsRepository.saveOptions(packageName, filteredOptions, preserve)
             }
         }.also { configurationUpdateJob = it }
     }

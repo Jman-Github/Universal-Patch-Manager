@@ -52,6 +52,18 @@ class PatchInfoMetadataTest {
         assertNull(PatchInfo.fromMorpheMetadata(metadata).category)
     }
 
+    @Test fun targetApkNarrowsOnlyBuildSpecificPatches() {
+        fun patch(name: String, factor: String?) = PatchInfo.fromMorpheMetadata(mapOf(
+            "name" to name, "compatiblePackages" to listOf(mapOf("packageName" to "test.app", "formFactor" to factor))
+        ))
+        val patches = listOf(patch("phone", "MOBILE"), patch("tv", "TV"), patch("shared", null))
+        val bundle = PatchBundleInfo.Global("Bundle", null, 1, PatchBundleType.MORPHE, true, patches)
+        val scoped = bundle.forPackage("test.app", null, formFactor = "TV")
+        assertEquals(listOf("tv", "shared"), scoped.patches.map { it.name })
+        assertEquals(setOf("phone"), scoped.otherBuildPatches)
+        assertEquals(patches, bundle.forPackage("test.app", null).patches)
+    }
+
     @Test fun existingRuntimesKeepTheirNames() {
         val patch = PatchInfo.fromMorpheMetadata(mapOf("name" to "GmsCore support"))
         assertEquals("GmsCore support", patch.name)

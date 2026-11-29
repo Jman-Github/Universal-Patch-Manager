@@ -1824,7 +1824,7 @@ class BatchPatchCoordinator(
         val bundles = patchBundleRepository.scopedBundleInfoFlow(
             item.packageName,
             item.version,
-            item.versionCode
+            item.versionCode, item.input
         ).first()
         if (item.selection.isNotEmpty() && bundles.isEmpty()) return false
         val selectableByBundle = item.bundles.associate { it.uid to it.patchNames }
@@ -2101,7 +2101,7 @@ class BatchPatchCoordinator(
                                 BatchInstallAttempt()
                             }
                             is InstallResult.Conflict -> BatchInstallAttempt(
-                                install.message ?: "Install conflict"
+                                installerManager.formatFailureHint(PackageInstaller.STATUS_FAILURE_CONFLICT, install.message, targetPackage)
                             )
                             is InstallResult.Failure -> BatchInstallAttempt(
                                 install.message ?: "Install failed"
@@ -2125,7 +2125,10 @@ class BatchPatchCoordinator(
                                 patchedPackageInfo != null &&
                                 pm.getVersionCode(patchedPackageInfo) <
                                 pm.getVersionCode(installedPackageInfo)
-                            if (downgradeWouldOccur) {
+                            val retained = installerManager.retainedPackageHint(targetPackage)
+                            if (retained != null) {
+                                automaticUninstallBlockedMessage = retained
+                            } else if (downgradeWouldOccur) {
                                 automaticUninstallBlockedMessage = app.getString(
                                     R.string.auto_patch_shizuku_downgrade_blocked
                                 )
@@ -2162,7 +2165,7 @@ class BatchPatchCoordinator(
                                 automaticUninstallBlockedMessage
                                     ?: installerManager.formatShizukuFailure(
                                         operation.status,
-                                        operation.message
+                                        operation.message, targetPackage
                                     )
                             )
                         }

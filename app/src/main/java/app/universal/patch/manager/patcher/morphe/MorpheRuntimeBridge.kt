@@ -44,6 +44,18 @@ object MorpheRuntimeBridge {
         appContext = context.applicationContext ?: context
     }
 
+    fun apkFormFactor(apk: File): String? = runCatching {
+        ensureEntryClass().getMethod("apkFormFactor", String::class.java).invoke(null, apk.path) as? String
+    }.getOrNull()
+
+    fun dexMetadata(apk: File): ByteArray? = try {
+        ensureEntryClass().getMethod("dexMetadata", String::class.java, Int::class.javaPrimitiveType)
+            .invoke(null, apk.path, android.os.Build.VERSION.SDK_INT) as? ByteArray
+    } catch (e: Exception) {
+        android.util.Log.d("DexMetadata", "No install profile available for ${apk.name}", e)
+        null
+    }
+
     fun loadMetadata(bundlePath: String): List<PatchInfo> {
         val method = ensureLoadMetadataForBundleMethod()
         val raw = method.invoke(null, bundlePath) as? List<*> ?: emptyList<Any?>()

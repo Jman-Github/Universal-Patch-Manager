@@ -234,6 +234,38 @@ class PM(
             null
         }
 
+    /** A newer Android requirement prevents PackageManager from returning even the APK identity. */
+    fun getPatchInputInfo(file: File): PackageInfo? {
+        getPackageInfo(file)?.let { return it }
+        return runCatching {
+            val input = SharedApkFiles.resolve(file)
+            val base = if (SplitApkPreparer.isSplitArchive(input)) {
+                SplitApkFiles.baseApk(input, app.cacheDir.resolve("split-package-info"), SplitApkPreparer.splitApkEntryNames(input))
+            } else input
+            java.util.zip.ZipFile(base).use { zip ->
+                val entry = zip.getEntry("AndroidManifest.xml") ?: return null
+                val manifest = zip.getInputStream(entry).use { com.reandroid.arsc.chunk.xml.AndroidManifestBlock.load(it) }
+                // Only a base module names the app, and one without a version code cannot be matched
+                if (manifest.isSplit || (manifest.minSdkVersion ?: 0) <= Build.VERSION.SDK_INT) return null
+                val pkg = manifest.packageName?.takeIf(String::isNotBlank) ?: return null
+                val code = manifest.versionCode ?: return null
+                PackageInfo().apply {
+                    packageName = pkg
+                    versionName = manifest.versionName
+                    @Suppress("DEPRECATION")
+                    versionCode = code
+                    applicationInfo = android.content.pm.ApplicationInfo().apply {
+                        packageName = pkg
+                        sourceDir = base.absolutePath
+                        publicSourceDir = base.absolutePath
+                        nonLocalizedLabel = manifest.applicationLabelString
+                        labelRes = manifest.applicationLabelReference ?: 0
+                    }
+                }
+            }
+        }.getOrNull()
+    }
+
     fun getPackageInfo(file: File, includeSigning: Boolean = false): PackageInfo? {
         val resolvedFile = SharedApkFiles.resolve(file)
         val path = if (SplitApkPreparer.isSplitArchive(resolvedFile)) {
@@ -375,7 +407,8 @@ class PM(
         }.await()
     }
 
-    fun launch(pkg: String) = app.packageManager.getLaunchIntentForPackage(pkg)?.let {
+    fun launch(pkg: String) = (app.packageManager.getLaunchIntentForPackage(pkg)
+        ?: app.packageManager.getLeanbackLaunchIntentForPackage(pkg))?.let {
         it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         app.startActivity(it)
     }

@@ -258,11 +258,13 @@ class RootInstaller(
     // Code adapted from Morphe, see third-party/NOTICE for more information
     // https://github.com/MorpheApp/morphe-manager/commit/7e24461c1454b712da4df21440db6f417c94ce58
     suspend fun installAsPlayStore(apkFile: File, userId: Int) = withInstallApkFiles(apkFile, app.cacheDir) { apkFiles ->
-        if (apkFiles.size > 1) {
+        val profile = withContext(Dispatchers.IO) { installProfileOf(apkFiles.first()) }
+        if (apkFiles.size > 1 || profile != null) {
             installPackageFiles(
                 apkFiles,
                 userId = userId,
-                installerPackageNameOverride = PLAY_STORE_INSTALLER_PACKAGE
+                installerPackageNameOverride = PLAY_STORE_INSTALLER_PACKAGE,
+                profile = profile
             )
             return@withInstallApkFiles
         }
@@ -320,7 +322,30 @@ class RootInstaller(
         allowDowngrade: Boolean = false,
         onLog: (String) -> Unit = {},
         installerPackageNameOverride: String? = null,
-        registerCancelCleanup: ((() -> Unit) -> Unit)? = null
+        registerCancelCleanup: ((() -> Unit) -> Unit)? = null,
+        profile: ByteArray? = null
+    ) = withContext(Dispatchers.IO) {
+        val sidecar = profile?.let { bytes ->
+            File.createTempFile("upm-install-", ".dm", app.cacheDir).also { file ->
+                try { file.writeBytes(bytes) } catch (error: Throwable) { file.delete(); throw error }
+            }
+        }
+        try {
+            try {
+                writePackageSession(apkFiles, userId, allowDowngrade, onLog, installerPackageNameOverride, registerCancelCleanup, sidecar)
+            } catch (failure: Exception) {
+                if (sidecar == null || !isDexMetadataRejection(failure.message)) throw failure
+                writePackageSession(apkFiles, userId, allowDowngrade, onLog, installerPackageNameOverride, registerCancelCleanup, null)
+            }
+        } finally {
+            sidecar?.delete()
+        }
+    }
+
+    private suspend fun writePackageSession(
+        apkFiles: List<File>, userId: Int, allowDowngrade: Boolean,
+        onLog: (String) -> Unit, installerPackageNameOverride: String?,
+        registerCancelCleanup: ((() -> Unit) -> Unit)?, profile: File?
     ) = withContext(Dispatchers.IO) {
         require(apkFiles.isNotEmpty()) { "No stock APK files were provided" }
         require(apkFiles.all(File::exists)) { "A stock APK file is missing" }
@@ -408,9 +433,10 @@ class RootInstaller(
 
             var committed = false
             try {
-                apkFiles.forEachIndexed { index, file ->
+                val files = apkFiles.mapIndexed { index, file -> "$index.apk" to file } +
+                    listOfNotNull(profile?.let { "0.dm" to it })
+                files.forEach { (splitName, file) ->
                     kotlin.coroutines.coroutineContext.ensureActive()
-                    val splitName = "$index.apk"
                     val command = rootInstallWriteCommand(
                         created.backend, created.id, splitName, file.absolutePath, file.length()
                     )

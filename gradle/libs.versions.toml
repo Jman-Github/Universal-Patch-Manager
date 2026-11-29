@@ -100,6 +100,7 @@ revanced-library = { group = "app.revanced", name = "revanced-library", version.
 arsclib = { module = "com.github.MorpheApp:ARSCLib", version.ref = "arsclib" }
 
 # Koin
+koin-test = { group = "io.insert-koin", name = "koin-test", version.ref = "koin" }
 koin-android = { group = "io.insert-koin", name = "koin-android", version.ref = "koin" }
 koin-compose = { group = "io.insert-koin", name = "koin-androidx-compose", version.ref = "koin" }
 koin-compose-navigation = { group = "io.insert-koin", name = "koin-androidx-compose-navigation", version.ref = "koin" }

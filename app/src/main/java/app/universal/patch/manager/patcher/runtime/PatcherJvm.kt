@@ -57,7 +57,8 @@ class PatcherJvm private constructor(
     suspend fun run(engine: RuntimeEngine, runtimeClassPath: String?, request: File,
         cancelled: AtomicBoolean, cancelAction: AtomicReference<(() -> Unit)?>,
         onMessage: (String, Map<String, Any?>) -> Unit) {
-        var heap = heapLimitMb(app)
+        val ramMb = totalRamMb(app)
+        var heap = JvmHeapPolicy.limitMb(ramMb, Process.is64Bit())
         var allowAot = true
         while (true) {
             try {
@@ -66,7 +67,7 @@ class PatcherJvm private constructor(
             } catch (failure: StartupFailure) {
                 currentCoroutineContext().ensureActive()
                 if (cancelled.get()) throw CancellationException("Runtime cancelled")
-                val retryHeap = JvmHeapPolicy.minimumMb(Process.is64Bit())
+                val retryHeap = JvmHeapPolicy.minimumMb(ramMb, Process.is64Bit())
                 when {
                     failure.heapNotReserved && heap > retryHeap -> {
                         heap = retryHeap
@@ -134,7 +135,10 @@ class PatcherJvm private constructor(
                 "-XX:-UsePerfData", "-XX:ErrorFile=" + errorFile
             ) + tuning
             val launch = JvmLaunch(installed.command, options,
-                "app.universal.patch.manager.patcher.host.HostMainKt", engine.entry)
+                "app.universal.patch.manager.patcher.host.HostMainKt", engine.entry,
+                localeDirectory = installed.home.resolve("glibc/locale").takeIf {
+                    it.resolve("C.UTF-8/LC_CTYPE").isFile
+                }?.path)
             errorFile.delete()
             val runtime = try {
                 BoundArtRuntimes.get(app).takeJvm(launch)
@@ -172,7 +176,8 @@ class PatcherJvm private constructor(
                             heapNotReserved = earlyExit.heapNotReserved, usedAot = aotOptions.isNotEmpty())
                     }
                     if (first?.get("type") != "started") {
-                        throw StartupFailure(first?.get("error") as? String ?: "The embedded JVM did not start reporting",
+                        val threads = if (first == null && pid > 0) describeStartupThreads(pid) else ""
+                        throw StartupFailure((first?.get("error") as? String ?: "The embedded JVM did not start reporting") + threads,
                             usedAot = aotOptions.isNotEmpty())
                     }
                     started = true
@@ -316,11 +321,26 @@ class PatcherJvm private constructor(
         return channel
     }
 
+    private fun describeStartupThreads(pid: Int): String {
+        val tasks = File("/proc/$pid/task").listFiles() ?: return ""
+        return tasks.take(64).mapNotNull { task ->
+            runCatching {
+                val stat = task.resolve("stat").readText()
+                val close = stat.lastIndexOf(')')
+                val name = stat.substring(stat.indexOf('(') + 1, close)
+                val fields = stat.substring(close + 2).split(' ')
+                "${task.name} $name state=${fields[0]} userTicks=${fields[11]} systemTicks=${fields[12]}"
+            }.getOrNull()
+        }.joinToString(separator = "\n", prefix = "\nJVM thread states at startup timeout:\n")
+    }
+
     companion object {
-        fun heapLimitMb(context: Context): Int {
+        fun heapLimitMb(context: Context): Int = JvmHeapPolicy.limitMb(totalRamMb(context), Process.is64Bit())
+
+        private fun totalRamMb(context: Context): Long {
             val info = ActivityManager.MemoryInfo()
             context.getSystemService(ActivityManager::class.java).getMemoryInfo(info)
-            return JvmHeapPolicy.limitMb(info.totalMem / 1048576, Process.is64Bit())
+            return info.totalMem / 1048576
         }
         @Volatile private var instance: PatcherJvm? = null
         fun get(context: Context): PatcherJvm = instance ?: synchronized(this) {

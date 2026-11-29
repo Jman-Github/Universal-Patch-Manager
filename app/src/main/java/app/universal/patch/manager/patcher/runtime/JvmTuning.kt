@@ -18,6 +18,9 @@ internal object JvmTuning {
         } else {
             listOf("-XX:+UseSerialGC", "-XX:ReservedCodeCacheSize=64m")
         }
-        return listOf("-Djava.awt.headless=true") + tuning + aot
+        val minimum = if (is64Bit) 2 else 1
+        val threads = (java.lang.Runtime.getRuntime().availableProcessors() - 1).coerceIn(minimum, 3)
+        return listOf("-Djava.awt.headless=true", "-XX:CICompilerCount=$threads",
+            "-XX:-UseDynamicNumberOfCompilerThreads") + tuning + aot
     }
 }
