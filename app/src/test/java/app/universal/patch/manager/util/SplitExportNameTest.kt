@@ -15,6 +15,12 @@ class SplitExportNameTest {
         assertEquals("Example.apks", ExportNameFormatter.format("{app name}.apks", metadata))
     }
 
+    @Test fun nonLatinNamesKeepMarksAndSupplementaryLetters() {
+        val name = "हिन्दी𠀀"
+        assertEquals("$name.apks", ExportNameFormatter.format("{app name}", metadata.copy(appName = name)))
+        assertEquals("com.example.apks", ExportNameFormatter.format("{app name}", metadata.copy(appName = "...")))
+    }
+
     @Test fun singleApkExportRetainsExistingExtensionBehavior() {
         val single = metadata.copy(fileExtension = "apk")
         assertEquals("Example.APK", ExportNameFormatter.format("{app name}.APK", single))

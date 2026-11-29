@@ -27,7 +27,7 @@ object SplitArchiveDisplayResolver {
     ): PackageInfo? = withContext(Dispatchers.IO) {
         checkCancelled()
         if (!SplitApkPreparer.isSplitArchive(source, checkCancelled = checkCancelled)) {
-            return@withContext pm.getPackageInfo(source)
+            return@withContext pm.getPatchInputInfo(source)
         }
         workspace.mkdirs()
         val extracted = SplitApkInspector.extractRepresentativeApk(
@@ -36,6 +36,7 @@ object SplitArchiveDisplayResolver {
             maxExtractedBytes = SplitApkPreparer.MAX_EXTRACTED_ENTRY_BYTES,
             maxArchiveEntries = SplitApkPreparer.MAX_ARCHIVE_ENTRIES,
             validateEntryName = SplitApkPreparer::requireSafeArchiveEntryName,
+            requireBase = true,
             checkCancelled = checkCancelled,
             validateEntry = { entry ->
                 if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
@@ -44,7 +45,7 @@ object SplitArchiveDisplayResolver {
             }
         ) ?: return@withContext null
         try {
-            pm.getPackageInfo(extracted.file)
+            pm.getPatchInputInfo(extracted.file)
         } finally {
             extracted.cleanup()
         }
@@ -73,7 +74,7 @@ object SplitArchiveDisplayResolver {
                 ?: extractedApks.firstOrNull()
                 ?: return@withContext null
 
-            packageInfo = pm.getPackageInfo(baseApk)
+            packageInfo = pm.getPatchInputInfo(baseApk)
             if (packageInfo == null) return@withContext null
 
             val resourcesSession = createResourcesForApks(app, extractedApks) ?: return@withContext null

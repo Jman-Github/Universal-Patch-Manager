@@ -283,12 +283,22 @@ class MountInstallerRoutingContractTest {
     fun `renamed packages cannot resolve to mount`() {
         val manager = source("domain/installer/InstallerManager.kt")
         assertTrue(manager.contains("buildSequence(target, sourceFile, allowMount)"))
-        assertTrue(
-            manager.contains(
-                "if (!allowMount && baseInstallerToken(token) == Token.AutoSaved)"
-            )
-        )
+        assertTrue(manager.contains("if (rejectMountToken(token, target, allowMount))"))
         assertTrue(manager.contains("allowMount = false"))
+        assertTrue(rejectMountToken(InstallerManager.Token.AutoSaved, InstallerManager.InstallTarget.PATCHER, false))
+        assertTrue(rejectMountToken(InstallerManager.Token.RootPlayStore, InstallerManager.InstallTarget.PATCHER, false))
+    }
+
+    @Test
+    fun `stock installs reject root mount tokens even when mounting is allowed by default`() {
+        val stock = InstallerManager.InstallTarget.UNPATCHED_APP
+        val patcher = InstallerManager.InstallTarget.PATCHER
+        for (token in listOf(InstallerManager.Token.AutoSaved, InstallerManager.Token.RootPlayStore)) {
+            assertTrue(rejectMountToken(token, stock, allowMount = true))
+            assertFalse(rejectMountToken(token, patcher, allowMount = true))
+        }
+        assertFalse(rejectMountToken(InstallerManager.Token.Internal, stock, allowMount = true))
+        assertFalse(rejectMountToken(InstallerManager.Token.PlayStore, stock, allowMount = true))
     }
 
     @Test
@@ -312,8 +322,7 @@ class MountInstallerRoutingContractTest {
             .substringBefore("private fun availabilityFor(")
             .replace(Regex("\\s+"), " ")
         val rejectedPrimary = sequence.indexOf(
-            "val rejectedPrimaryMount = " +
-                "!allowMount && baseInstallerToken(primary) == Token.AutoSaved"
+            "val rejectedPrimaryMount = rejectMountToken(primary, target, allowMount)"
         )
         val earlyFallback = sequence.indexOf(
             "if (rejectedPrimaryMount && fallback != primary) add(fallback)"
@@ -402,6 +411,10 @@ class MountInstallerRoutingContractTest {
     fun `patcher and saved installs pass mount eligibility`() {
         val patcher = source("ui/viewmodel/PatcherViewModel.kt")
         val saved = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        // The fallback prompt only checks the installer's mode; the plan, with mount eligibility,
+        // is resolved once the prompt is accepted.
+        val fallbackAccept = patcher.substringAfter("fun confirmFallbackInstallPrompt()")
+            .substringBefore("fun dismissFallbackInstallPrompt()")
 
         assertTrue(
             Regex(
@@ -409,8 +422,9 @@ class MountInstallerRoutingContractTest {
                     """(expectedPackage|currentPackageInfo\.packageName)\s*==\s*packageName"""
             )
                 .findAll(patcher)
-                .count() >= 5
+                .count() >= 4
         )
+        assertTrue(fallbackAccept.contains("allowMount = usingMountInstall && expectedPackage == packageName"))
         assertTrue(saved.contains("val allowMount = app.supportsRootMount(targetPackage)"))
         assertTrue(saved.contains("allowMount = allowMount"))
     }
@@ -419,12 +433,13 @@ class MountInstallerRoutingContractTest {
     fun `root recovery states never offer the fallback installer`() {
         val patcher = source("ui/viewmodel/PatcherViewModel.kt")
         val patcherScreen = source("ui/screen/PatcherScreen.kt")
-        val failureHandler = patcher.substringAfter("private fun showInstallFailure(")
+        val failureHandler = patcher.substringAfter("private suspend fun showInstallFailure(")
             .substringBefore("private fun showSignatureMismatchPrompt(")
         val rootMount = patcher.substringAfter("private suspend fun performRootMount(")
             .substringBefore("fun confirmRootDowngrade()")
 
-        assertTrue(failureHandler.contains("if (allowFallback) buildFallbackPrompt(adjusted) else null"))
+        assertTrue(failureHandler.contains("val fallbackPrompt = if (allowFallback && target != null && lastToken != null)"))
+        assertTrue(failureHandler.contains("buildFallbackPrompt(adjusted, target, lastToken, expectedPackage ?: packageName, useMount)"))
         assertTrue(rootMount.contains("is RootMountResult.Busy ->"))
         assertTrue(rootMount.contains("R.string.root_mount_recovery_in_progress"))
         assertTrue(rootMount.contains("result.reason ?: \"Persisted phase: \""))
@@ -545,7 +560,8 @@ class MountInstallerRoutingContractTest {
         assertTrue(batchActions.contains("installerTokenSelectableForPatchedOutput("))
         assertTrue(batchActions.contains("withContext(Dispatchers.IO)"))
         assertFalse(batchActions.contains("patchAvailabilityEnabled"))
-        assertTrue(batchActions.contains("val requestedPackageName = requestedItem.packageName"))
+        assertTrue(batchActions.contains("viewModel.supportsRootMountPackage(requestedItem.key)"))
+        assertTrue(batchActions.contains("viewModel.supportsRootMount(requestedItem.key)"))
         assertTrue(batchActions.contains("val requestedItemKey = Triple("))
         assertTrue(batchActions.contains("if (currentInstallerPickerItemKey != requestedItemKey) return false"))
         assertTrue(batchActions.contains("installerPickerSupportsRootMount = supportsRootMount"))
@@ -556,9 +572,9 @@ class MountInstallerRoutingContractTest {
         assertTrue(batchActions.contains("!requestedItem.useMount &&"))
         assertTrue(batchActions.contains("supportsRootMount = installerPickerSupportsRootMount"))
         assertTrue(batchActions.contains("!installerPickerSupportsRootMountPackage"))
-        assertTrue(batchViewModel.contains("suspend fun supportsRootMount(packageName: String)"))
-        assertTrue(batchViewModel.contains("coordinator.supportsRootMountModeOverride(packageName)"))
-        assertTrue(batchViewModel.contains("fun supportsRootMountPackage(packageName: String)"))
+        assertTrue(batchViewModel.contains("suspend fun supportsRootMount(key: String)"))
+        assertTrue(batchViewModel.contains("coordinator.supportsRootMountModeOverride(key)"))
+        assertTrue(batchViewModel.contains("fun supportsRootMountPackage(key: String)"))
         assertTrue(batchCoordinator.contains("private suspend fun patchSelectionSupportsRootMountModeOverride("))
         assertTrue(batchCoordinator.contains("if (item.hadPatchFailures) return false"))
         assertTrue(batchCoordinator.contains("item.selection.isCompatibleWithInstallerRules("))
@@ -593,7 +609,7 @@ class MountInstallerRoutingContractTest {
         assertTrue(batchCoordinator.contains("verifiedStockSet(extracted.map(packageStateReader::inspect))"))
         assertTrue(batchCoordinator.contains("hasStockSource = stockCandidates.isNotEmpty() || hasSplitStockSource"))
         assertTrue(batchCoordinator.contains("stockIdentityCompatible = stockSource != null || splitStockIdentityCompatible"))
-        assertTrue(batchCoordinator.contains("suspend fun supportsRootMountModeOverride(packageName: String)"))
+        assertTrue(batchCoordinator.contains("suspend fun supportsRootMountModeOverride(key: String)"))
         assertTrue(batchCoordinator.contains("patchedArtifact.splitName == null && patchedArtifact.topology == \"SINGLE\""))
         assertTrue(batchCoordinator.contains("patchedArtifact.splitName == null && patchedArtifact.topology == \"SPLIT\""))
         assertTrue(batchCoordinator.contains("patchedHasSigningCertificate = !patchedArtifact.signerSha256.isNullOrBlank()"))

@@ -1,5 +1,6 @@
 package app.universal.patch.manager.domain.repository
 
+import androidx.room.withTransaction
 import app.universal.patch.manager.data.room.AppDatabase
 import app.universal.patch.manager.data.room.AppDatabase.Companion.generateUid
 import app.universal.patch.manager.data.room.selection.PatchSelection
@@ -9,7 +10,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.map
 
-class PatchSelectionRepository(db: AppDatabase) {
+class PatchSelectionRepository(private val db: AppDatabase) {
     private val dao = db.selectionDao()
     private val resetEventsFlow = MutableSharedFlow<ResetEvent>(extraBufferCapacity = 4)
     val resetEvents: SharedFlow<ResetEvent> = resetEventsFlow.asSharedFlow()
@@ -42,10 +43,21 @@ class PatchSelectionRepository(db: AppDatabase) {
     suspend fun updateSelectionWithSeenPatches(
         packageName: String,
         selection: Map<Int, Set<String>>,
-        patchesByBundle: Map<Int, Set<String>>
-    ) {
-        updateSelection(packageName, selection)
-        saveSeenPatches(packageName, patchesByBundle)
+        patchesByBundle: Map<Int, Set<String>>,
+        preserve: Map<Int, Set<String>> = emptyMap()
+    ) = db.withTransaction {
+        val selected = selection.toMutableMap()
+        val seen = patchesByBundle.toMutableMap()
+        if (preserve.isNotEmpty()) {
+            val previous = getSelection(packageName)
+            preserve.forEach { (uid, hidden) ->
+                val kept = previous[uid].orEmpty().intersect(hidden)
+                if (kept.isNotEmpty()) selected[uid] = selected[uid].orEmpty() + kept
+                seen[uid] = seen[uid].orEmpty() + getSeenPatches(packageName, uid).orEmpty().intersect(hidden)
+            }
+        }
+        updateSelection(packageName, selected)
+        saveSeenPatches(packageName, seen)
     }
 
     suspend fun saveSeenPatches(packageName: String, patchesByBundle: Map<Int, Set<String>>) {

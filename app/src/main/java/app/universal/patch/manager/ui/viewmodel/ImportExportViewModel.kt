@@ -17,6 +17,9 @@ import app.universal.patch.manager.domain.installer.InstallerManager
 import app.universal.patch.manager.domain.manager.AutoClearCacheInterval
 import app.universal.patch.manager.domain.manager.KeystoreManager
 import app.universal.patch.manager.domain.manager.PreferencesManager
+import app.universal.patch.manager.domain.manager.parsePatchSectionKey
+import app.universal.patch.manager.domain.manager.patchSectionKey
+import app.universal.patch.manager.domain.bundles.BundleDiscoveryStateStore
 import app.universal.patch.manager.domain.manager.SearchForUpdatesBackgroundInterval
 import app.universal.patch.manager.domain.manager.BundleUpdateDeliveryMode
 import app.universal.patch.manager.domain.repository.DownloaderPluginRepository
@@ -35,6 +38,7 @@ import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.a
 import app.universal.patch.manager.domain.bundles.PatchBundleChangelogEntry
 import app.universal.patch.manager.domain.repository.remapLocalBundles
 import app.universal.patch.manager.domain.worker.WorkerRepository
+import app.universal.patch.manager.worker.AutoBackupWorker
 import app.universal.patch.manager.patcher.worker.AutoPatchWorker
 import app.universal.patch.manager.domain.bundles.bundleEndpointIdentity
 import app.universal.patch.manager.domain.bundles.toLegacyAwareBundleIndex
@@ -161,7 +165,7 @@ private data class PatchBundleImportSummary(
     val skipped: Int
 )
 
-private data class PatchBundleExportResult(
+internal data class PatchBundleExportResult(
     val exportFile: PatchBundleExportFile,
     val exportedCount: Int,
     val hasLocalSources: Boolean
@@ -181,7 +185,30 @@ data class PatchProfileExportFile(
 @Serializable
 data class ManagerSettingsExportFile(
     val version: Int = 1,
-    val settings: PreferencesManager.SettingsSnapshot
+    val settings: PreferencesManager.SettingsSnapshot,
+    /** Patch selection sections opened or closed by hand; null in backups made before they were saved. */
+    val patchSectionStates: List<PatchSectionStateExport>? = null,
+    /** How often each kind is auto-backed up, by kind; null in backups made before they were saved. */
+    val autoBackup: Map<String, String>? = null,
+    /**
+     * The auto-backup folder: a path, or a document tree URI from the system picker. Access to a
+     * tree stays with the install that chose it, so an import restores only one it can still write
+     * to and offers the rest as where to choose again. Null when none was chosen.
+     */
+    val autoBackupFolder: String? = null
+)
+
+/**
+ * A patch selection section opened or closed by hand. It names its bundle by source address (or
+ * name, for a local bundle) because bundle ids differ between installs.
+ */
+@Serializable
+data class PatchSectionStateExport(
+    val packageName: String,
+    val sectionId: String,
+    val bundleName: String,
+    val bundleDisplayName: String? = null,
+    val bundleSource: String? = null
 )
 
 @Serializable
@@ -225,8 +252,10 @@ internal fun importedBackgroundWorkNeedsNotifications(
     announcementInterval: SearchForUpdatesBackgroundInterval,
     autoClearCacheInterval: AutoClearCacheInterval,
     deliveryMode: BundleUpdateDeliveryMode,
-    autoPatchEnabled: Boolean
+    autoPatchEnabled: Boolean,
+    runtimeInterval: SearchForUpdatesBackgroundInterval = SearchForUpdatesBackgroundInterval.NEVER
 ): Boolean = autoPatchEnabled ||
+    runtimeInterval != SearchForUpdatesBackgroundInterval.NEVER ||
     bundleInterval != SearchForUpdatesBackgroundInterval.NEVER ||
     managerInterval != SearchForUpdatesBackgroundInterval.NEVER ||
     announcementInterval != SearchForUpdatesBackgroundInterval.NEVER ||
@@ -251,9 +280,11 @@ class ImportExportViewModel(
     private val downloaderPluginRepository: DownloaderPluginRepository,
     private val preferencesManager: PreferencesManager,
     private val workerRepository: WorkerRepository,
-    private val installerManager: InstallerManager
+    private val installerManager: InstallerManager,
+    private val discoveryStateStore: BundleDiscoveryStateStore
 ) : ViewModel() {
     data class ImportedNotificationRollback(
+        val runtimeInterval: SearchForUpdatesBackgroundInterval,
         val bundleInterval: SearchForUpdatesBackgroundInterval,
         val managerInterval: SearchForUpdatesBackgroundInterval,
         val announcementInterval: SearchForUpdatesBackgroundInterval,
@@ -763,20 +794,13 @@ class ImportExportViewModel(
     ) {
         require(exportFile.version in 1..2) { "Unsupported patch selection backup version" }
         val bundles = patchBundleRepository.sources.first()
-        val byEndpoint =
-            bundles.mapNotNull { it.asRemoteOrNull?.endpoint?.let(::bundleEndpointIdentity)?.takeIf(String::isNotBlank)?.let { endpoint -> endpoint to it } }
-                .toLegacyAwareBundleIndex()
+        val byEndpoint = bundles.remoteBundleIndex()
 
         var skipped = 0
         for (bundleExport in exportFile.bundles) {
-            val endpoint = bundleExport.source?.let(::bundleEndpointIdentity)?.takeIf(String::isNotBlank)
-            val source = if (endpoint != null) {
-                byEndpoint[endpoint]
-            } else {
-                bundles.singleOrNull {
-                    it.asRemoteOrNull == null && bundleExport.matchesSelectedBundle(it)
-                }
-            }
+            val source = findImportedBundle(
+                bundleExport.source, bundleExport.name, bundleExport.displayName, bundles, byEndpoint
+            )
             if (source == null) {
                 skipped++
                 continue
@@ -792,32 +816,74 @@ class ImportExportViewModel(
         )
     }
 
+    private fun List<PatchBundleSource>.remoteBundleIndex(): Map<String, PatchBundleSource> =
+        mapNotNull { bundle ->
+            bundle.asRemoteOrNull?.endpoint?.let(::bundleEndpointIdentity)?.takeIf(String::isNotBlank)
+                ?.let { endpoint -> endpoint to bundle }
+        }.toLegacyAwareBundleIndex()
+
+    /**
+     * The installed bundle a backup entry belongs to: by source address when it has one, otherwise
+     * the single local bundle with a matching name.
+     */
+    private fun findImportedBundle(
+        source: String?,
+        name: String,
+        displayName: String?,
+        bundles: List<PatchBundleSource>,
+        byEndpoint: Map<String, PatchBundleSource>
+    ): PatchBundleSource? {
+        val endpoint = source?.let(::bundleEndpointIdentity)?.takeIf(String::isNotBlank)
+        return if (endpoint != null) {
+            byEndpoint[endpoint]
+        } else {
+            bundles.singleOrNull { it.asRemoteOrNull == null && bundleNamesMatch(name, displayName, it) }
+        }
+    }
+
+    private suspend fun buildManagerSettingsExportFile() =
+        managerSettingsBackup(
+            preferencesManager, patchBundleRepository, AutoBackupWorker.exportFrequencies(app), AutoBackupWorker.folder(app)
+        )
+
+    /**
+     * Restores backed-up section states onto the bundles installed here. Bundles the backup doesn't
+     * cover keep their current states, as does everything when a backup predates section states.
+     * They're only display state, so a failure is logged and the rest of the import carries on.
+     */
+    private suspend fun importPatchSectionStates(
+        states: List<PatchSectionStateExport>?,
+        settings: PreferencesManager.SettingsSnapshot
+    ) {
+        if (states == null) return
+        try {
+            val bundles = patchBundleRepository.sources.first()
+            val byEndpoint = bundles.remoteBundleIndex()
+            val restored = states.mapNotNull { state ->
+                val bundle = findImportedBundle(
+                    state.bundleSource, state.bundleName, state.bundleDisplayName, bundles, byEndpoint
+                ) ?: return@mapNotNull null
+                bundle.uid to patchSectionKey(state.packageName, bundle.uid, state.sectionId)
+            }
+            preferencesManager.importPatchSectionOverrides(
+                overrides = restored.mapTo(mutableSetOf()) { it.second },
+                restoredBundleUids = restored.mapTo(mutableSetOf()) { it.first },
+                backupExpandsCategories = settings.patchSelectionExpandCategories
+                    ?: preferencesManager.patchSelectionExpandCategories.default
+            )
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e(tag, "Failed to restore patch section states", error)
+        }
+    }
+
     private suspend fun buildPatchSelectionBundleExport(
         bundle: PatchBundleSource
-    ): PatchSelectionBundleExport {
-        val selection = selectionRepository.export(bundle.uid)
-        val options = optionsRepository.export(bundle.uid)
+    ): PatchSelectionBundleExport = patchSelectionBundleBackup(bundle, selectionRepository, optionsRepository)
 
-        return PatchSelectionBundleExport(
-            bundleUid = bundle.uid,
-            name = bundle.name,
-            displayName = bundle.displayName,
-            source = bundle.asRemoteOrNull?.endpoint,
-            selection = selection,
-            options = options
-        )
-    }
-
-    private suspend fun buildPatchSelectionExportFile(): PatchSelectionExportFile {
-        val bundles = patchBundleRepository.sources.first()
-        val exports = bundles.mapNotNull { bundle ->
-            buildPatchSelectionBundleExport(bundle).takeIf { export ->
-                export.selection.isNotEmpty() || !export.options.isNullOrEmpty()
-            }
-        }
-
-        return PatchSelectionExportFile(bundles = exports)
-    }
+    private suspend fun buildPatchSelectionExportFile(): PatchSelectionExportFile =
+        patchSelectionBackup(patchBundleRepository, selectionRepository, optionsRepository)
 
     private fun decodeSelectionBundleImport(
         rawJson: String,
@@ -868,6 +934,15 @@ class ImportExportViewModel(
             return exportEndpoint != null && selectedEndpoint != null && legacyBundleEndpointsMatch(this.source.orEmpty(), selectedEndpoint)
         }
 
+        return bundleNamesMatch(name, displayName, source)
+    }
+
+    /** Whether a backup entry called [name] or [displayName] names the local bundle [source]. */
+    private fun bundleNamesMatch(
+        name: String,
+        displayName: String?,
+        source: PatchBundleSource
+    ): Boolean {
         val exportNames = setOfNotNull(name, displayName)
             .map { it.normalizedBundleIdentifier() }
             .filter(String::isNotBlank)
@@ -1189,7 +1264,7 @@ class ImportExportViewModel(
                                 endpoint,
                                 snapshot.searchUpdate,
                                 snapshot.autoUpdate,
-                                usePrereleases = snapshot.usePrereleases == true && snapshot.useLatest != true,
+                                usePrereleases = snapshot.usePrereleases == true,
                                 useLatest = snapshot.useLatest == true,
                                 useSpecificVersion = snapshot.useSpecificVersion == true,
                                 selectedVersion = snapshot.selectedVersion,
@@ -1338,42 +1413,8 @@ class ImportExportViewModel(
         }
     }
 
-    private suspend fun buildPatchBundleExportResult(): PatchBundleExportResult {
-        val sources = patchBundleRepository.sources.first()
-        val localSources = sources.filter { it.asRemoteOrNull == null }
-        val remoteSources = sources.mapNotNull { it.asRemoteOrNull }
-        val exportedCount = remoteSources.size
-        val positionLookup = sources.withIndex().associate { it.value.uid to it.index }
-
-        val bundles = buildList {
-            remoteSources.mapTo(this) {
-                val changelogHistory = patchBundleRepository.getChangelogHistory(it)
-                PatchBundleSnapshot(
-                    endpoint = it.endpoint,
-                    name = it.name,
-                    displayName = it.displayName,
-                    autoUpdate = it.autoUpdate,
-                    searchUpdate = it.searchUpdate,
-                    usePrereleases = (it as? JsonPatchBundle)?.usePrereleases ?: false,
-                    useLatest = (it as? JsonPatchBundle)?.useLatest ?: false,
-                    useSpecificVersion = (it as? JsonPatchBundle)?.useSpecificVersion,
-                    selectedVersion = (it as? JsonPatchBundle)?.selectedVersion,
-                    enabled = it.enabled,
-                    position = positionLookup[it.uid],
-                    createdAt = it.createdAt,
-                    updatedAt = it.updatedAt,
-                    changelogHistory = changelogHistory
-                )
-            }
-
-        }
-
-        return PatchBundleExportResult(
-            exportFile = PatchBundleExportFile(bundles),
-            exportedCount = exportedCount,
-            hasLocalSources = localSources.isNotEmpty()
-        )
-    }
+    private suspend fun buildPatchBundleExportResult(): PatchBundleExportResult =
+        patchBundlesBackup(patchBundleRepository)
 
     fun exportPatchBundles(target: Uri) = viewModelScope.launch {
         uiSafe(app, R.string.export_patch_bundles_fail, "Failed to export patch bundles") {
@@ -1529,6 +1570,8 @@ class ImportExportViewModel(
                     val previousSettings = preferencesManager.exportSettings()
                     applyImportedManagerSettings(exportFile.settings, previousSettings)
                     try {
+                        AutoBackupWorker.importSettings(app, exportFile.autoBackup, exportFile.autoBackupFolder)
+                        importPatchSectionStates(exportFile.patchSectionStates, exportFile.settings)
                         refreshImportedRepositories(exportFile.settings, previousSettings)
                     } finally {
                         // Settings are already saved even if a later import step fails.
@@ -1559,15 +1602,21 @@ class ImportExportViewModel(
         } else null
         // Activity resume checks disable automatic patching without notification permission.
         // Save the intended Shizuku settings, but enable automatic patching only after permission.
-        preferencesManager.importSettings(
-            deferred?.let {
-                settings.copy(
-                    autoPatchEnabled = false,
-                    autoPatchInstallWithShizuku = it.autoPatchInstallWithShizuku,
-                    autoPatchUninstallOnConflictWithShizuku = it.autoPatchUninstallOnConflictWithShizuku
-                )
-            } ?: settings
-        )
+        val importedSettings = deferred?.let {
+            settings.copy(
+                autoPatchEnabled = false,
+                autoPatchInstallWithShizuku = it.autoPatchInstallWithShizuku,
+                autoPatchUninstallOnConflictWithShizuku = it.autoPatchUninstallOnConflictWithShizuku
+            )
+        } ?: settings
+        patcherRuntimePluginRepository.importSettingsWithRuntimeRestore(importedSettings) { prepared, restore ->
+            preferencesManager.importSettings(prepared, restoreRuntimes = restore)
+        }
+        // Discover keeps its browsing state in memory and an import only recreates the activity, so
+        // apply the imported flag there too. The store then saves its whole current state.
+        settings.patchBundleDiscoveryFiltersExpanded?.let { expanded ->
+            discoveryStateStore.update { it.copy(filtersExpanded = expanded) }
+        }
         deferredImportedAutoPatchSettings = deferred
     }
 
@@ -1603,14 +1652,11 @@ class ImportExportViewModel(
 
     fun exportManagerSettings(target: Uri) = viewModelScope.launch {
         uiSafe(app, R.string.export_manager_settings_fail, "Failed to export manager settings") {
-            val snapshot = preferencesManager.exportSettings()
+            val exportFile = buildManagerSettingsExportFile()
 
             withContext(Dispatchers.IO) {
                 contentResolver.openOutputStream(target, "wt")!!.use { output ->
-                    Json.Default.encodeToStream(
-                        ManagerSettingsExportFile(settings = snapshot),
-                        output
-                    )
+                    Json.Default.encodeToStream(exportFile, output)
                 }
             }
 
@@ -1620,15 +1666,12 @@ class ImportExportViewModel(
 
     fun exportManagerSettings(target: Path) = viewModelScope.launch {
         uiSafe(app, R.string.export_manager_settings_fail, "Failed to export manager settings") {
-            val snapshot = preferencesManager.exportSettings()
+            val exportFile = buildManagerSettingsExportFile()
 
             withContext(Dispatchers.IO) {
                 target.parent?.let { Files.createDirectories(it) }
                 Files.newOutputStream(target).use { output ->
-                    Json.Default.encodeToStream(
-                        ManagerSettingsExportFile(settings = snapshot),
-                        output
-                    )
+                    Json.Default.encodeToStream(exportFile, output)
                 }
             }
 
@@ -1651,18 +1694,10 @@ class ImportExportViewModel(
         }
     }
 
-    private suspend fun buildEverythingExportFile(): EverythingExportFile {
-        val bundleResult = buildPatchBundleExportResult()
-        val profileExport = PatchProfileExportFile(patchProfileRepository.exportProfiles())
-        val settingsExport = ManagerSettingsExportFile(settings = preferencesManager.exportSettings())
-        val selectionExport = buildPatchSelectionExportFile()
-        return EverythingExportFile(
-            patchBundles = bundleResult.exportFile,
-            patchProfiles = profileExport,
-            managerSettings = settingsExport,
-            patchSelection = selectionExport
-        )
-    }
+    private suspend fun buildEverythingExportFile(): EverythingExportFile = everythingBackup(
+        preferencesManager, patchBundleRepository, patchProfileRepository, selectionRepository, optionsRepository,
+        AutoBackupWorker.exportFrequencies(app), AutoBackupWorker.folder(app)
+    )
 
     private suspend fun rollbackImportedNotificationSettings(
         rollback: ImportedNotificationRollback?
@@ -1672,6 +1707,7 @@ class ImportExportViewModel(
         preferencesManager.importSettings(
             PreferencesManager.SettingsSnapshot(
                 announcementPushNotificationInterval = rollback.announcementInterval,
+                backgroundRuntimeUpdateInterval = rollback.runtimeInterval,
                 autoClearCacheInterval = rollback.autoClearCacheInterval,
                 searchForUpdatesBackgroundInterval = rollback.bundleInterval,
                 searchForManagerUpdatesBackgroundInterval = rollback.managerInterval,
@@ -1686,6 +1722,7 @@ class ImportExportViewModel(
     }
 
     private suspend fun syncImportedPeriodicWork() {
+        workerRepository.scheduleRuntimeUpdateWork(preferencesManager.backgroundRuntimeUpdateInterval.get())
         workerRepository.scheduleBundleUpdateNotificationWork(
             preferencesManager.searchForUpdatesBackgroundInterval.get()
         )
@@ -1705,6 +1742,7 @@ class ImportExportViewModel(
     }
 
     private fun suspendImportedPeriodicWork() {
+        workerRepository.scheduleRuntimeUpdateWork(SearchForUpdatesBackgroundInterval.NEVER)
         workerRepository.scheduleBundleUpdateNotificationWork(
             SearchForUpdatesBackgroundInterval.NEVER
         )
@@ -1747,18 +1785,10 @@ class ImportExportViewModel(
                 Log.e(tag, "Failed to update imported downloader plugins", error)
             }
         }
-        if (settings.acknowledgedPatcherRuntimePlugins != null ||
-            settings.trustedPatcherRuntimePluginsJson != null ||
-            settings.patcherRuntimePluginSourcesJson != null
+        if (settings.patcherRuntimePluginSourcesJson == null &&
+            (settings.acknowledgedPatcherRuntimePlugins != null || settings.trustedPatcherRuntimePluginsJson != null)
         ) {
             patcherRuntimePluginRepository.reload()
-            try {
-                patcherRuntimePluginRepository.updateCheck()
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                Log.e(tag, "Failed to update imported patcher runtime plugins", error)
-            }
         }
         patchBundleRepository.reload()
     }
@@ -1794,6 +1824,7 @@ class ImportExportViewModel(
             ).permissionGranted
 
         val backgroundNotificationsEnabled = importedBackgroundWorkNeedsNotifications(
+            runtimeInterval = preferencesManager.backgroundRuntimeUpdateInterval.get(),
             bundleInterval = bundleInterval,
             managerInterval = managerInterval,
             announcementInterval = announcementInterval,
@@ -1808,6 +1839,8 @@ class ImportExportViewModel(
             needsShizukuPermission = needsShizukuPermission,
             notificationRollback = if (backgroundNotificationsEnabled) {
                 ImportedNotificationRollback(
+                    runtimeInterval = previousSettings.backgroundRuntimeUpdateInterval
+                        ?: SearchForUpdatesBackgroundInterval.NEVER,
                     bundleInterval = previousSettings.searchForUpdatesBackgroundInterval
                         ?: SearchForUpdatesBackgroundInterval.NEVER,
                     managerInterval = previousSettings.searchForManagerUpdatesBackgroundInterval
@@ -1893,6 +1926,9 @@ class ImportExportViewModel(
                     applyImportedManagerSettings(settings, previousSettings)
                     val importToasts = mutableMapOf<EverythingImportToast, String>()
                     try {
+                        AutoBackupWorker.importSettings(
+                            app, exportFile.managerSettings.autoBackup, exportFile.managerSettings.autoBackupFolder
+                        )
                         refreshImportedRepositories(settings, previousSettings)
                         importPatchBundleExportFile(exportFile.patchBundles) {
                             importToasts[EverythingImportToast.PATCH_BUNDLES] = it
@@ -1903,6 +1939,8 @@ class ImportExportViewModel(
                         importPatchSelectionExportFile(exportFile.patchSelection) {
                             importToasts[EverythingImportToast.PATCH_SELECTION] = it
                         }
+                        // After the bundles above, so section states can find them.
+                        importPatchSectionStates(exportFile.managerSettings.patchSectionStates, settings)
                     } finally {
                         // Settings are already saved even if a later import step fails.
                         finishManagerSettingsImport(previousSettings)
@@ -1922,3 +1960,110 @@ class ImportExportViewModel(
         val aliases = arrayOf(KeystoreManager.DEFAULT_ALIAS, KeystoreManager.LEGACY_DEFAULT_ALIAS, "ReVanced Key")
     }
 }
+
+/**
+ * The manager settings as "Export manager settings" writes them, with [autoBackup] and
+ * [autoBackupFolder] as the auto-backup schedule of [ManagerSettingsExportFile].
+ */
+internal suspend fun managerSettingsBackup(
+    preferencesManager: PreferencesManager,
+    patchBundleRepository: PatchBundleRepository,
+    autoBackup: Map<String, String>?,
+    autoBackupFolder: String?
+): ManagerSettingsExportFile {
+    val bundlesByUid = patchBundleRepository.sources.first().associateBy { it.uid }
+    val sections = preferencesManager.patchSelectionSectionOverrides.get().mapNotNull { key ->
+        val parts = parsePatchSectionKey(key) ?: return@mapNotNull null
+        // Keys of bundles removed since stay behind in storage; there's nothing to restore them to.
+        val bundle = bundlesByUid[parts.bundleUid] ?: return@mapNotNull null
+        PatchSectionStateExport(
+            packageName = parts.packageName,
+            sectionId = parts.sectionId,
+            bundleName = bundle.name,
+            bundleDisplayName = bundle.displayName,
+            bundleSource = bundle.asRemoteOrNull?.endpoint
+        )
+    }.sortedWith(compareBy({ it.packageName }, { it.bundleName }, { it.sectionId }))
+    return ManagerSettingsExportFile(
+        settings = preferencesManager.exportSettings(),
+        patchSectionStates = sections,
+        autoBackup = autoBackup,
+        autoBackupFolder = autoBackupFolder
+    )
+}
+
+/** The remote patch sources as "Export patch bundles" writes them. Local bundles have no address to restore from. */
+internal suspend fun patchBundlesBackup(patchBundleRepository: PatchBundleRepository): PatchBundleExportResult {
+    val sources = patchBundleRepository.sources.first()
+    val localSources = sources.filter { it.asRemoteOrNull == null }
+    val remoteSources = sources.mapNotNull { it.asRemoteOrNull }
+    val positionLookup = sources.withIndex().associate { it.value.uid to it.index }
+
+    val bundles = remoteSources.map {
+        PatchBundleSnapshot(
+            endpoint = it.endpoint,
+            name = it.name,
+            displayName = it.displayName,
+            autoUpdate = it.autoUpdate,
+            searchUpdate = it.searchUpdate,
+            usePrereleases = (it as? JsonPatchBundle)?.usePrereleases ?: false,
+            useLatest = (it as? JsonPatchBundle)?.useLatest ?: false,
+            useSpecificVersion = (it as? JsonPatchBundle)?.useSpecificVersion,
+            selectedVersion = (it as? JsonPatchBundle)?.selectedVersion,
+            enabled = it.enabled,
+            position = positionLookup[it.uid],
+            createdAt = it.createdAt,
+            updatedAt = it.updatedAt,
+            changelogHistory = patchBundleRepository.getChangelogHistory(it)
+        )
+    }
+
+    return PatchBundleExportResult(
+        exportFile = PatchBundleExportFile(bundles),
+        exportedCount = remoteSources.size,
+        hasLocalSources = localSources.isNotEmpty()
+    )
+}
+
+/** The patch selection and options saved for [bundle], as "Export patch selection" writes them. */
+internal suspend fun patchSelectionBundleBackup(
+    bundle: PatchBundleSource,
+    selectionRepository: PatchSelectionRepository,
+    optionsRepository: PatchOptionsRepository
+): PatchSelectionBundleExport = PatchSelectionBundleExport(
+    bundleUid = bundle.uid,
+    name = bundle.name,
+    displayName = bundle.displayName,
+    source = bundle.asRemoteOrNull?.endpoint,
+    selection = selectionRepository.export(bundle.uid),
+    options = optionsRepository.export(bundle.uid)
+)
+
+/** The patch selections and options of every bundle that has any. */
+internal suspend fun patchSelectionBackup(
+    patchBundleRepository: PatchBundleRepository,
+    selectionRepository: PatchSelectionRepository,
+    optionsRepository: PatchOptionsRepository
+): PatchSelectionExportFile = PatchSelectionExportFile(
+    bundles = patchBundleRepository.sources.first().mapNotNull { bundle ->
+        patchSelectionBundleBackup(bundle, selectionRepository, optionsRepository).takeIf { export ->
+            export.selection.isNotEmpty() || !export.options.isNullOrEmpty()
+        }
+    }
+)
+
+/** Everything "Export everything" writes: bundles, profiles, manager settings and patch selections. */
+internal suspend fun everythingBackup(
+    preferencesManager: PreferencesManager,
+    patchBundleRepository: PatchBundleRepository,
+    patchProfileRepository: PatchProfileRepository,
+    selectionRepository: PatchSelectionRepository,
+    optionsRepository: PatchOptionsRepository,
+    autoBackup: Map<String, String>?,
+    autoBackupFolder: String?
+): EverythingExportFile = EverythingExportFile(
+    patchBundles = patchBundlesBackup(patchBundleRepository).exportFile,
+    patchProfiles = PatchProfileExportFile(patchProfileRepository.exportProfiles()),
+    managerSettings = managerSettingsBackup(preferencesManager, patchBundleRepository, autoBackup, autoBackupFolder),
+    patchSelection = patchSelectionBackup(patchBundleRepository, selectionRepository, optionsRepository)
+)

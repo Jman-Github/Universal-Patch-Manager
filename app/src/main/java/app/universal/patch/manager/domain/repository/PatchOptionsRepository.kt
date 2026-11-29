@@ -63,11 +63,13 @@ class PatchOptionsRepository(
         }
     }
 
-    suspend fun saveOptions(packageName: String, options: Options) {
+    suspend fun saveOptions(packageName: String, options: Options, preserve: Map<Int, Set<String>> = emptyMap()) {
         patchOptionInputManager.updateReferences {
+            val keepByGroup = mutableMapOf<Int, Set<String>>()
             dao.updateOptions(options.entries.associate { (sourceUid, bundlePatchOptions) ->
                 val groupId = getOrCreateGroup(sourceUid, packageName)
 
+                preserve[sourceUid]?.let { keepByGroup[groupId] = it }
                 groupId to bundlePatchOptions.flatMap { (patchName, patchOptions) ->
                     patchOptions.mapNotNull { (key, value) ->
                         val serialized = try {
@@ -80,7 +82,7 @@ class PatchOptionsRepository(
                         Option(groupId, patchName, key, serialized)
                     }
                 }
-            })
+            }, keepByGroup)
         }
     }
 

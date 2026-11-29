@@ -818,24 +818,22 @@ class SignatureMetadataInjectorViewModel(
                     }
                     val packageName = packageInfo.packageName
                     val label = with(pm) { packageInfo.label() }
-                    val requestedPlan = withContext(Dispatchers.IO) {
-                        installerToken?.let { token ->
-                            installerManager.resolvePlanForToken(
-                                token = token,
-                                target = InstallerManager.InstallTarget.PATCHER,
-                                sourceFile = result.outputFile,
-                                expectedPackage = packageName,
-                                sourceLabel = label
-                            ) ?: error(
-                                app.getString(R.string.installer_status_not_supported)
-                            )
-                        } ?: resolveConfiguredInstallerPlan(
-                            result = result,
-                            packageName = packageName,
-                            label = label,
-                            targetIsSplit = targetIsSplit
+                    val requestedPlan = installerToken?.let { token ->
+                        installerManager.resolvePlanForToken(
+                            token = token,
+                            target = InstallerManager.InstallTarget.PATCHER,
+                            sourceFile = result.outputFile,
+                            expectedPackage = packageName,
+                            sourceLabel = label
+                        ) ?: error(
+                            app.getString(R.string.installer_status_not_supported)
                         )
-                    }
+                    } ?: resolveConfiguredInstallerPlan(
+                        result = result,
+                        packageName = packageName,
+                        label = label,
+                        targetIsSplit = targetIsSplit
+                    )
                     val plan = if (
                         targetIsSplit &&
                         requestedPlan is InstallerManager.InstallPlan.Mount
@@ -1168,7 +1166,7 @@ class SignatureMetadataInjectorViewModel(
         afterInstall.changedSince(beforeInstall) && afterInstall.matches(apkFiles)
     }
 
-    private fun resolveConfiguredInstallerPlan(
+    private suspend fun resolveConfiguredInstallerPlan(
         result: SignatureMetadataInjectorResult,
         packageName: String,
         label: String?,
@@ -1176,7 +1174,7 @@ class SignatureMetadataInjectorViewModel(
     ): InstallerManager.InstallPlan {
         val target = InstallerManager.InstallTarget.PATCHER
 
-        fun resolve(token: InstallerManager.Token): InstallerManager.InstallPlan? {
+        suspend fun resolve(token: InstallerManager.Token): InstallerManager.InstallPlan? {
             if (token == InstallerManager.Token.None) return null
             if (targetIsSplit && token == InstallerManager.Token.AutoSaved) return null
             return installerManager.resolvePlanForToken(
@@ -1188,10 +1186,10 @@ class SignatureMetadataInjectorViewModel(
             )
         }
 
-        val primaryToken = installerManager.getPrimaryToken()
+        val primaryToken = withContext(Dispatchers.IO) { installerManager.getPrimaryToken() }
         resolve(primaryToken)?.let { return it }
 
-        val fallbackToken = installerManager.getFallbackToken()
+        val fallbackToken = withContext(Dispatchers.IO) { installerManager.getFallbackToken() }
         if (fallbackToken != primaryToken) {
             resolve(fallbackToken)?.let { fallbackPlan ->
                 appendLog(

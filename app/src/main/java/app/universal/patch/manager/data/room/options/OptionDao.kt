@@ -63,10 +63,14 @@ abstract class OptionDao {
     @Query("DELETE FROM options WHERE `group` = :groupId")
     protected abstract suspend fun clearGroup(groupId: Int)
 
+    @Query("DELETE FROM options WHERE `group` = :groupId AND patch_name NOT IN (:preserve)")
+    protected abstract suspend fun clearExcept(groupId: Int, preserve: Set<String>)
+
     @Transaction
-    open suspend fun updateOptions(options: Map<Int, List<Option>>) =
+    open suspend fun updateOptions(options: Map<Int, List<Option>>, preserve: Map<Int, Set<String>> = emptyMap()) =
         options.forEach { (groupId, options) ->
-            clearGroup(groupId)
-            insertOptions(options)
+            val kept = preserve[groupId].orEmpty()
+            if (kept.isEmpty()) clearGroup(groupId) else clearExcept(groupId, kept)
+            insertOptions(options.filter { it.patchName !in kept })
         }
 }

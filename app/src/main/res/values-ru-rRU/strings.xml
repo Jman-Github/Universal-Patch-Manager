@@ -7,6 +7,8 @@
     <string name="patch_bundle_file_import_dialog_title">Добавить пакет патчей?</string>
     <string name="patch_bundle_file_import_dialog_message">Добавить этот файл пакета патчей как локальный набор исправлений?</string>
     <string name="manager">Менеджер</string>
+    <string name="plugin_host_permission_label">Хост плагина UP Manager</string>
+    <string name="downloader_host_permission_label">Хост загрузки UP Manager</string>
     <string name="toast_copied_to_clipboard">Скопировано</string>
     <string name="downloader_plugin_url_copied">URL плагина загрузчика скопирован</string>
     <string name="runtime_plugin_url_copied">URL плагина Runtime скопирован</string>
@@ -40,6 +42,7 @@
     <string name="bundle_type_label">Тип пакета</string>
     <string name="bundle_type_revanced">Тип пакета ReVanced</string>
     <string name="bundle_type_morphe">Тип пакета Morphe</string>
+    <string name="bundle_type_reseam">Reseam</string>
     <string name="bundle_type_ample">Тип пакета Ample</string>
     <string name="android_11_bug_dialog_title">Android 11 ошибка</string>
     <string name="android_11_bug_dialog_description">Разрешение на установку приложения необходимо предоставить заранее, чтобы избежать ошибки в системе Android 11, которая негативно повлияет на пользовательский опыт.</string>
@@ -201,6 +204,7 @@
     <string name="apk_source_downloaded">Использование загруженного APK</string>
     <string name="legacy_import_failed">Не удалось импортировать устаревшие настройки</string>
     <string name="auto_updates_dialog_title">Настроить обновление</string>
+    <string name="auto_updates_dialog_manager">UP Manager</string>
     <string name="auto_updates_dialog_note">Эти настройки можно изменить позже.</string>
     <string name="background_manager_update">Фоновое обновление менеджера</string>
     <string name="background_bundle_update">Фоновые обновления пакета</string>
@@ -255,6 +259,7 @@
         <item quantity="many">Найдено обновления пакетов патчей</item>
         <item quantity="other">Найдено обновления пакетов патчей</item>
     </plurals>
+    <string name="manager_updates_notification_title">Обнаружено обновление UP Manager</string>
     <string name="manager_updates_notification_available">Доступно новое обновление для менеджера: %1$s</string>
     <string name="announcement_notification_title">Новое ReVanced объявление</string>
     <string name="never">Никогда</string>
@@ -413,8 +418,6 @@
     <string name="lsposed_module_action_order_description">Выберите порядок расположения кнопок действий модуля LSPosed</string>
     <string name="lsposed_module_action_visibility_title">Скрыть кнопки действий модуля LSPosed</string>
     <string name="lsposed_module_action_visibility_description">Выберите, какие кнопки действий модуля LSPosed будут отображаться</string>
-    <string name="lsposed_module_action_visibility_reset">Показать все кнопки действий</string>
-    <string name="lsposed_module_action_order_reset">Сбросить порядок по умолчанию</string>
     <string name="lsposed_uninstall">Деинсталлировать</string>
     <string name="lsposed_forget">Забыть</string>
     <string name="lsposed_busy_opening">Открытие LSPosed…</string>
@@ -457,6 +460,9 @@
     <string name="lsposed_error_open_apk">Не удается открыть выбранный APK.</string>
     <string name="lsposed_error_local_reinstall_only">Только локальные модули могут быть переустановлены из хранилища приложений.</string>
     <string name="lsposed_error_saved_apk_missing">Сохраненный APK больше не доступен. Добавьте его снова из хранилища.</string>
+    <string name="lsposed_error_no_stable_release">Стабильная версия не найдена.</string>
+    <string name="lsposed_error_invalid_apk">Выбранный файл не является действительным APK.</string>
+    <string name="lsposed_error_not_module">Этот APK не является модулем LSPosed.</string>
     <string name="lsposed_unknown_version">Неизвестный</string>
     <string name="lsposed_github_release">GitHub релиз %1$s</string>
     <string name="lsposed_github_releases">GitHub релизы</string>
@@ -654,7 +660,6 @@
     <string name="export_manager_settings_fail">Не удалось экспортировать настройки менеджера: %s</string>
     <string name="export_manager_settings_success">Экспортированные настройки менеджера</string>
     <string name="export_everything">Экспортировать всё</string>
-    <string name="export_everything_description">Экспорт выбранных патчей и параметров, пакетов патчей, профилей патчей и настроек менеджера в один JSON файл (хранилище ключей не включено)</string>
     <string name="export_everything_fail">Не удалось экспортировать файл резервной копии: %s</string>
     <string name="export_everything_success">Экспортированный файл резервной копии</string>
     <string name="reset_patch_selection">Сбросить выбор патчей</string>
@@ -702,8 +707,6 @@
     <string name="batch_result_action_order_title">Порядок кнопок действий с результатами пакетной обработки</string>
     <string name="batch_result_action_visibility_title">Скрыть кнопки действий с результатами пакетной обработки</string>
     <string name="batch_result_action_install_or_open">Установить или открыть приложение</string>
-    <string name="batch_result_action_order_reset">Сбросить порядок по умолчанию</string>
-    <string name="batch_result_action_visibility_reset">Показать все кнопки действий</string>
     <string name="saved_app_action_order_title">Сохранен порядок кнопок действий программы</string>
     <string name="saved_app_action_order_description">Выберите порядок расположения сохраненных кнопок действий программы</string>
     <string name="saved_app_action_visibility_title">Скрыть сохраненные кнопки действий программы</string>
@@ -712,8 +715,6 @@
     <string name="patch_profile_action_order_description">Выберите порядок расположения кнопок действий профиля патча</string>
     <string name="patch_profile_action_visibility_title">Скрыть кнопки действий профиля патча</string>
     <string name="patch_profile_action_visibility_description">Выберите, какие кнопки действий профиля патча отображаться</string>
-    <string name="patch_profile_action_visibility_reset">Показать все кнопки действий</string>
-    <string name="patch_profile_action_order_reset">Сбросить порядок по умолчанию</string>
     <string name="minimal_patch_selection_view_title">Использовать вид минимального патча</string>
     <string name="patch_selection_version_tags_title">Теги версий патчей</string>
     <string name="patch_selection_version_tags_description">Показывать теги версий патчей на экране выбора</string>
@@ -722,13 +723,7 @@
     <string name="patch_selection_action_visibility_description">Выберите, какие кнопки действий выбора патча будут отображаться</string>
     <string name="patch_selection_action_visibility_forced_note">Некоторые действия принудительно скрыты другими настройками</string>
     <string name="patch_selection_action_forced_hidden_profiles_disabled">Принудительно скрыт, поскольку Профили Патчей скрыты в Общих настройках</string>
-    <string name="patch_selection_action_visibility_reset">Показать все кнопки</string>
-    <string name="patch_selection_action_order_reset">Сбросить</string>
-    <string name="patch_bundle_action_order_reset">Сбросить</string>
     <string name="patch_bundle_action_toggle_label">Включить/Выключить</string>
-    <string name="patch_bundle_action_visibility_reset">Показать все кнопки</string>
-    <string name="saved_app_action_order_reset">Сбросить</string>
-    <string name="saved_app_action_visibility_reset">Показать все кнопки</string>
     <string name="patch_selection_confirm_deselect_bundle_title">Отменить выбор пакета?</string>
     <string name="patch_selection_confirm_deselect_bundle_message">Это очищает каждый выбранный патч, предоставленный %1$s.</string>
     <string name="patch_selection_confirm_deselect_all_title">Отменить выбор всех патчей?</string>
@@ -777,8 +772,6 @@
     <string name="downloader_import_url_hint">https://github.com/...</string>
     <string name="downloader_no_url_sources">Источники URL не добавлены.</string>
     <string name="downloader_source_auto_update">Авто обновление</string>
-    <string name="downloader_source_latest">Последний</string>
-    <string name="downloader_source_prerelease">Пред релиз</string>
     <string name="downloader_source_repo_url">Репозиторий URL</string>
     <string name="downloader_source_settings_title">%1$s настройки</string>
     <string name="downloader_source_delete_title">Удалить</string>
@@ -802,6 +795,8 @@
     <string name="trust">Доверять</string>
     <string name="downloader_plugin_revoke_trust">Отозвать доверие</string>
     <string name="downloader_plugin_trust_dialog_title">Доверять</string>
+    <string name="downloader_plugin_revoke_trust_dialog_title">Отозвать доверие</string>
+    <string name="downloader_plugin_trust_dialog_body">Продолжение позволит плагину для скачивания запускать код патчера внутри UP Manager. Доверять только плагинам для скачивания из источников, которым вы доверяете.</string>
     <string name="downloader_plugin_trust_dialog_signature">Подпись</string>
     <string name="downloader_plugin_trust_dialog_plugin">Плагин</string>
     <string name="downloader_plugin_view_error">Просмотр сведений об ошибке</string>
@@ -863,7 +858,6 @@
     <string name="storage_ui_temporary_workspace">UI временное рабочее место</string>
     <string name="storage_ui_temporary_workspace_description">Временные файлы для активных UI потоков</string>
     <string name="storage_other_internal_data">Другие внутренние данные</string>
-    <string name="storage_other_internal_data_description">Приватные данные приложения не перечислены в другой строке хранения</string>
     <string name="storage_external_cache">Внешний кэш</string>
     <string name="storage_external_cache_description">Кэшируйте файлы, хранящиеся во внешних папках приложений</string>
     <string name="storage_external_files">Внешние файлы</string>
@@ -879,14 +873,12 @@
     <string name="storage_clear_area_dialog_title">Очистить %1$s?</string>
     <string name="storage_clear_area_warning_title">Очистить %1$s навсегда?</string>
     <string name="storage_area_cleared">Очищено %1$s: %2$s</string>
-    <string name="storage_manage_area">Управлять</string>
     <string name="storage_cache_cleared">Очистка %1$s из кэша</string>
     <string name="storage_cache_clear_failed">Не удалось очистить кэш</string>
     <string name="storage_open_app_storage_settings">Открыть настройки хранилища приложений Android</string>
     <string name="storage_open_app_storage_settings_failed">Не удалось открыть настройки хранилища приложений</string>
     <string name="storage_calculating">Вычисление...</string>
     <string name="storage_empty">Пустой</string>
-    <string name="storage_item_count">%1$d файлов, %2$d папок</string>
     <string name="storage_not_available">Недоступно</string>
     <string name="system">Система</string>
     <string name="light">Светлая</string>
@@ -913,12 +905,10 @@
     <string name="morphe_bytecode_mode">Режим обработки байт-кода Morphe</string>
     <string name="morphe_bytecode_mode_description">Контролирует как Morphe выполняется исполняемый файл bytecode во время патча. Применяется только к Morphe runtime</string>
     <string name="morphe_bytecode_mode_fast">Быстрый (Рекомендовано)</string>
-    <string name="morphe_bytecode_mode_full">Полный</string>
     <string name="reset_to_recommended">Сбросить</string>
     <string name="reset_to_default">Сбросить по умолчанию</string>
     <string name="patcher_auto_collapse_steps">Автоматически свернуть завершенные шаги патчера</string>
     <string name="patcher_auto_collapse_steps_description">Автоматически сворачивать каждый виджет хода работы программы патча после завершения всех его шагов</string>
-    <string name="patcher_auto_expand_steps">Автоматически развернуть шаги выполнения</string>
     <string name="patcher_auto_expand_steps_description">Автоматически разворачивать виджет прогресса патчера при его запуске</string>
     <string name="patcher_auto_expand_running_steps_exclusive">Только автоматически развертывать активную основную категорию</string>
     <string name="patcher_auto_expand_running_steps_exclusive_description">При включении автоматического развертывания оставляйте развернутую только текущую главную категорию патчера, а под шаги не разворачивайтесь автоматически</string>
@@ -1178,7 +1168,6 @@
     <string name="split_installer_log_jump_latest">Перейти к последней записи журнала</string>
     <string name="tools_keystore_creator_title">Создать хранилище ключей</string>
     <string name="tools_keystore_creator_description">Создаёт новое хранилище ключей с собственным псевдонимом, паролями и форматом вывода.</string>
-    <string name="tools_keystore_creator_info">Сгенерируйте новое хранилище ключей подписи и сохраните его, используя выбранный режим выбора файлов.</string>
     <string name="tools_keystore_creator_format_title">Формат хранилища ключей</string>
     <string name="tools_keystore_creator_action">Создать хранилище ключей</string>
     <string name="tools_keystore_creator_created">Хранилище ключей создано.</string>
@@ -1819,7 +1808,6 @@
     <string name="manual_update_check_description">Проверка обновлений вручную</string>
     <string name="patches_and_manager">Пакеты патчей &amp; Менеджер</string>
     <string name="update_on_metered_connections">Обновление по лимитным соединениям</string>
-    <string name="update_on_metered_connections_description">Разрешить обновления патчей и менеджеров по сетям с лимитным трафиком</string>
     <string name="update_checking_manager">Проверка обновлений при запуске</string>
     <string name="manager_prereleases">Использовать пред релизы</string>
     <string name="update_published">Опубликовано %s</string>
@@ -2000,8 +1988,6 @@
     <string name="export">Экспорт</string>
     <string name="confirm">Подтвердить</string>
     <string name="patcher_runtime_plugins">Патчер Runtimes</string>
-    <string name="patcher_runtime_import_url">Импорт источник runtime</string>
-    <string name="patcher_runtime_import_url_description">Добавьте плагины runtime из GitHub репозитория или релиза APK URL</string>
     <string name="patcher_runtime_import_url_hint">https://github.com/...</string>
     <string name="patcher_runtime_import_failed">Не удалось импортировать источник runtime: %1$s</string>
     <string name="patcher_runtime_update_failed">Не удалось обновить источник runtime: %1$s</string>
@@ -2024,7 +2010,6 @@
     <string name="patcher_runtime_uninstall_description">Вы уверены, что хотите деинсталлировать %1$s?</string>
     <string name="patcher_runtime_uninstall_success">Удалено %1$s</string>
     <string name="patcher_runtime_uninstall_failed">Не удалось удалить %1$s</string>
-    <string name="patcher_runtime_type_label">Тип:</string>
     <string name="patcher_runtime_trust_dialog_title">Доверять</string>
     <string name="import_button">Импорт</string>
     <string name="use_latest_release">Использовать последний релиз</string>

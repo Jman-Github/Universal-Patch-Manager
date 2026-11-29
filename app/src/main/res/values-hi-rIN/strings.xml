@@ -309,13 +309,7 @@
     <string name="patch_selection_version_tags_description">चयन स्क्रीन में पैच पर संस्करण टैग दिखाएं</string>
     <string name="patch_selection_action_visibility_title">पैच चयन के  कार्यवाही बटन छिपाएँ</string>
     <string name="patch_selection_action_visibility_description">कौन से पैच चयन के कार्यवाही बटन दिखाए जाएं वह चुनें</string>
-    <string name="patch_selection_action_visibility_reset">सभी कार्यवाही बटन दिखाएँ</string>
-    <string name="patch_selection_action_order_reset">मूल क्रम पर पुनः स्थापित करें</string>
-    <string name="patch_bundle_action_order_reset">मूल क्रम पर पुनः स्थापित करें</string>
     <string name="patch_bundle_action_toggle_label">सक्षम/अक्षम</string>
-    <string name="patch_bundle_action_visibility_reset">सभी कार्यवाही बटन दिखाएँ</string>
-    <string name="saved_app_action_order_reset">मूल क्रम में पुनः स्थापित करें</string>
-    <string name="saved_app_action_visibility_reset">सभी कार्यवाही बटन दिखाएँ</string>
     <string name="patch_selection_confirm_deselect_bundle_title">बंडल को अचयनित करें?</string>
     <string name="patch_selection_confirm_deselect_all_title">सभी पैच को अचयनित करें?</string>
     <string name="patch_selection_confirm_deselect_all_message">यह सभी बंडलों में चुने गए सभी पैच को हटा देता है।</string>
@@ -383,7 +377,6 @@
     <string name="skip_unneeded_split_apks">अनावश्यक स्प्लिट APKs को छोड़ें</string>
     <string name="reset_to_recommended">अनुशंसित पर पुनः स्थापित करें</string>
     <string name="patcher_auto_collapse_steps">पूर्ण किए गए पैचर चरणों को स्वतः संकुचित करें</string>
-    <string name="patcher_auto_expand_steps">चलने वाले चरणों का स्वतः विस्तार</string>
     <string name="use_custom_file_picker_title">मनपसंद फ़ाइल चयन का उपयोग करें</string>
     <string name="patch_bundle_rename">पैच बंडल का नाम बदलें</string>
     <string name="patch_profile_view_options">विकल्प देखें</string>

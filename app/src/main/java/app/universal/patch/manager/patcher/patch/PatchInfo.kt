@@ -20,6 +20,7 @@ data class PatchInfo(
     val availability: ImmutableMap<PatchInstallerType, PatchAvailabilityState>? = null,
     // Selection and option keys use name; runtimes may supply a separate readable title.
     val displayName: String = name,
+    val category: String? = null,
 ) {
 
     // Code adapted from Morphe, see third-party/NOTICE for more information.
@@ -99,7 +100,7 @@ data class PatchInfo(
                         ?.toImmutableSet()
                         ?.takeIf { it.isNotEmpty() }
                     val versionCodes = parseVersionCodes(map["versionCodes"])
-                    CompatiblePackage(packageName, versions, experimentalVersions, versionCodes)
+                    CompatiblePackage(packageName, versions, experimentalVersions, versionCodes, map["formFactor"] as? String)
                 }
                 ?.toImmutableList()
                 ?.takeIf { it.isNotEmpty() }
@@ -135,7 +136,8 @@ data class PatchInfo(
                 compatiblePackages,
                 options,
                 availability,
-                displayName = (metadata["displayName"] as? String)?.takeIf { it.isNotBlank() } ?: name
+                displayName = (metadata["displayName"] as? String)?.takeIf { it.isNotBlank() } ?: name,
+                category = (metadata["category"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
             )
         }
 
@@ -160,7 +162,8 @@ data class CompatiblePackage(
     val packageName: String,
     val versions: ImmutableSet<String>?,
     val experimentalVersions: ImmutableSet<String>? = null,
-    val versionCodes: ImmutableMap<String, ImmutableSet<Long>>? = null
+    val versionCodes: ImmutableMap<String, ImmutableSet<Long>>? = null,
+    val formFactor: String? = null
 )
 
 // Code adapted from Morphe, see third-party/NOTICE for more information

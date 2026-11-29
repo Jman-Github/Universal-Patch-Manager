@@ -28,4 +28,8 @@
         <item quantity="one">Möchtest du das ausgewählte Patch-Profil wirklich löschen?</item>
         <item quantity="other">Möchtest du die ausgewählten Patch-Profile wirklich löschen?</item>
     </plurals>
+    <plurals name="patcher_cpu_core_count">
+        <item quantity="one">%d Kern</item>
+        <item quantity="other">%d Kerne</item>
+    </plurals>
 </resources>

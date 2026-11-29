@@ -29,6 +29,11 @@ import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 internal fun installerTokenMatchesPatchMode(
     token: InstallerManager.Token,
@@ -116,6 +121,13 @@ internal fun installerTokenSelectableForPatchedOutput(
         (token == InstallerManager.Token.AutoSaved ||
             token == InstallerManager.Token.RootPlayStore))
 
+internal fun rejectMountToken(
+    token: InstallerManager.Token,
+    target: InstallerManager.InstallTarget,
+    allowMount: Boolean
+): Boolean = installerTokenMatchesPatchMode(token, useMount = true) &&
+    (!allowMount || target == InstallerManager.InstallTarget.UNPATCHED_APP)
+
 class InstallerManager(
     private val app: Application,
     private val prefs: PreferencesManager,
@@ -159,8 +171,10 @@ class InstallerManager(
         // https://github.com/MorpheApp/morphe-manager/commit/7e24461c1454b712da4df21440db6f417c94ce58
         if (componentMimeCandidates == listOf(APK_MIME_CANDIDATE)) {
             entryFor(Token.PlayStore, target, checkRoot = false)?.let(entries::add)
-            entryFor(Token.RootPlayStore, target, checkRoot = false)?.let(entries::add)
-            entryFor(Token.AutoSaved, target, checkRoot = false)?.let(entries::add)
+            if (target != InstallTarget.UNPATCHED_APP) {
+                entryFor(Token.RootPlayStore, target, checkRoot = false)?.let(entries::add)
+                entryFor(Token.AutoSaved, target, checkRoot = false)?.let(entries::add)
+            }
         }
         entryFor(Token.Shizuku, target, checkRoot = false)?.let(entries::add)
         entryFor(Token.ShizukuGooglePlay, target, checkRoot = false)?.let(entries::add)
@@ -441,23 +455,22 @@ class InstallerManager(
         return results.values.sortedBy { it.label.lowercase() }
     }
 
-    fun resolvePlan(
+    suspend fun resolvePlan(
         target: InstallTarget,
         sourceFile: File,
         expectedPackage: String,
         sourceLabel: String?,
         allowMount: Boolean = true
-    ): InstallPlan {
+    ): InstallPlan = preparePlan {
         val sequence = buildSequence(target, sourceFile, allowMount)
-        sequence.forEach { token ->
-            createPlan(token, target, sourceFile, expectedPackage, sourceLabel)?.let { return it }
+        for (token in sequence) {
+            createPlan(token, target, sourceFile, expectedPackage, sourceLabel)?.let { return@preparePlan it }
         }
 
-        // Should never happen, fallback to internal install.
-        return InstallPlan.Internal(target)
+        InstallPlan.Internal(target)
     }
 
-    fun resolvePlanForToken(
+    suspend fun resolvePlanForToken(
         token: Token,
         target: InstallTarget,
         sourceFile: File,
@@ -467,7 +480,7 @@ class InstallerManager(
     ): InstallPlan? {
         // Code adapted from Morphe, see third-party/NOTICE for more information
         // https://github.com/MorpheApp/morphe-manager/pull/779
-        if (!allowMount && baseInstallerToken(token) == Token.AutoSaved) {
+        if (rejectMountToken(token, target, allowMount)) {
             return resolvePlan(
                 target = target,
                 sourceFile = sourceFile,
@@ -476,27 +489,58 @@ class InstallerManager(
                 allowMount = false
             )
         }
-        return createPlan(token, target, sourceFile, expectedPackage, sourceLabel)
+        return preparePlan { createPlan(token, target, sourceFile, expectedPackage, sourceLabel) }
     }
 
     // Code adapted from Morphe, see third-party/NOTICE for more information
     // https://github.com/MorpheApp/morphe-manager/blob/b394eb8c4319ff16198193b49e204dfd352d208f/app/src/main/java/app/morphe/manager/domain/installer/SessionInstaller.kt
-    fun createSystemFallbackPlan(
+    suspend fun createSystemFallbackPlan(
         target: InstallTarget,
         sourceFile: File,
         expectedPackage: String,
         sourceLabel: String?
-    ): InstallPlan.External = createPackageInstallerPlan(
-        target = target,
-        sourceFile = sourceFile,
-        expectedPackage = expectedPackage,
-        sourceLabel = sourceLabel,
-        installerPackageName = app.packageName,
-        installerLabel = app.getString(R.string.installer_internal_name),
-        token = Token.Internal
-    )
+    ): InstallPlan.External = preparePlan {
+        createPackageInstallerPlan(
+            target = target,
+            sourceFile = sourceFile,
+            expectedPackage = expectedPackage,
+            sourceLabel = sourceLabel,
+            installerPackageName = app.packageName,
+            installerLabel = app.getString(R.string.installer_internal_name),
+            token = Token.Internal
+        )
+    }
 
-    private fun createPackageInstallerPlan(
+    private suspend fun <T : InstallPlan?> preparePlan(build: suspend () -> T): T {
+        var staged: InstallPlan.External? = null
+        try {
+            return withContext(Dispatchers.IO) {
+                build().also { staged = it as? InstallPlan.External }
+            }
+        } catch (cancelled: CancellationException) {
+            // Cancellation can discard a finished plan before it reaches the caller.
+            staged?.let { cleanupOnIo(it) }
+            throw cancelled
+        }
+    }
+
+    // The caller can only hand off the staged APK after inspection succeeds.
+    internal suspend fun <T> inspectPreparedPlan(plan: InstallPlan, inspect: () -> T): T {
+        try {
+            return withContext(Dispatchers.IO) { inspect() }
+        } catch (error: Exception) {
+            if (plan is InstallPlan.External) cleanupOnIo(plan)
+            throw error
+        }
+    }
+
+    private suspend fun cleanupOnIo(plan: InstallPlan.External) {
+        withContext(NonCancellable) {
+            withContext(Dispatchers.IO) { cleanup(plan) }
+        }
+    }
+
+    private suspend fun createPackageInstallerPlan(
         target: InstallTarget,
         sourceFile: File,
         expectedPackage: String,
@@ -509,28 +553,33 @@ class InstallerManager(
             "Split APKs require an installation session. Please retry the split installation."
         }
         val shared = copyToShareDir(sourceFile)
-        val uri = InstallerFileProvider.buildUri(app, shared)
-        val intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
-            setDataAndType(uri, APK_MIME)
-            addFlags(
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                    Intent.FLAG_ACTIVITY_NEW_TASK
+        try {
+            val uri = InstallerFileProvider.buildUri(app, shared)
+            val intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+                setDataAndType(uri, APK_MIME)
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_ACTIVITY_NEW_TASK
+                )
+                clipData = ClipData.newRawUri("APK", uri)
+                putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                putExtra(Intent.EXTRA_RETURN_RESULT, true)
+                putExtra(Intent.EXTRA_INSTALLER_PACKAGE_NAME, installerPackageName)
+            }
+            return InstallPlan.External(
+                target = target,
+                intent = intent,
+                sharedFile = shared,
+                uri = uri,
+                expectedPackage = expectedPackage,
+                installerLabel = installerLabel,
+                sourceLabel = sourceLabel,
+                token = token
             )
-            clipData = ClipData.newRawUri("APK", uri)
-            putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-            putExtra(Intent.EXTRA_RETURN_RESULT, true)
-            putExtra(Intent.EXTRA_INSTALLER_PACKAGE_NAME, installerPackageName)
+        } catch (error: Throwable) {
+            shared.delete()
+            throw error
         }
-        return InstallPlan.External(
-            target = target,
-            intent = intent,
-            sharedFile = shared,
-            uri = uri,
-            expectedPackage = expectedPackage,
-            installerLabel = installerLabel,
-            sourceLabel = sourceLabel,
-            token = token
-        )
     }
 
     fun cleanup(plan: InstallPlan.External) {
@@ -594,7 +643,7 @@ class InstallerManager(
             .distinct()
             .map { Token.Component(it) }
 
-    private fun createPlan(
+    private suspend fun createPlan(
         token: Token,
         target: InstallTarget,
         sourceFile: File,
@@ -611,8 +660,7 @@ class InstallerManager(
             // Code adapted from Morphe, see third-party/NOTICE for more information
             // https://github.com/MorpheApp/morphe-manager/commit/7e24461c1454b712da4df21440db6f417c94ce58
             Token.PlayStore -> if (
-                sourceFile.extension.equals("apk", ignoreCase = true) &&
-                availabilityFor(Token.PlayStore, target).available
+                isPlainApk(sourceFile) && availabilityFor(Token.PlayStore, target).available
             ) {
                 createPackageInstallerPlan(
                     target = target,
@@ -653,15 +701,14 @@ class InstallerManager(
                 if (isDefaultComponent(token.componentName)) {
                     return InstallPlan.Internal(target)
                 }
-                val sourceMimeCandidate = mimeCandidatesFor(sourceFile).firstOrNull { candidate ->
-                    isComponentAvailable(token.componentName, candidate)
-                }
+                val sourceMimeCandidate = compatibleMimeCandidate(token.componentName, sourceFile)
                 if (sourceMimeCandidate == null) {
                     null
                 } else {
                     val shared = copyToShareDir(sourceFile)
-                    val uri = InstallerFileProvider.buildUri(app, shared)
+                    var grantedUri: Uri? = null
                     try {
+                        val uri = InstallerFileProvider.buildUri(app, shared)
                         val permissionFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
                             Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
                             Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
@@ -678,6 +725,7 @@ class InstallerManager(
                             uri,
                             permissionFlags
                         )
+                        grantedUri = uri
                         InstallPlan.External(
                             target = target,
                             intent = intent,
@@ -689,8 +737,10 @@ class InstallerManager(
                             token = token
                         )
                     } catch (error: Throwable) {
-                        runCatching {
-                            app.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        grantedUri?.let { uri ->
+                            runCatching {
+                                app.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
                         }
                         shared.delete()
                         throw error
@@ -799,7 +849,22 @@ class InstallerManager(
         }
     }
 
-    private fun copyToShareDir(source: File): File {
+    // The fallback prompt only needs eligibility. Stage the file after confirmation.
+    fun canUseFallbackForFile(token: Token, sourceFile: File): Boolean = when (token) {
+        Token.PlayStore -> isPlainApk(sourceFile)
+        is Token.Component -> !isDefaultComponent(token.componentName) &&
+            compatibleMimeCandidate(token.componentName, sourceFile) != null
+        else -> true
+    }
+
+    private fun isPlainApk(sourceFile: File): Boolean =
+        sourceFile.extension.equals("apk", ignoreCase = true) && !SplitApkPreparer.isSplitArchive(sourceFile)
+
+    private fun compatibleMimeCandidate(componentName: ComponentName, sourceFile: File): InstallerMimeCandidate? =
+        mimeCandidatesFor(sourceFile).firstOrNull { isComponentAvailable(componentName, it) }
+
+    private suspend fun copyToShareDir(source: File): File {
+        val context = currentCoroutineContext()
         val sourceExtension = source.extension.lowercase().let { extension ->
             if (extension == "apk" && SplitApkPreparer.isSplitArchive(source)) "apks" else extension
         }
@@ -810,10 +875,16 @@ class InstallerManager(
         try {
             source.inputStream().use { input ->
                 target.outputStream().use { output ->
-                    input.copyTo(output)
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    while (true) {
+                        context.ensureActive()
+                        val count = input.read(buffer)
+                        if (count == -1) break
+                        output.write(buffer, 0, count)
+                    }
                 }
             }
-        } catch (error: IOException) {
+        } catch (error: Throwable) {
             target.delete()
             throw error
         }
@@ -834,7 +905,7 @@ class InstallerManager(
             if (token == Token.None) return
             // Code adapted from Morphe, see third-party/NOTICE for more information
             // https://github.com/MorpheApp/morphe-manager/pull/779
-            if (!allowMount && baseInstallerToken(token) == Token.AutoSaved) return
+            if (rejectMountToken(token, target, allowMount)) return
             if (token in tokens) return
             if (!availabilityFor(
                     token,
@@ -849,8 +920,7 @@ class InstallerManager(
 
         add(primary)
 
-        val rejectedPrimaryMount =
-            !allowMount && baseInstallerToken(primary) == Token.AutoSaved
+        val rejectedPrimaryMount = rejectMountToken(primary, target, allowMount)
         if (rejectedPrimaryMount && fallback != primary) add(fallback)
 
         if (Token.Internal !in tokens) add(Token.Internal)
@@ -1120,6 +1190,7 @@ class InstallerManager(
     enum class InstallTarget(val supportsRoot: Boolean) {
         PATCHER(true),
         SAVED_APP(true),
+        UNPATCHED_APP(false),
         MANAGER_UPDATE(false),
         LSPOSED_MODULE(false),
         DOWNLOADER_HELPER(false)
@@ -1208,13 +1279,39 @@ class InstallerManager(
         else -> token
     }
 
-    fun formatFailureHint(status: Int, extraMessage: String?): String? {
+    /** A package left on the system image or owned only by another user cannot be replaced by uninstalling here. */
+    @Suppress("DEPRECATION")
+    fun retainedPackageHint(packageName: String): String? {
+        val info = try {
+            packageManager.getApplicationInfo(packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+        } catch (_: PackageManager.NameNotFoundException) {
+            return null
+        } catch (_: SecurityException) {
+            return null
+        }
+        val archived = Build.VERSION.SDK_INT >= 35 && info.isArchived
+        return when {
+            info.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0 ->
+                app.getString(R.string.installer_conflict_system, packageName)
+            !archived && info.flags and ApplicationInfo.FLAG_INSTALLED == 0 ->
+                app.getString(R.string.installer_conflict_profile, packageName)
+            else -> null
+        }
+    }
+
+    private fun duplicatePermission(message: String?) =
+        message?.contains("INSTALL_FAILED_DUPLICATE_PERMISSION", ignoreCase = true) == true
+
+    fun formatFailureHint(status: Int, extraMessage: String?, packageName: String? = null): String? {
         val normalizedExtra = extraMessage?.takeIf { it.isNotBlank() }
         val base = when (status) {
             PackageInstaller.STATUS_FAILURE -> app.getString(R.string.installer_hint_generic)
             PackageInstaller.STATUS_FAILURE_ABORTED -> app.getString(R.string.installer_hint_aborted)
             PackageInstaller.STATUS_FAILURE_BLOCKED -> app.getString(R.string.installer_hint_blocked)
             PackageInstaller.STATUS_FAILURE_CONFLICT -> when {
+                duplicatePermission(normalizedExtra) -> app.getString(R.string.installer_conflict_permission)
+                packageName != null && isSignatureMismatch(normalizedExtra) ->
+                    retainedPackageHint(packageName) ?: app.getString(R.string.installer_hint_conflict)
                 isVersionDowngrade(normalizedExtra) -> app.getString(R.string.installer_hint_downgrade)
                 isPackageAlreadyInstalledConflict(normalizedExtra) -> app.getString(R.string.installer_hint_conflict)
                 else -> app.getString(R.string.installer_hint_conflict_generic)
@@ -1235,10 +1332,13 @@ class InstallerManager(
 
     // Code adapted from Morphe, see third-party/NOTICE for more information
     // https://github.com/MorpheApp/morphe-manager/pull/734
-    fun formatShizukuFailure(status: Int, message: String?): String {
+    fun formatShizukuFailure(status: Int, message: String?, packageName: String? = null): String {
         val raw = message?.takeIf { it.isNotBlank() }
         val lower = raw.orEmpty().lowercase(Locale.ROOT)
         val summary = when {
+            duplicatePermission(raw) -> app.getString(R.string.installer_conflict_permission)
+            packageName != null && isSignatureMismatch(raw) ->
+                retainedPackageHint(packageName) ?: app.getString(R.string.installer_shizuku_error_signature)
             status == PackageInstaller.STATUS_FAILURE_BLOCKED ||
                 "permission" in lower || "denied" in lower ->
                 app.getString(R.string.installer_shizuku_error_permission)

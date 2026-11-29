@@ -27,7 +27,7 @@ data class BatchPatcher(
 )
 
 @Serializable
-data class BatchPatchDetails(val packageName: String)
+data class BatchPatchDetails(val itemKey: String)
 
 @Serializable
 data object BatchPatchesSelector :
@@ -167,6 +167,7 @@ data object Patcher : ComplexParameter<Patcher.ViewModelParams> {
         val rememberSignatureWorkflow: Boolean = false,
         val sourceEntryKey: String? = null,
         val useMount: Boolean = false,
+        val deferredRenameSelection: Boolean = false,
     ) : Parcelable
 }
 

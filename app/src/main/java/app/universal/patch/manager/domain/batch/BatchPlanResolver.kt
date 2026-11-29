@@ -5,6 +5,7 @@
 
 package app.universal.patch.manager.domain.batch
 
+import app.universal.patch.manager.data.platform.SharedApkFiles
 import androidx.core.content.pm.PackageInfoCompat
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.data.room.apps.installed.InstallType
@@ -64,14 +65,18 @@ class BatchPlanResolver(
         forcedUseMount: Boolean? = null
     ): List<BatchPatchItem> = coroutineScope {
         packageNames.distinct().map { packageName ->
-            async { resolve(packageName, forcedUseMount = forcedUseMount) }
+            async {
+                // Keyed by the requested target, so a retry resolves the same saved variant.
+                resolve(packageName, forcedUseMount = forcedUseMount).copy(key = packageName)
+            }
         }.awaitAll()
     }
 
     suspend fun resolveManual(
         entries: List<ManualBatchPatchEntry>
     ): List<BatchPatchItem> = coroutineScope {
-        entries.distinctBy { it.input.packageName }.map { entry ->
+        // Each entry is its own item: the same app may be queued once per set of bundles.
+        entries.distinctBy { it.key }.map { entry ->
             async {
                 val resolved = resolve(
                     targetIdentifier = entry.sourceEntryKey ?: entry.input.packageName,
@@ -103,7 +108,8 @@ class BatchPlanResolver(
                     sourceEntryKey = entry.sourceEntryKey ?: resolved.sourceEntryKey,
                     patcherEngine = patcherEngine,
                     state = state,
-                    message = null
+                    message = null,
+                    key = entry.key
                 )
             }
         }.awaitAll()
@@ -172,7 +178,7 @@ class BatchPlanResolver(
         val rememberedSourceFile = installedRecord
             ?.repatchSourcePath
             ?.takeIf(String::isNotBlank)
-            ?.let(::File)
+            ?.let { SharedApkFiles.resolve(File(it)) }
             ?.takeIf(File::isFile)
         val rememberedSourceInfo = rememberedSourceFile?.let { file ->
             if (SplitApkPreparer.isSplitArchive(file)) {
@@ -182,13 +188,13 @@ class BatchPlanResolver(
                         workspace = fs.tempDir
                     )
                     try {
-                        extracted?.file?.let(pm::getPackageInfo)
+                        extracted?.file?.let(pm::getPatchInputInfo)
                     } finally {
                         extracted?.cleanup?.invoke()
                     }
                 }.getOrNull()
             } else {
-                pm.getPackageInfo(file)
+                pm.getPatchInputInfo(file)
             }
         }
         val validRememberedSource = rememberedSourceFile?.takeIf {
@@ -243,13 +249,13 @@ class BatchPlanResolver(
                         workspace = fs.tempDir
                     )
                     try {
-                        extracted?.file?.let(pm::getPackageInfo)
+                        extracted?.file?.let(pm::getPatchInputInfo)
                     } finally {
                         extracted?.cleanup?.invoke()
                     }
                 }.getOrNull()
             } else {
-                pm.getPackageInfo(file)
+                pm.getPatchInputInfo(file)
             }
         }
         val validRetainedOriginal = retainedOriginalFile?.takeIf {
@@ -279,7 +285,7 @@ class BatchPlanResolver(
                 attachedInput
             }
             attachedFile != null -> {
-                val info = pm.getPackageInfo(attachedFile)
+                val info = pm.getPatchInputInfo(attachedFile)
                 if (info == null || info.packageName != resolvedPackageName) {
                     return@withContext blocked(
                         packageName = resolvedPackageName,
@@ -318,7 +324,7 @@ class BatchPlanResolver(
             )
             profile != null -> {
                 val profileFile = File(requireNotNull(profile.apkPath))
-                val profileInfo = pm.getPackageInfo(profileFile)
+                val profileInfo = pm.getPatchInputInfo(profileFile)
                 val profileVersionCode = profileInfo?.let(PackageInfoCompat::getLongVersionCode)
                 if (
                     profileInfo == null ||
@@ -372,7 +378,7 @@ class BatchPlanResolver(
         val bundles = patchBundleRepository.scopedBundleInfoFlow(
             resolvedPackageName,
             input.version,
-            input.versionCode
+            input.versionCode, input
         ).first().filter { it.enabled && it.patches.isNotEmpty() }
 
         if (bundles.isEmpty()) {
@@ -469,9 +475,7 @@ class BatchPlanResolver(
         val savedOptions = validSavedConfiguration?.second
             ?: patchOptionsRepository.getOptions(
                 resolvedPackageName,
-                bundles.associate { bundle ->
-                    bundle.uid to bundle.patches.associateBy { it.name }
-                }
+                patchesByBundle
             )
         val options = savedOptions.mapNotNull { (uid, patchOptions) ->
             val selectedPatches = selection[uid].orEmpty()
@@ -641,7 +645,8 @@ class BatchPlanResolver(
             state = state,
             message = null,
             forceVersionMismatch = forcedMismatch,
-            signatureWorkflow = item.signatureWorkflow
+            signatureWorkflow = item.signatureWorkflow,
+            key = item.key
         )
     }
 
@@ -672,7 +677,7 @@ class BatchPlanResolver(
         val bundles = patchBundleRepository.scopedBundleInfoFlow(
             item.packageName,
             input.version,
-            input.versionCode
+            input.versionCode, input
         ).first()
         val selectableByBundle = item.bundles.associate { it.uid to it.patchNames }
         val availabilityEnabled = prefs.patchAvailabilityEnabled.get()
@@ -684,7 +689,7 @@ class BatchPlanResolver(
             installerTypeFor(item.useMount),
             bundles.associate { bundle ->
                 val selectable = selectableByBundle[bundle.uid].orEmpty()
-                bundle.uid to bundle.patches
+                bundle.uid to bundle.forSelection().patches
                     .filter { it.name in selectable }
                     .associateBy(PatchInfo::name)
             },

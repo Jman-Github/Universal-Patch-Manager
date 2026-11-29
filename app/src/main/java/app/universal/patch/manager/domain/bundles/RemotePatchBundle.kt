@@ -121,7 +121,7 @@ sealed class RemotePatchBundle(
     // PR #35: https://github.com/Jman-Github/Universal-Patch-Manager/pull/35
     protected open suspend fun download(info: ReVancedAsset, onProgress: PatchBundleDownloadProgress? = null) =
         withContext(Dispatchers.IO) {
-            val tempFile = directory.resolve("${patchesFile.name}.download")
+            val tempFile = stagingFile()
             try {
                 tempFile.parentFile?.mkdirs()
                 runCatching { tempFile.setWritable(true, true) }
@@ -132,13 +132,7 @@ sealed class RemotePatchBundle(
                     onProgress = onProgress
                 )
                 validateDownloadedPatchBundle(tempFile, info.downloadUrl)
-                runCatching { patchesFile.setWritable(true, true) }
-                Files.move(
-                    tempFile.toPath(),
-                    patchesFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
-                )
-                patchesFile.setReadOnly()
+                publishBundle(tempFile)
             } catch (t: Throwable) {
                 runCatching { tempFile.setWritable(true, true) }
                 runCatching { tempFile.delete() }
@@ -171,7 +165,8 @@ sealed class RemotePatchBundle(
     val updatesAutomatically: Boolean get() = autoUpdate && !isVersionPinned
 
     // Notification discovery must not change the artifact selected for download.
-    open suspend fun fetchAvailableUpdateInfo(): ReVancedAsset = fetchLatestReleaseInfo()
+    open suspend fun fetchAvailableUpdateInfo(refresh: Boolean = false): ReVancedAsset =
+        fetchLatestReleaseInfo(refresh)
 
     fun isUpdateAvailable(info: ReVancedAsset, forNotification: Boolean = false): Boolean =
         isRemoteBundleVersionUpdate(
@@ -185,7 +180,8 @@ sealed class RemotePatchBundle(
             pinnedVersion = isVersionPinned && !forNotification,
         )
 
-    suspend fun fetchLatestReleaseInfo(): ReVancedAsset {
+    suspend fun fetchLatestReleaseInfo(refresh: Boolean = false): ReVancedAsset {
+        if (refresh) return refreshLatestReleaseInfo()
         val key = "$uid|${latestInfoCacheIdentity()}"
         val now = System.currentTimeMillis()
         val cached = changelogCacheMutex.withLock {
@@ -312,7 +308,7 @@ sealed class RemotePatchBundle(
         return noBuild.ifBlank { null }
     }
 
-    private fun validateDownloadedPatchBundle(file: File, fileNameHint: String) {
+    protected fun validateDownloadedPatchBundle(file: File, fileNameHint: String) {
         val length = runCatching { file.length() }.getOrDefault(0L)
         if (length < 8L) {
             runCatching { file.delete() }
@@ -402,12 +398,12 @@ class JsonPatchBundle(
         return super.update(onProgress)
     }
 
-    override suspend fun fetchAvailableUpdateInfo(): ReVancedAsset =
+    override suspend fun fetchAvailableUpdateInfo(refresh: Boolean): ReVancedAsset =
         if (useSpecificVersion) {
             withRepositorySettings(repositorySettings.copy(useSpecificVersion = false))
-                .fetchLatestReleaseInfo()
+                .fetchLatestReleaseInfo(refresh)
         } else {
-            fetchLatestReleaseInfo()
+            fetchLatestReleaseInfo(refresh)
         }
 
     override suspend fun getLatestInfo() = withContext(Dispatchers.IO) {
@@ -541,7 +537,8 @@ class JsonPatchBundle(
         searchUpdate,
         lastNotifiedVersion,
         enabled,
-        channel == RepositoryBundleReleaseChannel.PRERELEASE,
+        if (channel == RepositoryBundleReleaseChannel.LATEST) usePrereleases
+        else channel == RepositoryBundleReleaseChannel.PRERELEASE,
         channel == RepositoryBundleReleaseChannel.LATEST,
         useSpecificVersion,
         selectedVersion,
@@ -859,13 +856,14 @@ class GitHubPullRequestBundle(
             }
         }
 
+        val staged = stagingFile()
         try {
             with(customHttpClient) {
                 prepareGet {
                     url(info.downloadUrl)
                     header("Authorization", "Bearer $gitHubPat")
                 }.execute { httpResponse ->
-                    patchBundleOutputStream().use { patchOutput ->
+                    staged.outputStream().use { patchOutput ->
                         ZipInputStream(httpResponse.bodyAsChannel().toInputStream()).use { zis ->
                             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                             var copiedBytes = 0L
@@ -904,11 +902,10 @@ class GitHubPullRequestBundle(
                     }
                 }
             }
-            requireNonEmptyPatchesFile("Downloading patch bundle")
-        } catch (t: Throwable) {
-            runCatching { patchesFile.delete() }
-            throw t
+            validateDownloadedPatchBundle(staged, info.downloadUrl)
+            publishBundle(staged)
         } finally {
+            staged.delete()
             runCatching { customHttpClient.close() }
         }
 
@@ -1006,9 +1003,9 @@ class ExternalGraphqlPatchBundle(
             if (metadata.downloadUrl != asset.downloadUrl || metadata.version != asset.version) {
                 metadata = metadata.copy(
                     downloadUrl = safeArtifactUrl(asset.downloadUrl) ?: metadata.downloadUrl,
-                    signatureDownloadUrl = asset.signatureDownloadUrl ?: metadata.signatureDownloadUrl,
+                    signatureDownloadUrl = asset.signatureDownloadUrl,
                     version = asset.version.ifBlank { metadata.version },
-                    fileHash = asset.fileHash ?: metadata.fileHash,
+                    fileHash = asset.fileHash,
                     createdAt = asset.createdAt.toString(),
                     description = asset.description.ifBlank { metadata.description }
                 )

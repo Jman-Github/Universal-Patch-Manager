@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
+import app.universal.patch.manager.patcher.morphe.MorpheRuntimeBridge
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -45,7 +46,11 @@ class SessionInstaller(
             pm.installedPackageSnapshot(expectedPackage, includeHashes = false)
         }
         try {
-            installInternal(apkFiles, onUserActionLaunched)
+            val profile = withContext(Dispatchers.IO) { installProfileOf(apkFiles.first()) }
+            val result = installInternal(apkFiles, profile, onUserActionLaunched)
+            if (profile != null && result is InstallResult.Failure && isDexMetadataRejection(result.message)) {
+                installInternal(apkFiles, null, onUserActionLaunched)
+            } else result
         } catch (_: InstallCancelledException) {
             // Code adapted from Morphe, see third-party/NOTICE for more information
             // https://github.com/MorpheApp/morphe-manager/pull/598
@@ -64,6 +69,7 @@ class SessionInstaller(
     @SuppressLint("RequestInstallPackagesPolicy")
     private suspend fun installInternal(
         apkFiles: List<File>,
+        profile: ByteArray?,
         onUserActionLaunched: () -> Unit
     ): InstallResult = withContext(Dispatchers.IO) {
         require(apkFiles.isNotEmpty() && apkFiles.all { it.isFile }) { "APK files do not exist." }
@@ -101,6 +107,7 @@ class SessionInstaller(
                         }
                     }
 
+                    profile?.let { session.writeDexMetadata(it) }
                     val statusIntent = Intent(ACTION_INSTALL_STATUS).apply {
                         `package` = app.packageName
                         putExtra(EXTRA_SESSION_ID, sessionId)
@@ -283,3 +290,35 @@ sealed interface InstallResult {
 class InstallCancelledException : Exception("Installation cancelled")
 
 class SessionDeadException(message: String?) : Exception(message)
+
+// Code adapted from Morphe, see third-party/NOTICE for more information
+// https://github.com/MorpheApp/morphe-manager/blob/dev/app/src/main/java/app/morphe/manager/domain/installer/DexMetadataFiles.kt
+
+/** Set once the platform has rejected dex metadata, so later installs leave it out. */
+@Volatile
+private var dexMetadataRejected = false
+
+/**
+ * The install profile of [apk] as dex metadata, or null if it has none or the platform rejected
+ * one before. Without it the app still installs, only uncompiled.
+ */
+internal fun installProfileOf(apk: File): ByteArray? =
+    if (dexMetadataRejected) null else MorpheRuntimeBridge.dexMetadata(apk)
+
+/**
+ * Whether an install failed with [message] over its dex metadata, which [installProfileOf] then
+ * leaves out, so the install can be repeated as it is and later ones need no second attempt.
+ */
+internal fun isDexMetadataRejection(message: String?): Boolean {
+    if (message?.contains("INSTALL_FAILED_BAD_DEX_METADATA") != true) return false
+    dexMetadataRejected = true
+    Log.w("DexMetadata", "Dex metadata rejected by the platform ($message), installing without it")
+    return true
+}
+
+internal fun PackageInstaller.Session.writeDexMetadata(profile: ByteArray) {
+    openWrite("base.dm", 0, profile.size.toLong()).use { out ->
+        out.write(profile)
+        fsync(out)
+    }
+}

@@ -16,7 +16,7 @@ import app.universal.patch.manager.patcher.runtime.*
 import app.universal.patch.manager.util.Options
 import app.universal.patch.manager.util.PatchSelection
 
-class MorpheJvmRuntime(private val context: Context) : MorpheRuntime(context) {
+class MorpheJvmRuntime(private val context: Context, private val originalSplitArchive: String? = null) : MorpheRuntime(context) {
     private val client = BoundRuntimeClient(context)
     override fun cancel() = client.cancel()
     override suspend fun execute(inputFile: String, outputFile: String, packageName: String,
@@ -35,6 +35,7 @@ class MorpheJvmRuntime(private val context: Context) : MorpheRuntime(context) {
             "packageName" to packageName, "inputFile" to inputFile, "outputFile" to outputFile,
             "patcherLogMode" to mode.name, "stripNativeLibs" to stripNativeLibs,
             "skipUnneededSplits" to skipUnneededSplits, "continueOnPatchError" to prefs.continueOnPatchError.get(),
+            "originalSplitArchive" to originalSplitArchive,
             "bytecodeMode" to prefs.morpheBytecodeMode.get().runtimeValue,
             "configurations" to available.map { (uid, bundle) ->
                 mapOf("bundlePath" to bundle.patchesJar, "patches" to selected[uid].orEmpty().toList(),

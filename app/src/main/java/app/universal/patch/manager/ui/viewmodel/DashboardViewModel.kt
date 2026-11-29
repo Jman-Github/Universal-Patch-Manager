@@ -1276,28 +1276,26 @@ class DashboardViewModel(
                     ?: throw IOException(app.getString(R.string.failed_to_load_apk))
                 val packageName = packageInfo.packageName
                 val label = with(pm) { packageInfo.label() }
-                val plan = withContext(Dispatchers.IO) {
-                    installerToken?.let { token ->
-                        require(
-                            token != InstallerManager.Token.AutoSaved
-                        ) {
-                            app.getString(R.string.installer_status_not_supported)
-                        }
-                        installerManager.resolvePlanForToken(
-                            token = token,
-                            target = InstallerManager.InstallTarget.PATCHER,
-                            sourceFile = merged,
-                            expectedPackage = packageName,
-                            sourceLabel = label
-                        ) ?: throw IOException(
-                            app.getString(R.string.installer_status_not_supported)
-                        )
-                    } ?: resolveConfiguredSplitMergeInstallerPlan(
-                        output = merged,
-                        packageName = packageName,
-                        label = label
+                val plan = installerToken?.let { token ->
+                    require(
+                        token != InstallerManager.Token.AutoSaved
+                    ) {
+                        app.getString(R.string.installer_status_not_supported)
+                    }
+                    installerManager.resolvePlanForToken(
+                        token = token,
+                        target = InstallerManager.InstallTarget.PATCHER,
+                        sourceFile = merged,
+                        expectedPackage = packageName,
+                        sourceLabel = label
+                    ) ?: throw IOException(
+                        app.getString(R.string.installer_status_not_supported)
                     )
-                }
+                } ?: resolveConfiguredSplitMergeInstallerPlan(
+                    output = merged,
+                    packageName = packageName,
+                    label = label
+                )
                 appendSplitMergeLog("Installer plan: ${plan::class.java.simpleName}")
 
                 val installed = when (plan) {
@@ -2288,13 +2286,13 @@ class DashboardViewModel(
         app.toast(message)
     }
 
-    private fun resolveConfiguredSplitMergeInstallerPlan(
+    private suspend fun resolveConfiguredSplitMergeInstallerPlan(
         output: File,
         packageName: String,
         label: String?
     ): InstallerManager.InstallPlan {
         val target = InstallerManager.InstallTarget.PATCHER
-        fun resolve(token: InstallerManager.Token): InstallerManager.InstallPlan? {
+        suspend fun resolve(token: InstallerManager.Token): InstallerManager.InstallPlan? {
             if (
                 token == InstallerManager.Token.None ||
                 installerManager.baseInstallerToken(token) == InstallerManager.Token.AutoSaved
@@ -2310,9 +2308,9 @@ class DashboardViewModel(
             )
         }
 
-        val primary = installerManager.getPrimaryToken()
+        val primary = withContext(Dispatchers.IO) { installerManager.getPrimaryToken() }
         resolve(primary)?.let { return it }
-        val fallback = installerManager.getFallbackToken()
+        val fallback = withContext(Dispatchers.IO) { installerManager.getFallbackToken() }
         if (fallback != primary) {
             resolve(fallback)?.let {
                 appendSplitMergeLog(

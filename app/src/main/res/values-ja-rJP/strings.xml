@@ -388,13 +388,7 @@
     <string name="patch_selection_version_tags_description">選択画面でパッチのバージョンタグを表示します</string>
     <string name="patch_selection_action_visibility_title">パッチ選択アクションボタンを非表示</string>
     <string name="patch_selection_action_visibility_description">表示されるパッチ選択アクションボタンを選択します</string>
-    <string name="patch_selection_action_visibility_reset">すべてのアクションボタンを表示</string>
-    <string name="patch_selection_action_order_reset">デフォルト順序にリセット</string>
-    <string name="patch_bundle_action_order_reset">デフォルトの順序にリセット</string>
     <string name="patch_bundle_action_toggle_label">有効/無効</string>
-    <string name="patch_bundle_action_visibility_reset">すべてのアクションボタンを表示</string>
-    <string name="saved_app_action_order_reset">デフォルトの順序にリセット</string>
-    <string name="saved_app_action_visibility_reset">すべてのアクションボタンを表示</string>
     <string name="patch_selection_confirm_deselect_bundle_title">ソースの選択を解除しますか？</string>
     <string name="patch_selection_confirm_deselect_all_title">すべてのパッチを選択解除しますか？</string>
     <string name="patch_selection_confirm_deselect_all_message">これにより、すべてのソースで選択されているパッチがすべてクリアされます。</string>
@@ -475,7 +469,6 @@
     <string name="reset_to_default">デフォルトにリセット</string>
     <string name="patcher_auto_collapse_steps">完了したパッチャーのステップを自動的に折りたたむ</string>
     <string name="patcher_auto_collapse_steps_description">すべてのステップが完了した後、各パッチャー進捗ウィジェットを自動的に折りたたみます</string>
-    <string name="patcher_auto_expand_steps">実行中のステップを自動で展開</string>
     <string name="patcher_auto_expand_steps_description">実行開始時にパッチャーの進行状況ウィジェットを自動的に展開します</string>
     <string name="patcher_auto_expand_running_steps_exclusive">アクティブなメインカテゴリのみを自動展開</string>
     <string name="patcher_auto_expand_running_steps_exclusive_description">自動展開が有効な場合、現在実行中のメインパッチャーカテゴリのみを展開したままにして、サブのステップは自動展開しません</string>
@@ -636,7 +629,6 @@
     <string name="split_installer_log_empty">インストーラーのログはまだありません。</string>
     <string name="tools_keystore_creator_title">キーストア作成器</string>
     <string name="tools_keystore_creator_description">独自のエイリアス、パスワード、出力形式で新しいキーストアを作成します。</string>
-    <string name="tools_keystore_creator_info">新しい署名キーストアを生成し、選択したファイル選択モードを使用して保存します。</string>
     <string name="tools_keystore_creator_format_title">キーストアの形式</string>
     <string name="tools_keystore_creator_action">キーストアを作成</string>
     <string name="tools_keystore_creator_created">キーストアが作成されました。</string>
@@ -1141,7 +1133,6 @@
     <string name="manual_update_check_description">手動で更新を確認</string>
     <string name="patches_and_manager">パッチソースとマネージャー</string>
     <string name="update_on_metered_connections">従量制課金接続 (モバイルデータ通信) での更新</string>
-    <string name="update_on_metered_connections_description">従量制課金ネットワーク (モバイルデータ通信) 経由でパッチとマネージャーの更新を許可</string>
     <string name="update_checking_manager">起動時に更新を確認</string>
     <string name="manager_prereleases">プレリリースを使用</string>
     <string name="update_published">公開日: %s</string>

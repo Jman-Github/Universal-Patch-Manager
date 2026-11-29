@@ -21,18 +21,23 @@ class LocalPatchBundle(
         onProgress: ((bytesRead: Long, totalBytes: Long?) -> Unit)? = null
     ) {
         withContext(Dispatchers.IO) {
-            patchBundleOutputStream().use { outputStream ->
-                val buffer = ByteArray(256 * 1024)
-                var readTotal = 0L
-                while (true) {
-                    val read = patches.read(buffer)
-                    if (read == -1) break
-                    outputStream.write(buffer, 0, read)
-                    readTotal += read
-                    onProgress?.invoke(readTotal, totalBytes)
+            val staging = stagingFile()
+            try {
+                staging.outputStream().use { outputStream ->
+                    val buffer = ByteArray(256 * 1024)
+                    var readTotal = 0L
+                    while (true) {
+                        val read = patches.read(buffer)
+                        if (read == -1) break
+                        outputStream.write(buffer, 0, read)
+                        readTotal += read
+                        onProgress?.invoke(readTotal, totalBytes)
+                    }
                 }
+                publishBundle(staging)
+            } finally {
+                staging.delete()
             }
-            requireNonEmptyPatchesFile("Importing patch bundle")
         }
     }
 
@@ -41,18 +46,13 @@ class LocalPatchBundle(
         totalBytes: Long? = null,
         onProgress: ((bytesRead: Long, totalBytes: Long?) -> Unit)? = null
     ): Boolean = withContext(Dispatchers.IO) {
-        val target = patchesJarFile
-        target.parentFile?.mkdirs()
-        target.setWritable(true, true)
-        if (target.exists() && !target.delete()) {
+        val length = tempFile.length()
+        try {
+            publishBundle(tempFile)
+        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
             return@withContext false
         }
-        if (!tempFile.renameTo(target)) {
-            return@withContext false
-        }
-        target.setReadOnly()
-        requireNonEmptyPatchesFile("Importing patch bundle")
-        onProgress?.invoke(0L, totalBytes)
+        onProgress?.invoke(length, totalBytes)
         return@withContext true
     }
 

@@ -6,6 +6,9 @@ import org.koin.core.module.dsl.singleOf
 import org.koin.dsl.module
 
 val serviceModule = module {
-    singleOf(::HttpService)
+    single {
+        val network = get<app.universal.patch.manager.data.platform.NetworkInfo>()
+        HttpService(get(), get(), isOnline = network::isConnected)
+    }
     singleOf(::DownloadProgressNotifier)
 }

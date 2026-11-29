@@ -1,5 +1,6 @@
 package app.universal.patch.manager.patcher.patch
 
+import kotlinx.collections.immutable.toImmutableList
 import app.universal.patch.manager.util.PatchSelection
 
 /**
@@ -52,9 +53,16 @@ sealed class PatchBundleInfo {
         /**
          * Create a [PatchBundleInfo.Scoped] that only contains information about patches that are relevant for a specific [packageName].
          */
-        fun forPackage(packageName: String, version: String?, versionCode: Long? = null): Scoped {
+        fun forPackage(packageName: String, version: String?, versionCode: Long? = null, formFactor: String? = null): Scoped {
             val compatibleVersionCode = versionCode.takeIf { bundleType == PatchBundleType.MORPHE }
-            val relevantPatches = patches.filter { it.compatibleWith(packageName) }
+            val named = patches.filter { it.compatibleWith(packageName) }
+            val relevantPatches = if (formFactor == null || bundleType != PatchBundleType.MORPHE) named else named.mapNotNull { patch ->
+                val targets = patch.compatiblePackages ?: return@mapNotNull patch
+                val kept = targets.filter { it.packageName == packageName && (it.formFactor == null || it.formFactor == formFactor) }
+                if (kept.isEmpty()) null else patch.copy(compatiblePackages = kept.toImmutableList())
+            }
+            val hidden = if (relevantPatches.size == named.size) emptySet() else
+                named.mapTo(mutableSetOf()) { it.name } - relevantPatches.map { it.name }.toSet()
             val compatible = mutableListOf<PatchInfo>()
             val incompatible = mutableListOf<PatchInfo>()
             val universal = mutableListOf<PatchInfo>()
@@ -83,7 +91,8 @@ sealed class PatchBundleInfo {
                 relevantPatches,
                 compatible,
                 incompatible,
-                universal
+                universal,
+                hidden
             )
         }
     }
@@ -106,19 +115,48 @@ sealed class PatchBundleInfo {
         override val patches: List<PatchInfo>,
         val compatible: List<PatchInfo>,
         val incompatible: List<PatchInfo>,
-        val universal: List<PatchInfo>
+        val universal: List<PatchInfo>,
+        val otherBuildPatches: Set<String> = emptySet()
     ) : PatchBundleInfo() {
-        fun patchSequence(allowIncompatible: Boolean) = if (allowIncompatible) {
-            patches.asSequence()
-        } else {
-            sequence {
-                yieldAll(compatible)
-                yieldAll(universal)
+        // The execution contract addresses patches by name within each bundle.
+        // Prefer a compatible entry if the metadata lists several rows for that name.
+        private val selectionRows: Scoped by lazy {
+            val seen = mutableSetOf<String>()
+            val selectableCompatible = compatible.filter { seen.add(it.name) }
+            val selectableUniversal = universal.filter { seen.add(it.name) }
+            val selectableIncompatible = incompatible.filter { seen.add(it.name) }
+            if (seen.size == patches.size) return@lazy this
+
+            val selectable = (selectableCompatible + selectableUniversal + selectableIncompatible).toSet()
+            copy(
+                patches = patches.filter { it in selectable }.distinctBy(PatchInfo::name),
+                compatible = selectableCompatible,
+                incompatible = selectableIncompatible,
+                universal = selectableUniversal
+            )
+        }
+
+        fun forSelection(): Scoped = selectionRows
+
+        fun patchSequence(allowIncompatible: Boolean): Sequence<PatchInfo> {
+            val rows = forSelection()
+            return if (allowIncompatible) {
+                rows.patches.asSequence()
+            } else {
+                sequence {
+                    yieldAll(rows.compatible)
+                    yieldAll(rows.universal)
+                }
             }
         }
     }
 
     companion object Extensions {
+        fun Iterable<Scoped>.selectsPackageRename(selection: PatchSelection): Boolean = any { bundle ->
+            val selected = selection[bundle.uid].orEmpty()
+            bundle.patches.any { patch -> patch.name in selected && patch.options.orEmpty().any { it.key == "packageName" } }
+        }
+
         inline fun Iterable<Scoped>.toPatchSelection(
             allowIncompatible: Boolean,
             condition: (Int, PatchInfo) -> Boolean

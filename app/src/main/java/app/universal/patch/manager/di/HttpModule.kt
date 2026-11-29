@@ -31,7 +31,11 @@ val httpModule = module {
             config {
                 dns(object : Dns {
                     override fun lookup(hostname: String): List<InetAddress> {
-                        val addresses = Dns.SYSTEM.lookup(hostname)
+                        val addresses = try {
+                            Dns.SYSTEM.lookup(hostname)
+                        } catch (denied: SecurityException) {
+                            throw java.net.UnknownHostException(hostname).apply { initCause(denied) }
+                        }
                         return if (hostname == "raw.githubusercontent.com") {
                             addresses.filterIsInstance<Inet4Address>()
                         } else {
