@@ -8,6 +8,7 @@ files:
     translation: /app/src/main/res/values-%android_code%/%original_file_name%
     ignore:
       - /app/src/main/res/values/colors.xml
+      - /app/src/main/res/values/notification_colors.xml
       - /app/src/main/res/values/themes.xml
     languages_mapping:
       android_code:
