@@ -21,10 +21,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -75,9 +77,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.installer.RootInstaller
@@ -1166,15 +1172,46 @@ private fun DesignLanguageSetting(modifier: Modifier, onSelect: (Boolean) -> Uni
         Column(modifier) {
             Text(stringResource(R.string.design_language), style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            val colors = SegmentedButtonDefaults.colors()
+            SingleChoiceSegmentedButtonRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .height(IntrinsicSize.Min)
+            ) {
                 listOf(false, true).forEachIndexed { index, option ->
                     val label = if (option) R.string.design_language_expressive else R.string.design_language_classic
-                    SegmentedButton(
-                        selected = option == expressive,
-                        onClick = { if (option != expressive) onSelect(option) },
-                        shape = SegmentedButtonDefaults.itemShape(index, count = 2)
+                    val selected = option == expressive
+                    Surface(
+                        selected = selected,
+                        onClick = { if (!selected) onSelect(option) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .zIndex(if (selected) 1f else 0f)
+                            .semantics { role = Role.RadioButton },
+                        shape = SegmentedButtonDefaults.itemShape(index, count = 2),
+                        color = if (selected) colors.activeContainerColor else colors.inactiveContainerColor,
+                        contentColor = if (selected) colors.activeContentColor else colors.inactiveContentColor,
+                        border = SegmentedButtonDefaults.borderStroke(
+                            if (selected) colors.activeBorderColor else colors.inactiveBorderColor
+                        )
                     ) {
-                        Text(stringResource(label), textAlign = TextAlign.Center)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(Modifier.size(SegmentedButtonDefaults.IconSize)) {
+                                if (selected) SegmentedButtonDefaults.ActiveIcon()
+                            }
+                            Text(
+                                text = stringResource(label),
+                                modifier = Modifier.weight(1f, fill = false),
+                                style = MaterialTheme.typography.labelLarge,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
                 }
             }
