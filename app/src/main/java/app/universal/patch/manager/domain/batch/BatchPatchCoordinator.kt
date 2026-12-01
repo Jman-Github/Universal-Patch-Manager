@@ -845,9 +845,6 @@ class BatchPatchCoordinator(
                     ?.let { it == PatchBundleType.MORPHE.name }
                     ?: item.patcherEngine?.contains("Morphe", ignoreCase = true) == true
             },
-            morpheBytecodeMode = {
-                mutableState.value?.items?.getOrNull(itemIndex)?.patcherSessionInfo?.morpheBytecodeMode
-            },
             onSplitStepRequired = {
                 val splitStep = PatcherViewModel.generateSteps(
                     app, input, item.selection, splitStepActive = true,

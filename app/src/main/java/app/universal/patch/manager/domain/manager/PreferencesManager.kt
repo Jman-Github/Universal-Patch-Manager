@@ -10,7 +10,6 @@ import app.universal.patch.manager.domain.bundles.BundleDiscoveryState
 import app.universal.patch.manager.domain.manager.base.BasePreferencesManager
 import app.universal.patch.manager.domain.manager.base.EditorContext
 import app.universal.patch.manager.patcher.logger.PatcherLogMode
-import app.universal.patch.manager.patcher.runtime.morphe.MorpheBytecodeMode
 import app.universal.patch.manager.ui.theme.Theme
 import app.universal.patch.manager.util.ExportNameFormatter
 import app.universal.patch.manager.util.isDebuggable
@@ -124,7 +123,6 @@ class PreferencesManager(
     val injectSignatureMetadataAfterPatching = booleanPreference("inject_signature_metadata_after_patching", false)
     val artMemoryLimit = intPreference("patcher_art_memory_mb", 1024)
     val useJvmRuntime = booleanPreference("patcher_jvm", true)
-    val morpheBytecodeMode = enumPreference("morphe_bytecode_mode", MorpheBytecodeMode.FAST)
     val patcherLogMode = enumPreference("patcher_log_mode", PatcherLogMode.DEFAULT)
     val patchAvailabilityEnabled = booleanPreference("patch_availability_enabled", true)
     val removeGmsCoreForPrimaryMount =
@@ -703,7 +701,6 @@ class PreferencesManager(
         val injectSignatureMetadataAfterPatching: Boolean? = null,
         val artMemoryLimit: Int? = null,
         val useJvmRuntime: Boolean? = null,
-        val morpheBytecodeMode: String? = null,
         val patcherLogMode: PatcherLogMode? = null,
         val patchAvailabilityEnabled: Boolean? = null,
         val removeGmsCoreForPrimaryMount: Boolean? = null,
@@ -1057,7 +1054,6 @@ class PreferencesManager(
             injectSignatureMetadataAfterPatching = injectSignatureMetadataAfterPatching.value,
             artMemoryLimit = artMemoryLimit.value,
             useJvmRuntime = useJvmRuntime.value,
-            morpheBytecodeMode = morpheBytecodeMode.value.runtimeValue,
             patcherLogMode = patcherLogMode.value,
             patchAvailabilityEnabled = patchAvailabilityEnabled.value,
             removeGmsCoreForPrimaryMount = removeGmsCoreForPrimaryMount.value,
@@ -1313,9 +1309,6 @@ class PreferencesManager(
         snapshot.injectSignatureMetadataAfterPatching?.let { injectSignatureMetadataAfterPatching.value = it }
         snapshot.artMemoryLimit?.let { artMemoryLimit.value = it.coerceIn(512, 2048) }
         snapshot.useJvmRuntime?.let { useJvmRuntime.value = it }
-        snapshot.morpheBytecodeMode?.let {
-            morpheBytecodeMode.value = MorpheBytecodeMode.fromRuntimeValue(it)
-        }
         snapshot.patcherLogMode?.let { patcherLogMode.value = it }
         snapshot.patchAvailabilityEnabled?.let { patchAvailabilityEnabled.value = it }
         snapshot.removeGmsCoreForPrimaryMount?.let { removeGmsCoreForPrimaryMount.value = it }

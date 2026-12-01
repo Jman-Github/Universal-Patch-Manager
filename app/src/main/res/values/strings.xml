@@ -1005,13 +1005,6 @@ Patch profiles are not affected.</string>
     <string name="patcher_jvm_enable">Use JVM for patching</string>
     <string name="patcher_jvm_description">Use a separate Java VM for Morphe and ReVanced patching and supported tools, including split APK merging and signature metadata injection. Disable to use the Android runtime (ART) for these operations. Reseam always uses ART</string>
     <string name="patcher_jvm_unavailable">No embedded JVM is available for this device. Patching and supported tools use the Android runtime (ART)</string>
-    <string name="morphe_bytecode_mode">Morphe bytecode processing mode</string>
-    <string name="morphe_bytecode_mode_description">Controls how the Morphe runtime processes bytecode during patching. Only applies to the Morphe runtime</string>
-    <string name="morphe_bytecode_mode_dialog_description">Choose how Morphe processes DEX files when applying Morphe patches. This only affects the Morphe runtime</string>
-    <string name="morphe_bytecode_mode_fast">Fast (Recommended)</string>
-    <string name="morphe_bytecode_mode_fast_description">Faster Morphe patching with lower memory use, but patched APKs can be larger</string>
-    <string name="morphe_bytecode_mode_safe">Safe</string>
-    <string name="morphe_bytecode_mode_safe_description">Produces smaller patched APKs than Fast mode, but takes longer and uses more memory</string>
     <string name="reset_to_recommended">Reset to recommended</string>
     <string name="reset_to_default">Reset to default</string>
     <string name="patcher_memory_usage_graph_title">Show patcher resource graphs</string>

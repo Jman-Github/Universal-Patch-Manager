@@ -392,13 +392,6 @@ class PatcherViewModel(
     private val selectionBundleType by lazy(LazyThreadSafetyMode.NONE) {
         runBlocking { patchBundleRepository.selectionBundleType(appliedSelection) }
     }
-    private val selectionMorpheBytecodeMode by lazy(LazyThreadSafetyMode.NONE) {
-        if (selectionBundleType == PatchBundleType.MORPHE) {
-            runBlocking { prefs.morpheBytecodeMode.get().runtimeValue }
-        } else {
-            null
-        }
-    }
 
     private var pendingExternalInstall: InstallerManager.InstallPlan.External? = null
     private var pendingExternalMountSuspension: RootMountSuspension? = null
@@ -2292,7 +2285,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             steps = steps,
             stepSubSteps = stepSubSteps,
             isMorpheSelection = ::isMorpheSelection,
-            morpheBytecodeMode = { patcherSessionInfo.morpheBytecodeMode ?: selectionMorpheBytecodeMode },
             dispatch = { action -> viewModelScope.launch { action() } },
             onFailure = ::handleVisualFailure,
             onRetry = { resetFailureLogState(); runtimeReportedMemoryLimitMb = null },
@@ -2495,11 +2487,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         } else {
             patcherEngineDisplayName(selectedBundleType, usesRevancedPatcher22)
         }
-        val configuredMorpheBytecodeMode = if (selectedBundleType == PatchBundleType.MORPHE) {
-            prefs.morpheBytecodeMode.get().runtimeValue
-        } else {
-            null
-        }
         val batteryOptimization = batteryOptimizationState()
         val environment = environmentState()
         updatePatcherSessionInfo(
@@ -2513,7 +2500,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 skipUnusedSplits = prefs.skipUnneededSplitApks.get(),
                 bundleType = selectedBundleType?.name,
                 patcherEngine = selectedPatcherEngine,
-                morpheBytecodeMode = configuredMorpheBytecodeMode,
                 memoryOverride = "disabled",
                 batteryOptimization = batteryOptimization,
                 environment = environment
@@ -3301,7 +3287,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
 
         data class LogFallbackSnapshot(
             val bundleType: PatchBundleType?,
-            val morpheBytecodeMode: String?,
             val patcherEngine: String?,
             val stripNativeLibs: Boolean,
             val skipUnusedSplits: Boolean,
@@ -3323,15 +3308,9 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 } else {
                     patcherEngineDisplayName(bundleType, usesRevancedPatcher22)
                 }
-                val morpheBytecodeMode = if (bundleType == PatchBundleType.MORPHE) {
-                    prefs.morpheBytecodeMode.get().runtimeValue
-                } else {
-                    null
-                }
                 val environment = environmentState()
                 LogFallbackSnapshot(
                     bundleType = bundleType,
-                    morpheBytecodeMode = morpheBytecodeMode,
                     patcherEngine = patcherEngine,
                     stripNativeLibs = prefs.stripUnusedNativeLibs.get(),
                     skipUnusedSplits = prefs.skipUnneededSplitApks.get(),
@@ -3343,13 +3322,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         val bundleType = patcherSessionInfo.bundleType
             ?: fallbackSnapshot.bundleType?.name
             ?: "UNKNOWN"
-        val morpheBytecodeMode = if (bundleType == PatchBundleType.MORPHE.name) {
-            patcherSessionInfo.morpheBytecodeMode
-                ?: findLogValue("Morphe bytecode mode:")
-                ?: fallbackSnapshot.morpheBytecodeMode
-        } else {
-            null
-        }
         val patcherEngine = patcherSessionInfo.patcherEngine
             ?: findLogValue("Patcher engine:")
             ?: fallbackSnapshot.patcherEngine
@@ -3487,9 +3459,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             appendLine("Environment: $environment")
             appendLine("Effective memory limit: ${effectiveLimit}MB")
             appendLine("Bundle type: $bundleType")
-            morpheBytecodeMode?.let {
-                appendLine("Morphe bytecode mode: $it")
-            }
             patcherEngine?.let { appendLine("Patcher engine: $it") }
             revancedPatcherVersion?.let {
                 appendLine("ReVanced Patcher version: $it")
@@ -6106,7 +6075,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     internal companion object {
         const val TAG = "ReVanced Patcher"
         const val SKIPPED_SUBSTEP_PREFIX = "[skipped]"
-        private const val WRITE_APK_DEX_GROUP_TITLE = "Compiling DEX files"
         private const val DOWNLOADER_DIALOG_SETTLE_MS = 32L
         private const val DOWNLOADER_ACTIVITY_RESULT_GRACE_MS = 750L
         private const val SYSTEM_INSTALL_TIMEOUT_MS = 60_000L

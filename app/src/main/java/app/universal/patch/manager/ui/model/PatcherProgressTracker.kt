@@ -8,6 +8,8 @@ import androidx.compose.runtime.snapshots.SnapshotStateList
 import app.universal.patch.manager.patcher.ProgressEvent
 import app.universal.patch.manager.patcher.RemoteError
 import app.universal.patch.manager.patcher.StepId
+import app.universal.patch.manager.patcher.WRITE_APK_DEX_GROUP_TITLE
+import app.universal.patch.manager.patcher.isDexCompileGroupTitle
 
 data class PatcherProgressSnapshot(
     val steps: List<Step>,
@@ -23,7 +25,6 @@ internal class PatcherProgressTracker(
     val steps: SnapshotStateList<Step>,
     val stepSubSteps: MutableMap<StepId, SnapshotStateList<StepDetail>>,
     private val isMorpheSelection: () -> Boolean,
-    private val morpheBytecodeMode: () -> String?,
     private val dispatch: ((() -> Unit) -> Unit) = { it() },
     private val onFailure: (ProgressEvent.Failed, Boolean) -> Unit = { _, _ -> },
     private val onRetry: () -> Unit = {},
@@ -58,6 +59,13 @@ internal class PatcherProgressTracker(
             "Stripped\\s+\\d+\\s+class_def\\s+entries\\s+from\\s+(classes\\d*\\.dex)",
             RegexOption.IGNORE_CASE
         )
+
+    init {
+        // Restored batch progress can still contain a title from an older runtime.
+        stepSubSteps[StepId.WriteAPK]?.replaceAll { detail ->
+            if (isDexCompileGroupTitle(detail.title)) detail.copy(title = WRITE_APK_DEX_GROUP_TITLE) else detail
+        }
+    }
 
     private fun isExpandableStep(stepId: StepId) = when (stepId) {
         StepId.PrepareSplitApk,
@@ -152,7 +160,7 @@ internal class PatcherProgressTracker(
         if ((incomingDexTitles.isNotEmpty() || existingDexTitles.isNotEmpty()) &&
             merged.none(::isDexCompileGroupTitle)
         ) {
-            merged.add(writeApkDexInsertIndex(merged), currentWriteApkDexGroupTitle())
+            merged.add(writeApkDexInsertIndex(merged), WRITE_APK_DEX_GROUP_TITLE)
         }
         return merged.distinctBy { it.lowercase() }
     }
@@ -215,7 +223,7 @@ internal class PatcherProgressTracker(
                     return
                 }
 
-                isDexCompilePhaseTitle(normalized) || isDexCompileGroupTitle(normalized) -> {
+                isDexCompileGroupTitle(normalized) -> {
                     activateWriteApkDexGroup(list)
                     return
                 }
@@ -309,11 +317,10 @@ internal class PatcherProgressTracker(
 
     private fun normalizeWriteApkTitle(stepId: StepId, title: String): String {
         if (stepId != StepId.WriteAPK) return title
+        if (isDexCompileGroupTitle(title)) return WRITE_APK_DEX_GROUP_TITLE
         if (isMorpheSelection()) {
             when {
                 title.equals("Copying base APK", ignoreCase = true) -> return "Copy base APK"
-                title.equals("Compiling patched dex files", ignoreCase = true) ->
-                    return currentWriteApkDexGroupTitle()
                 dexCompilePattern.containsMatchIn(title) || dexWritePattern.containsMatchIn(title) ->
                     return ""
                 morpheProcessingClassesPattern.containsMatchIn(title) ->
@@ -325,9 +332,6 @@ internal class PatcherProgressTracker(
                     return "Modified $dexName"
                 }
             }
-        }
-        if (title.equals("Compiling patched dex files", ignoreCase = true)) {
-            return currentWriteApkDexGroupTitle()
         }
         if (title.equals("Compiling patched resources", ignoreCase = true) ||
             title.equals("Compiled patched resources", ignoreCase = true)
@@ -384,28 +388,9 @@ internal class PatcherProgressTracker(
         return suffix.toIntOrNull() ?: Int.MAX_VALUE
     }
 
-    private fun isDexCompilePhaseTitle(title: String): Boolean =
-        title.equals("Compiling patched dex files", ignoreCase = true) ||
-            isDexCompileGroupTitle(title)
-
-    private fun isDexCompileGroupTitle(title: String): Boolean =
-        title.equals(WRITE_APK_DEX_GROUP_TITLE, ignoreCase = true) ||
-            title.startsWith("$WRITE_APK_DEX_GROUP_TITLE:", ignoreCase = true)
-
     private fun isResourceCompileTitle(title: String): Boolean =
         title.equals("Compiling modified resources", ignoreCase = true) ||
             title.equals("Compiling patched resources", ignoreCase = true)
-
-
-    private fun currentWriteApkDexGroupTitle(): String {
-        if (!isMorpheSelection()) return WRITE_APK_DEX_GROUP_TITLE
-        val bytecodeMode = morpheBytecodeMode()
-        return when {
-            bytecodeMode.equals("STRIP_SAFE", ignoreCase = true) -> "Compiling DEX files: SAFE"
-            bytecodeMode.equals("FULL", ignoreCase = true) -> "Compiling DEX files: FULL"
-            else -> "Compiling DEX files: FAST"
-        }
-    }
 
     fun resetDexCompileState() {
         dexSubStepsReady = false
@@ -653,7 +638,7 @@ internal class PatcherProgressTracker(
         list.add(
             insertIndex,
             StepDetail(
-                title = currentWriteApkDexGroupTitle(),
+                title = WRITE_APK_DEX_GROUP_TITLE,
                 state = State.WAITING,
                 expandable = true
             )
@@ -942,7 +927,7 @@ internal class PatcherProgressTracker(
             }
             return
         }
-        if (isDexCompilePhaseTitle(line)) {
+        if (isDexCompileGroupTitle(line)) {
             dispatchLogProgress {
                 if (shouldBufferWriteApkLogProgress()) {
                     pendingDexCompileLines += line
@@ -1020,7 +1005,7 @@ internal class PatcherProgressTracker(
 
     private fun shouldStartWriteApkFromLog(line: String): Boolean {
         if (line.contains("Writing patched files", ignoreCase = true)) return true
-        if (line.contains("Compiling patched dex files", ignoreCase = true)) return true
+        if (isDexCompileGroupTitle(line) || line.contains("Compiling patched dex files", ignoreCase = true)) return true
         if (line.contains("Applying patched changes", ignoreCase = true)) return true
         if (line.contains("Compiled modified resources", ignoreCase = true)) return true
         if (line.contains("Compiled patched resources", ignoreCase = true)) return true
@@ -1603,6 +1588,5 @@ internal class PatcherProgressTracker(
 
     private companion object {
         const val SKIPPED_SUBSTEP_PREFIX = "[skipped]"
-        const val WRITE_APK_DEX_GROUP_TITLE = "Compiling DEX files"
     }
 }

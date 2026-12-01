@@ -12,6 +12,14 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.parcelize.Parcelize
 
+internal const val WRITE_APK_DEX_GROUP_TITLE = "Compiling DEX files"
+
+internal fun isDexCompileGroupTitle(title: String): Boolean =
+    title.equals(WRITE_APK_DEX_GROUP_TITLE, ignoreCase = true) ||
+        title.startsWith("$WRITE_APK_DEX_GROUP_TITLE:", ignoreCase = true) ||
+        title.equals("Compiling patched dex files", ignoreCase = true) ||
+        title.startsWith("Compiling patched dex files (mode:", ignoreCase = true)
+
 @Parcelize
 sealed class ProgressEvent : Parcelable {
     abstract val stepId: StepId?

@@ -280,7 +280,6 @@ fun BatchPatchDetailsScreen(
                     preserveSplitApks = item.patcherSessionInfo.bundleType
                         ?.let { it == PatchBundleType.RESEAM.name }
                         ?: item.patcherEngine?.contains("Reseam", ignoreCase = true) == true,
-                    morpheBytecodeMode = item.patcherSessionInfo.morpheBytecodeMode,
                     cancelled = item.state == BatchItemState.CANCELLED,
                     cancelledMessage = context.getString(R.string.batch_patch_state_cancelled),
                     signatureInjectionEnabled = item.signatureWorkflow.enabled,
@@ -494,7 +493,6 @@ private fun buildBatchProgressUiState(
     failureMessage: String?,
     isMorphe: Boolean,
     preserveSplitApks: Boolean,
-    morpheBytecodeMode: String?,
     cancelled: Boolean,
     cancelledMessage: String,
     signatureInjectionEnabled: Boolean,
@@ -516,8 +514,7 @@ private fun buildBatchProgressUiState(
     val visual = PatcherProgressTracker(
         steps = steps,
         stepSubSteps = subSteps,
-        isMorpheSelection = { isMorphe },
-        morpheBytecodeMode = { morpheBytecodeMode }
+        isMorpheSelection = { isMorphe }
     )
     if (snapshot != null) {
         visual.progress = snapshot.progress

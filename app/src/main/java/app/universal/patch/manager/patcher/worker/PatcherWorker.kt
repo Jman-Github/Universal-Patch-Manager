@@ -46,6 +46,8 @@ import app.universal.patch.manager.network.downloader.LoadedDownloaderPlugin
 import app.universal.patch.manager.patcher.ProgressEvent
 import app.universal.patch.manager.patcher.RemoteError
 import app.universal.patch.manager.patcher.StepId
+import app.universal.patch.manager.patcher.WRITE_APK_DEX_GROUP_TITLE
+import app.universal.patch.manager.patcher.isDexCompileGroupTitle
 import app.universal.patch.manager.patcher.toSafeRemoteError
 import app.universal.patch.manager.patcher.logger.Logger
 import app.universal.patch.manager.patcher.logger.LogLevel
@@ -154,8 +156,6 @@ class PatcherWorker(
     private val failedPatchIndexes = ConcurrentHashMap.newKeySet<Int>()
     @Volatile
     private var activePatchBundleType: PatchBundleType? = null
-    @Volatile
-    private var activeMorpheDexGroupTitle: String? = null
     @Volatile
     private var activeMorpheDexChildTitle: String? = null
     @Volatile
@@ -302,8 +302,7 @@ class PatcherWorker(
             trimmed.equals("Copy base APK", ignoreCase = true) -> "Copy base APK"
             trimmed.equals("Applying patched changes", ignoreCase = true) -> "Applying patched changes"
             trimmed.contains("Writing patched files", ignoreCase = true) -> currentWriteApkNotificationDexDisplayDetail()
-            trimmed.equals("Compiling patched dex files", ignoreCase = true) ||
-                trimmed.startsWith("Compiling patched dex files (mode:", ignoreCase = true) ->
+            isDexCompileGroupTitle(trimmed) ->
                 currentWriteApkNotificationDexDisplayDetail()
             trimmed.equals("Compiling modified resources", ignoreCase = true) ||
                 trimmed.equals("Compiled modified resources", ignoreCase = true) ||
@@ -1156,10 +1155,8 @@ class PatcherWorker(
         if (isActiveMorpheWriteApkUi() && trimmed.equals("Writing patched files...", ignoreCase = true)) {
             return ""
         }
-        if (isActiveMorpheWriteApkUi() &&
-            trimmed.startsWith("Compiling patched dex files (mode:", ignoreCase = true)
-        ) {
-            return currentWriteApkNotificationDexGroupTitle()
+        if (isActiveMorpheWriteApkUi() && isDexCompileGroupTitle(trimmed)) {
+            return WRITE_APK_DEX_GROUP_TITLE
         }
         if (isActiveMorpheWriteApkUi() && trimmed.equals("Copying base APK", ignoreCase = true)) {
             return "Copy base APK"
@@ -1323,7 +1320,7 @@ class PatcherWorker(
 
     private fun currentWriteApkNotificationDexGroupTitle(): String =
         if (isActiveMorpheWriteApkUi()) {
-            activeMorpheDexGroupTitle ?: "Compiling DEX files: FAST"
+            WRITE_APK_DEX_GROUP_TITLE
         } else {
             "Compiling patched dex files"
         }
@@ -1743,16 +1740,6 @@ class PatcherWorker(
                 bundleType == PatchBundleType.REVANCED &&
                     patchBundleRepository.selectionUsesRevancedPatcher22(args.selectedPatches)
             val patcherEngine = patcherEngineDisplayName(bundleType, useRevancedPatcher22)
-            val morpheBytecodeMode = if (bundleType == PatchBundleType.MORPHE) {
-                prefs.morpheBytecodeMode.get().runtimeValue
-            } else {
-                null
-            }
-            activeMorpheDexGroupTitle = when {
-                morpheBytecodeMode.equals("STRIP_SAFE", ignoreCase = true) -> "Compiling DEX files: SAFE"
-                morpheBytecodeMode != null -> "Compiling DEX files: FAST"
-                else -> null
-            }
             val stripNativeLibs = prefs.stripUnusedNativeLibs.get()
             val skipUnneededSplits = prefs.skipUnneededSplitApks.get()
             requestedPatcherMemoryLimitMb = null
@@ -1794,7 +1781,6 @@ class PatcherWorker(
                 "Patcher runtime: bundle=$bundleType; automatic memory budget"
             )
             patcherEngine?.let { workerLogger.info("Patcher engine: $it") }
-            morpheBytecodeMode?.let { workerLogger.info("Morphe bytecode mode: $it") }
             workerLogger.info("Strip native libs: ${if (nativeLibsStripped) "on" else "off"}")
             workerLogger.info("Skip unused splits: ${if (skipUnusedSplitsForRun) "on" else "off"}")
 
