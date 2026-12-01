@@ -3169,9 +3169,9 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             if (workId != null) {
                 workManager.cancelWorkById(workId)
                 awaitWorkToFinish(workId)
+                clearPatchingNotification()
+                stopPatchingTaskMonitor()
             }
-            clearPatchingNotification()
-            stopPatchingTaskMonitor()
             // WorkInfo can be CANCELLED before the worker's finally block finishes.
             // Wait for the actual workspace owner before removing any of its inputs.
             PatcherWorkspaceGate.withWorkspace {

@@ -376,8 +376,6 @@ fun PatcherScreen(
     }
 
     fun leaveCurrentScreen() {
-        viewModel.suppressInstallProgressToasts()
-        viewModel.onBack(cleanupLocalInput = leaveToDashboardRequested)
         if (leaveToDashboardRequested) {
             leaveToDashboardRequested = false
             onBackToDashboard()
@@ -466,7 +464,6 @@ fun PatcherScreen(
                 TextButton(
                     onClick = {
                         showInstallInProgressDialog = false
-                        viewModel.suppressInstallProgressToasts()
                         leaveCurrentScreen()
                     }
                 ) {
@@ -1097,14 +1094,13 @@ fun PatcherScreen(
                             val selection = viewModel.currentSelectionSnapshot()
                             val options = viewModel.currentOptionsSnapshot()
                             val patches = state.patchNames
-                            viewModel.dismissMissingPatchWarning()
+                            val app = viewModel.currentSelectedApp
                             onReviewSelection(
-                                viewModel.currentSelectedApp,
+                                app,
                                 selection,
                                 options,
                                 patches
                             )
-                            onBackClick(viewModel.currentSelectedApp)
                         }
                     ) {
                         Text(stringResource(R.string.patcher_missing_patch_review))
