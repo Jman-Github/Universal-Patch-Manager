@@ -101,6 +101,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
@@ -208,13 +209,19 @@ import app.universal.patch.manager.ui.component.CenteredDialogTitle
 fun PatchesSelectorScreen(
     onSave: (PatchSelection?, Options, Set<String>) -> Unit,
     onBackClick: () -> Unit,
-    viewModel: PatchesSelectorViewModel
+    viewModel: PatchesSelectorViewModel,
+    recommendedBundleUid: Int? = null
 ) {
     val appInfo by viewModel.selectedAppInfo.collectAsStateWithLifecycle()
     val patchSectionsState = viewModel.patchSectionsFlow.collectAsStateWithLifecycle(
         initialValue = emptyList<PatchBundleInfo.Scoped>() to emptyMap()
     )
-    val bundles by remember(patchSectionsState) { derivedStateOf { patchSectionsState.value.first } }
+    val currentRecommendedBundleUid by rememberUpdatedState(recommendedBundleUid)
+    val bundles by remember(patchSectionsState) {
+        derivedStateOf {
+            orderPatchSelectionBundles(patchSectionsState.value.first, currentRecommendedBundleUid)
+        }
+    }
     val newPatchNamesByBundle by remember(patchSectionsState) {
         derivedStateOf { patchSectionsState.value.second }
     }
@@ -748,7 +755,7 @@ fun PatchesSelectorScreen(
 
     if (showBundleDialog) {
         PatchProfileBundleDialog(
-            bundles = bundles,
+            bundles = patchSectionsState.value.first,
             bundleDisplayNames = bundleDisplayNames,
             bundleTypes = bundleTypes,
             selectedBundleUids = selectedBundleUids,
@@ -1459,7 +1466,7 @@ fun PatchesSelectorScreen(
             onActiveChange = { searchActive = it },
             placeholder = { Text(stringResource(R.string.search_patches)) }
         ) {
-            val bundle = bundles[settledPageIndex]
+            val bundle = bundles.getOrNull(settledPageIndex) ?: return@SearchView
             val suggestedVersion = suggestedVersionsByBundle[bundle.uid]?.get(viewModel.appPackageName)
             val searchQuery = query
             val regularPatches = bundle.compatible.searched(searchQuery)
@@ -1672,7 +1679,7 @@ fun PatchesSelectorScreen(
                         }
                     }
                 ) {
-                    val bundle = bundles[settledPageIndex]
+                    val bundle = bundles.getOrNull(settledPageIndex) ?: return@SearchBar
                     val suggestedVersion = suggestedVersionsByBundle[bundle.uid]?.get(viewModel.appPackageName)
                     val searchQuery = query
                     val regularPatches = bundle.compatible.searched(searchQuery)
@@ -1836,6 +1843,7 @@ fun PatchesSelectorScreen(
 
                     HorizontalPager(
                         state = pagerState,
+                        key = { index -> bundles[index].uid },
                         flingBehavior = pagerFlingBehavior,
                         userScrollEnabled = !disablePatchSelectionTabSwipe,
                         pageContent = { index ->
@@ -2591,6 +2599,18 @@ private fun bundleTypeLabelRes(type: BundleSourceType?): Int = when (type) {
 
     BundleSourceType.Remote -> R.string.bundle_type_remote
     else -> R.string.bundle_type_local
+}
+
+internal fun orderPatchSelectionBundles(
+    bundles: List<PatchBundleInfo.Scoped>,
+    recommendedBundleUid: Int?
+): List<PatchBundleInfo.Scoped> = bundles.sortedBy { bundle ->
+    // The stable sort keeps the original order within each priority.
+    when {
+        bundle.compatible.isEmpty() -> 2
+        bundle.uid == recommendedBundleUid -> 0
+        else -> 1
+    }
 }
 
 @Composable

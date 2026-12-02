@@ -1156,8 +1156,10 @@ private fun ReVancedManager(
                     parametersOf(parentArgs)
                 }
 
+                val recommendedBundleUid by selectedAppInfoVm.selectedBundleUidFlow.collectAsStateWithLifecycle()
                 PatchesSelectorScreen(
                     onBackClick = { navController.popCurrentEntry(it) },
+                    recommendedBundleUid = recommendedBundleUid,
                     onSave = save@{ patches, options, pendingInputs ->
                         // An exiting selector can still receive taps during its animation.
                         if (navController.currentBackStackEntry !== it) return@save

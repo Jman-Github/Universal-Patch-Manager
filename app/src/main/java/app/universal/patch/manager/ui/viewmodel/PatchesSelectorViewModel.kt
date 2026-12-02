@@ -100,9 +100,10 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
 
     val selectedApp = input.app
     private val packageName = selectedApp.packageName
-    val selectedAppInfo = flow {
+    private val resolvedSelectedAppInfo = flow {
         emit(resolveSelectedAppInfo())
-    }.stateIn(
+    }.shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
+    val selectedAppInfo = resolvedSelectedAppInfo.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
         initialValue = null
@@ -118,7 +119,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
     val appPackageName: String
         get() = packageName
     val currentAppVersion: String?
-        get() = appVersion
+        get() = selectedApkVersion(selectedAppInfo.value) ?: appVersion
     private val installerType = installerTypeFor(input.useMount)
     private val patchAvailabilityEnabled = prefs.patchAvailabilityEnabled.getBlocking()
     private val removeGmsCoreForMount = input.useMount &&
@@ -136,7 +137,8 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
     private val suggestedVersionSafeguardEnabled = prefs.suggestedVersionSafeguard.getBlocking()
     private val allowUniversalPatchesFlow = prefs.disableUniversalPatchCheck.flow
     private val scopedBundlesFlow =
-        combine(appVersionState, selectedAppInfo) { version, info ->
+        combine(appVersionState, resolvedSelectedAppInfo) { versionHint, info ->
+            val version = selectedApkVersion(info) ?: versionHint
             val resolvedVersionCode =
                 info?.takeIf { it.versionName == version }?.let(pm::getVersionCode)
             val knownVersionCode =
@@ -873,7 +875,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
             return existingProfileVersion
         }
 
-        val existing = appVersion?.takeUnless { it.isBlank() }
+        val existing = currentAppVersion?.takeUnless { it.isBlank() }
         if (existing != null) return existing
 
         downloadedAppRepository.getLatest(packageName)?.version?.takeUnless { it.isNullOrBlank() }?.let {
@@ -1093,6 +1095,13 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
         is String -> value
         is List<*> -> value.joinToString(", ", prefix = "[", postfix = "]")
         else -> value.toString()
+    }
+
+    private fun selectedApkVersion(info: PackageInfo?): String? = when (selectedApp) {
+        is SelectedApp.Installed, is SelectedApp.Local ->
+            info?.versionName?.takeIf { it.isNotBlank() }
+                ?: selectedApp.version?.takeIf { it.isNotBlank() }
+        else -> null
     }
 
     private fun setAppVersion(value: String?) {
