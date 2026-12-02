@@ -379,6 +379,7 @@ internal fun GeneralSettingsScreen(
             ) {
                 val appsTabLayout by prefs.appsTabLayout.getAsState()
                 val bundlesTabLayout by prefs.bundlesTabLayout.getAsState()
+                val profilesTabLayout by prefs.profilesTabLayout.getAsState()
                 SettingsSearchHighlight(
                     targetKey = R.string.apps_tab_layout,
                     activeKey = highlightTarget,
@@ -407,6 +408,22 @@ internal fun GeneralSettingsScreen(
                         value = bundlesTabLayout,
                         onSelect = { layout ->
                             viewModel.viewModelScope.launch { prefs.bundlesTabLayout.update(layout) }
+                        }
+                    )
+                }
+                ExpressiveSettingsDivider()
+                SettingsSearchHighlight(
+                    targetKey = R.string.profiles_tab_layout,
+                    activeKey = highlightTarget,
+                    onHighlightComplete = { highlightTarget = null }
+                ) { highlightModifier ->
+                    DashboardLayoutSetting(
+                        modifier = highlightModifier,
+                        title = R.string.profiles_tab_layout,
+                        description = R.string.profiles_tab_layout_description,
+                        value = profilesTabLayout,
+                        onSelect = { layout ->
+                            viewModel.viewModelScope.launch { prefs.profilesTabLayout.update(layout) }
                         }
                     )
                 }

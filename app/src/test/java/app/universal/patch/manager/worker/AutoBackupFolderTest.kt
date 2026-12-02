@@ -2,6 +2,7 @@ package app.universal.patch.manager.worker
 
 import java.io.File
 import java.nio.file.Files
+import kotlinx.coroutines.runBlocking
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -47,6 +48,29 @@ class AutoBackupFolderTest {
     @Test fun nothingHalfWrittenIsLeftBehind() {
         folder.writeCopy(AutoBackupItem.EVERYTHING, """{"everything":true}""", start)
         assertTrue(folder.names().none { it.endsWith(".partial") })
+    }
+
+    @Test fun appEntryZipsAreDeduplicatedAndPrunedIndependently() = runBlocking {
+        val archive = Files.createTempFile("upm-app-entries-", ".zip").toFile()
+        try {
+            val item = AutoBackupItem.APP_ENTRIES
+            repeat(AutoBackupPolicy.KEEP_COPIES + 2) { index ->
+                archive.writeText("ZIP contents $index")
+                folder.writeAppEntriesCopy(archive, start + index)
+            }
+            folder.writeAppEntriesCopy(archive, start + 100)
+            val copies = copies(item)
+            assertEquals(AutoBackupPolicy.KEEP_COPIES, copies.size)
+            assertTrue(copies.all { it.endsWith(".zip") })
+            assertContentEquals(archive.readBytes(), directory.resolve(copies.first()).readBytes())
+            val newest = directory.resolve(copies.first())
+            newest.writeText("truncated")
+            folder.writeAppEntriesCopy(archive, start + AutoBackupPolicy.KEEP_COPIES + 1)
+            assertEquals(AutoBackupPolicy.KEEP_COPIES, copies(item).size)
+            assertTrue(!newest.exists())
+        } finally {
+            archive.delete()
+        }
     }
 
     @Test fun everyDistinctKeystoreIsKeptOnce() {

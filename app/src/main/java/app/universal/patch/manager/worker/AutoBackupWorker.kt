@@ -11,6 +11,7 @@ import androidx.work.*
 import app.universal.patch.manager.R
 import app.universal.patch.manager.domain.manager.KeystoreManager
 import app.universal.patch.manager.domain.manager.PreferencesManager
+import app.universal.patch.manager.domain.repository.AppEntryArchive
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.domain.repository.PatchOptionsRepository
 import app.universal.patch.manager.domain.repository.PatchProfileRepository
@@ -23,6 +24,8 @@ import app.universal.patch.manager.ui.viewmodel.patchBundlesBackup
 import app.universal.patch.manager.util.managerStorageContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -31,6 +34,7 @@ import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -38,13 +42,15 @@ import java.util.concurrent.TimeUnit
 enum class AutoBackupItem(
     @StringRes val title: Int,
     @StringRes val description: Int,
-    internal val key: String
+    internal val key: String,
+    internal val extension: String = "json"
 ) {
     KEYSTORE(R.string.auto_backup_keystore, R.string.auto_backup_keystore_description, "keystore"),
     EVERYTHING(R.string.auto_backup_everything, R.string.auto_backup_everything_description, "everything"),
     PATCH_BUNDLES(R.string.auto_backup_patch_bundles, R.string.auto_backup_patch_bundles_description, "bundles"),
     PATCH_PROFILES(R.string.auto_backup_patch_profiles, R.string.auto_backup_patch_profiles_description, "profiles"),
-    MANAGER_SETTINGS(R.string.auto_backup_manager_settings, R.string.auto_backup_manager_settings_description, "settings")
+    MANAGER_SETTINGS(R.string.auto_backup_manager_settings, R.string.auto_backup_manager_settings_description, "settings"),
+    APP_ENTRIES(R.string.auto_backup_app_entries, R.string.auto_backup_app_entries_description, "app-entries", "zip")
 }
 
 enum class AutoBackupFrequency(@StringRes val displayName: Int, internal val days: Long) {
@@ -71,9 +77,11 @@ internal object AutoBackupPolicy {
         else -> now - lastBackupAt >= frequency.days * DAY_MS - EARLY_MS
     }
 
-    private fun copyPattern(item: AutoBackupItem) = Regex("""upm-${item.key}-[0-9]{13}-[0-9a-f]{64}\.json""")
+    private fun copyPattern(item: AutoBackupItem) =
+        Regex("""upm-${item.key}-[0-9]{13}-[0-9a-f]{64}\.${item.extension}""")
 
-    fun copyName(item: AutoBackupItem, timestamp: Long, digest: String) = "upm-${item.key}-$timestamp-$digest.json"
+    fun copyName(item: AutoBackupItem, timestamp: Long, digest: String) =
+        "upm-${item.key}-$timestamp-$digest.${item.extension}"
 
     fun keystoreName(digest: String) = "upm-keystore-$digest.keystore"
 
@@ -82,7 +90,8 @@ internal object AutoBackupPolicy {
         names.filter(copyPattern(item)::matches).sortedDescending()
 
     /** Whether the newest copy among [copies], newest first, already holds content with [digest]. */
-    fun isUnchanged(copies: List<String>, digest: String) = copies.firstOrNull()?.endsWith("-$digest.json") == true
+    fun isUnchanged(copies: List<String>, digest: String): Boolean =
+        copies.firstOrNull()?.substringBeforeLast('.')?.endsWith("-$digest") == true
 
     /** Of [copies], newest first before a new one is written, those to delete once it is. */
     fun toPrune(copies: List<String>): List<String> = copies.drop(KEEP_COPIES - 1)
@@ -133,8 +142,8 @@ internal interface BackupFolder {
     /** The size of the file [name], or null if there is none. */
     fun length(name: String): Long?
 
-    /** Writes [bytes] as [name], leaving nothing behind if that fails. */
-    fun write(name: String, mime: String, bytes: ByteArray)
+    /** Writes [name], leaving nothing behind if [writeContents] fails. */
+    fun write(name: String, mime: String, writeContents: (OutputStream) -> Unit)
 
     fun delete(name: String)
 }
@@ -144,11 +153,11 @@ private class DocumentBackupFolder(private val context: Context, private val dir
 
     override fun length(name: String) = directory.findFile(name)?.length()
 
-    override fun write(name: String, mime: String, bytes: ByteArray) {
+    override fun write(name: String, mime: String, writeContents: (OutputStream) -> Unit) {
         val output = directory.createFile(mime, name) ?: throw IOException("Could not create $name")
         try {
             val stream = context.contentResolver.openOutputStream(output.uri, "wt") ?: throw IOException("Could not open $name")
-            stream.use { it.write(bytes) }
+            stream.buffered().use(writeContents)
         } catch (error: Exception) {
             output.delete()
             throw error
@@ -165,11 +174,11 @@ internal class PathBackupFolder(private val directory: File) : BackupFolder {
 
     override fun length(name: String) = directory.resolve(name).takeIf(File::isFile)?.length()
 
-    override fun write(name: String, mime: String, bytes: ByteArray) {
+    override fun write(name: String, mime: String, writeContents: (OutputStream) -> Unit) {
         // Written aside first, so a copy cut short never passes for a finished one
         val partial = directory.resolve("$name.partial")
         try {
-            partial.writeBytes(bytes)
+            partial.outputStream().buffered().use(writeContents)
             if (!partial.renameTo(directory.resolve(name))) throw IOException("Could not save $name")
         } finally {
             partial.delete()
@@ -190,8 +199,45 @@ internal fun BackupFolder.writeCopy(item: AutoBackupItem, json: String, now: Lon
     val digest = sha256Hex(bytes)
     val copies = AutoBackupPolicy.copiesOf(item, names())
     if (AutoBackupPolicy.isUnchanged(copies, digest)) return
-    write(AutoBackupPolicy.copyName(item, now, digest), "application/json", bytes)
+    write(AutoBackupPolicy.copyName(item, now, digest), "application/json") { it.write(bytes) }
     AutoBackupPolicy.toPrune(copies).forEach(::delete)
+}
+
+/** Keeps the same history as JSON backups while streaming the potentially large ZIP. */
+internal suspend fun BackupFolder.writeAppEntriesCopy(archive: File, now: Long) {
+    val context = currentCoroutineContext()
+    val buffer = ByteArray(128 * 1024)
+    fun readChunks(consume: (Int) -> Unit) {
+        archive.inputStream().use { input ->
+            while (true) {
+                context.ensureActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                consume(count)
+            }
+        }
+    }
+
+    val checksum = MessageDigest.getInstance("SHA-256")
+    readChunks { count -> checksum.update(buffer, 0, count) }
+    val digest = checksum.digest().joinToString("") { "%02x".format(it) }
+    val item = AutoBackupItem.APP_ENTRIES
+    val copies = AutoBackupPolicy.copiesOf(item, names())
+    val incomplete = copies.firstOrNull()?.takeIf { AutoBackupPolicy.isUnchanged(copies, digest) }
+    if (incomplete != null && length(incomplete) == archive.length()) return
+
+    var timestamp = now
+    var name = AutoBackupPolicy.copyName(item, timestamp, digest)
+    // A retry can have the same clock timestamp as an incomplete copy.
+    while (name in copies) {
+        name = AutoBackupPolicy.copyName(item, ++timestamp, digest)
+    }
+    write(name, "application/zip") { output ->
+        readChunks { count -> output.write(buffer, 0, count) }
+        context.ensureActive()
+    }
+    incomplete?.let(::delete)
+    AutoBackupPolicy.toPrune(copies.filterNot { it == incomplete }).forEach(::delete)
 }
 
 /** Writes [key] unless a whole copy of it is already there. Keystores are never pruned, so an old key is never lost. */
@@ -200,11 +246,11 @@ internal fun BackupFolder.writeKeystore(key: ByteArray) {
     val existing = length(name)
     if (existing == key.size.toLong()) return
     if (existing != null) delete(name)
-    write(name, "application/octet-stream", key)
+    write(name, "application/octet-stream") { it.write(key) }
 }
 
 /**
- * Backs up the keystore, everything, patch bundles, patch profiles and manager settings to a folder
+ * Backs up the keystore, everything, patch bundles, patch profiles, manager settings and app entries to a folder
  * the user chose, each as often as they set it. It runs once a day and backs up whatever is due.
  *
  * Copies are written only when their content changed. Scheduled settings leave out the GitHub token
@@ -222,7 +268,7 @@ class AutoBackupWorker(context: Context, params: WorkerParameters) :
         val target = folder(context) ?: return Result.success()
         val now = System.currentTimeMillis()
         val due = AutoBackupItem.entries.filter { item ->
-            AutoBackupPolicy.isDue(frequency(context, item), lastBackup(context, item), now)
+            AutoBackupPolicy.isDue(frequency(context, item), lastCheck(context, item), now)
         }
         if (due.isEmpty()) return Result.success()
 
@@ -238,8 +284,11 @@ class AutoBackupWorker(context: Context, params: WorkerParameters) :
         var failed = false
         due.forEach { item ->
             try {
-                backUp(item, directory)
-                prefs(context).edit().putLong(lastKey(item), now).apply()
+                val hasBackup = backUp(item, directory)
+                prefs(context).edit().apply {
+                    if (item == AutoBackupItem.APP_ENTRIES) putLong(LAST_APP_ENTRIES_CHECK, now)
+                    if (hasBackup) putLong(lastKey(item), now)
+                }.apply()
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
@@ -253,13 +302,13 @@ class AutoBackupWorker(context: Context, params: WorkerParameters) :
 
     private fun retryOrFail() = if (runAttemptCount < 3) Result.retry() else Result.failure()
 
-    private suspend fun backUp(item: AutoBackupItem, directory: BackupFolder) {
+    private suspend fun backUp(item: AutoBackupItem, directory: BackupFolder): Boolean {
         val now = System.currentTimeMillis()
         when (item) {
             AutoBackupItem.KEYSTORE -> {
                 val keystore = get<KeystoreManager>()
                 // Exporting one that is missing would generate a new signing key, so leave that to patching
-                if (!keystore.hasKeystore()) return
+                if (!keystore.hasKeystore()) return true
                 val output = java.io.ByteArrayOutputStream()
                 keystore.export(output)
                 val key = output.toByteArray()
@@ -296,7 +345,12 @@ class AutoBackupWorker(context: Context, params: WorkerParameters) :
                 )
                 directory.writeCopy(item, Json.encodeToString(settings.withoutSecrets()), now)
             }
+
+            AutoBackupItem.APP_ENTRIES -> return get<AppEntryArchive>().exportAll { archive ->
+                directory.writeAppEntriesCopy(archive, now)
+            } > 0
         }
+        return true
     }
 
     private fun ManagerSettingsExportFile.withoutSecrets() =
@@ -308,6 +362,7 @@ class AutoBackupWorker(context: Context, params: WorkerParameters) :
         private const val RUN_NOW = "upm-auto-backup-now"
         private const val TREE = "tree"
         private const val SUGGESTED = "suggested"
+        private const val LAST_APP_ENTRIES_CHECK = "last-check.app-entries"
         private const val TREE_FLAGS =
             android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 
@@ -357,6 +412,14 @@ class AutoBackupWorker(context: Context, params: WorkerParameters) :
 
         /** When [item] was last backed up, or 0 if it never was. */
         fun lastBackup(context: Context, item: AutoBackupItem): Long = prefs(context).getLong(lastKey(item), 0L)
+
+        // Empty app-entry checks follow the chosen interval without claiming an archive was saved.
+        private fun lastCheck(context: Context, item: AutoBackupItem): Long =
+            if (item == AutoBackupItem.APP_ENTRIES) {
+                prefs(context).getLong(LAST_APP_ENTRIES_CHECK, lastBackup(context, item))
+            } else {
+                lastBackup(context, item)
+            }
 
         /** Calls [onChange] whenever a setting or a backup time changes, until the returned function is called. */
         fun observe(context: Context, onChange: () -> Unit): () -> Unit {

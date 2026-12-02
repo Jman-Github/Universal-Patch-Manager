@@ -96,6 +96,7 @@ class PreferencesManager(
     val showBundlesTabUpdateCount = booleanPreference("show_bundles_tab_update_count", true)
     val appsTabLayout = enumPreference("apps_tab_layout", DashboardListLayout.CARDS)
     val bundlesTabLayout = enumPreference("bundles_tab_layout", DashboardListLayout.CARDS)
+    val profilesTabLayout = enumPreference("profiles_tab_layout", DashboardListLayout.CARDS)
     val disableMainTabSwipe = booleanPreference("disable_main_tab_swipe", false)
     val disablePatchSelectionTabSwipe = booleanPreference("disable_patch_selection_tab_swipe", false)
     val preventAccidentalTouching = booleanPreference("prevent_accidental_touching", true)
@@ -681,6 +682,7 @@ class PreferencesManager(
         // Saved by name, so a backup naming a layout this version lacks still imports the rest.
         val appsTabLayout: String? = null,
         val bundlesTabLayout: String? = null,
+        val profilesTabLayout: String? = null,
         val disableMainTabSwipe: Boolean? = null,
         val disablePatchSelectionTabSwipe: Boolean? = null,
         val preventAccidentalTouching: Boolean? = null,
@@ -983,6 +985,7 @@ class PreferencesManager(
             showBundlesTabUpdateCount = showBundlesTabUpdateCount.value,
             appsTabLayout = appsTabLayout.value.name,
             bundlesTabLayout = bundlesTabLayout.value.name,
+            profilesTabLayout = profilesTabLayout.value.name,
             disableMainTabSwipe = disableMainTabSwipe.value,
             disablePatchSelectionTabSwipe = disablePatchSelectionTabSwipe.value,
             preventAccidentalTouching = preventAccidentalTouching.value,
@@ -1227,6 +1230,7 @@ class PreferencesManager(
         snapshot.showBundlesTabUpdateCount?.let { showBundlesTabUpdateCount.value = it }
         snapshot.appsTabLayout?.let(DashboardListLayout::fromName)?.let { appsTabLayout.value = it }
         snapshot.bundlesTabLayout?.let(DashboardListLayout::fromName)?.let { bundlesTabLayout.value = it }
+        snapshot.profilesTabLayout?.let(DashboardListLayout::fromName)?.let { profilesTabLayout.value = it }
         snapshot.disableMainTabSwipe?.let { disableMainTabSwipe.value = it }
         snapshot.disablePatchSelectionTabSwipe?.let { disablePatchSelectionTabSwipe.value = it }
         snapshot.preventAccidentalTouching?.let { preventAccidentalTouching.value = it }

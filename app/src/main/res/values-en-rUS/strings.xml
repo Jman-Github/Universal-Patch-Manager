@@ -2840,6 +2840,8 @@ Details: %2$s</string>
     <string name="apps_tab_layout_description">How the Apps tab shows your patched apps.</string>
     <string name="bundles_tab_layout">Patch Bundles tab layout</string>
     <string name="bundles_tab_layout_description">How the Patch Bundles tab shows your bundles.</string>
+    <string name="profiles_tab_layout">Patch Profiles tab layout</string>
+    <string name="profiles_tab_layout_description">How the Patch Profiles tab shows your profiles.</string>
     <string name="dashboard_layout_cards">Cards</string>
     <string name="dashboard_layout_compact">Compact</string>
     <string name="dashboard_layout_grid">Grid</string>
@@ -2863,13 +2865,15 @@ Details: %2$s</string>
     <string name="auto_backup_keystore">Back up keystore</string>
     <string name="auto_backup_keystore_description">Save a copy of the signing keystore on a schedule</string>
     <string name="auto_backup_everything">Back up everything</string>
-    <string name="auto_backup_everything_description">Save patch bundles, patch profiles, manager settings and patch selections on a schedule</string>
+    <string name="auto_backup_everything_description">Save patch bundles, patch profiles, manager settings and patch selections on a schedule (keystore and app entries are not included)</string>
     <string name="auto_backup_patch_bundles">Back up patch bundles</string>
     <string name="auto_backup_patch_bundles_description">Save your remote patch bundle sources on a schedule</string>
     <string name="auto_backup_patch_profiles">Back up patch profiles</string>
     <string name="auto_backup_patch_profiles_description">Save your patch profiles on a schedule</string>
     <string name="auto_backup_manager_settings">Back up manager settings</string>
     <string name="auto_backup_manager_settings_description">Save manager settings on a schedule, without the GitHub token or keystore passwords</string>
+    <string name="auto_backup_app_entries">Back up app entries</string>
+    <string name="auto_backup_app_entries_description">Save retained patched APKs and their app details to a ZIP archive on a schedule</string>
     <string name="auto_backup_frequency_with_last">%1$s · Last backup %2$s</string>
     <string name="auto_backup_frequency_needs_folder">%1$s · Choose a backup folder to start</string>
     <string name="installer_conflict_system">%1$s is a system app. Removing it for this user leaves the system copy installed. Use a different package name or a supported root mount.</string>

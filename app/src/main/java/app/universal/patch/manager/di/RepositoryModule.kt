@@ -61,6 +61,7 @@ val repositoryModule = module {
     singleOf(::WorkerRepository)
     singleOf(::DownloadedAppRepository)
     singleOf(::InstalledAppRepository)
+    singleOf(::AppEntryArchive)
     singleOf(::RepatchSourceCleanup)
     singleOf(::ManualBatchPatchQueue)
     singleOf(::BatchPlanResolver)

@@ -77,9 +77,13 @@ internal class AppEntryArchive(
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun exportEntries() = withContext(Dispatchers.IO) {
-        apps.getAll().first().map { record ->
-            val archive = retainedApk(record)
+    suspend fun exportEntries(): List<ExportEntry> = collectExportEntries(skipUnavailable = false)
+
+    private suspend fun collectExportEntries(skipUnavailable: Boolean) = withContext(Dispatchers.IO) {
+        apps.getAll().first().mapNotNull { record ->
+            currentCoroutineContext().ensureActive()
+            val archive = readExportInput(record, skipUnavailable) { retainedApk(record) }
+            if (skipUnavailable && archive == null) return@mapNotNull null
             val installed = record.takeUnless { it.installType == InstallType.SAVED }
                 ?.let { pm.getPackageInfo(it.currentPackageName) }
             val current = installed != null &&
@@ -92,9 +96,11 @@ internal class AppEntryArchive(
                     ?: record.originalPackageName,
                 missing = record.installType != InstallType.SAVED && !current,
                 hasApk = archive != null,
-                icon = archive?.let { previewIcon(it) } ?: installed?.applicationInfo?.let {
-                    runCatching { it.loadIcon(app.packageManager) }.getOrNull()
-                }
+                icon = if (!skipUnavailable) {
+                    archive?.let(::previewIcon) ?: installed?.applicationInfo?.let {
+                        runCatching { it.loadIcon(app.packageManager) }.getOrNull()
+                    }
+                } else null
             )
         }
     }
@@ -103,25 +109,60 @@ internal class AppEntryArchive(
         target: Uri,
         selected: List<ExportEntry>,
         onProgress: suspend (Progress) -> Unit = {}
-    ) = withContext(Dispatchers.IO) {
+    ): Int = withExportArchive(selected, onProgress) { archive ->
+        val output = requireNotNull(app.contentResolver.openOutputStream(target, "wt"))
+        output.use { archive.inputStream().use { input -> copy(input, it) } }
+    }
+
+    suspend fun exportAll(save: suspend (File) -> Unit): Int {
+        val selected = collectExportEntries(skipUnavailable = true)
+            .sortedBy { it.record.currentPackageName }
+        if (selected.isEmpty()) return 0
+        return withExportArchive(selected, skipUnavailable = true, save = save)
+    }
+
+    private inline fun <T> readExportInput(record: InstalledApp, skipUnavailable: Boolean, read: () -> T): T? {
+        return try {
+            read()
+        } catch (error: IllegalArgumentException) {
+            if (!skipUnavailable) throw error
+            android.util.Log.w("AppEntryArchive", "Skipping unavailable app entry ${record.currentPackageName}", error)
+            null
+        }
+    }
+
+    private suspend fun withExportArchive(
+        selected: List<ExportEntry>,
+        onProgress: suspend (Progress) -> Unit = {},
+        skipUnavailable: Boolean = false,
+        save: suspend (File) -> Unit
+    ): Int = withContext(Dispatchers.IO) {
         require(selected.isNotEmpty() && selected.size <= MAX_APPS)
         val sources = bundles.sources.first()
         val bundleInfo = bundles.allBundlesInfoFlow.first()
         // Complete the ZIP before replacing the user's destination.
         val archive = File.createTempFile("app-entries-", ".zip", app.cacheDir)
         try {
-            ZipOutputStream(archive.outputStream().buffered()).use { zip ->
-                val entries = selected.mapIndexed { index, entry ->
+            val count = ZipOutputStream(archive.outputStream().buffered()).use { zip ->
+                val entries = mutableListOf<Entry>()
+                for (entry in selected) {
+                    val index = entries.size
                     onProgress(Progress(Stage.Exporting, index, selected.size, entry.label))
                     val record = requireNotNull(apps.get(entry.record.currentPackageName))
                     check(record == entry.record) { "App entry changed while preparing export" }
-                    val apk = requireNotNull(retainedApk(record)) { "Patched APK is unavailable" }
-                    val packageInfo = requireNotNull(pm.getPackageInfo(apk)) { "Cannot read patched APK" }
-                    val retainedInput = record.repatchSourcePath?.let(::File)?.let(SharedApkFiles::resolve)
-                        ?.takeIf(File::isFile)
-                    val repatchExtension = retainedInput?.extension?.let(::safeExtension)
                     val savedPayload = record.selectionPayload
                         ?: apps.getAppliedPatches(record.currentPackageName).toPayload(sources, bundleInfo)
+                    val (apk, packageInfo, retainedInput) = readExportInput(record, skipUnavailable) {
+                        val apk = requireNotNull(retainedApk(record)) { "Patched APK is unavailable" }
+                        val packageInfo = requireNotNull(pm.getPackageInfo(apk)) { "Cannot read patched APK" }
+                        val retainedInput = record.repatchSourcePath?.let(::File)?.let(SharedApkFiles::resolve)
+                            ?.takeIf(File::isFile)
+                        require(savedPayload?.signatureWorkflow?.remembered != true || retainedInput != null) {
+                            "The original signed input required by this app entry is unavailable"
+                        }
+                        Triple(apk, packageInfo, retainedInput)
+                    } ?: continue
+                    val repatchExtension = retainedInput?.extension?.let(::safeExtension)
                     val payload = savedPayload?.copy(bundles = savedPayload.bundles.map { bundle ->
                         val details = bundleInfo[bundle.bundleUid]?.patches.orEmpty()
                             .filter { it.name in bundle.patches }
@@ -129,9 +170,6 @@ internal class AppEntryArchive(
                         bundle.copy(patchDisplayInfo = (details + bundle.patchDisplayInfo.orEmpty())
                             .takeIf { it.isNotEmpty() })
                     })
-                    require(payload?.signatureWorkflow?.remembered != true || retainedInput != null) {
-                        "The original signed input required by this app entry is unavailable"
-                    }
                     val inputPaths = linkedMapOf<String, Int>()
                     val archivedPayload = payload?.rewriteOptions { value ->
                         val file = File(value)
@@ -148,6 +186,7 @@ internal class AppEntryArchive(
                                 .onEnter { !Files.isSymbolicLink(it.toPath()) }
                                 .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) }
                                 .take(MAX_INPUT_FILES + 1)
+                                .sortedBy { it.invariantSeparatorsPath }
                                 .toList()
                             require(files.size <= MAX_INPUT_FILES)
                             Input("", files.mapIndexed { fileIndex, child ->
@@ -159,27 +198,28 @@ internal class AppEntryArchive(
                             Input(safeExtension(file.extension))
                         }
                     }
-                    Entry(
+                    entries += Entry(
                         record.currentPackageName, packageInfo.packageName, record.originalPackageName,
                         record.version, record.versionCode ?: androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(packageInfo),
                         pm.getArchiveLabel(apk, packageInfo) ?: entry.label, entry.missing,
                         record.installType.name, record.createdAt, record.useMount,
                         archivedPayload, repatchExtension, inputs, record.customInstallerPackageName
-                    ).also {
-                        onProgress(Progress(Stage.Exporting, index + 1, selected.size, entry.label))
-                    }
+                    )
+                    onProgress(Progress(Stage.Exporting, entries.size, selected.size, entry.label))
                 }
+                if (entries.isEmpty()) return@withContext 0
                 val manifest = json.encodeToString(Manifest(FORMAT, 1, entries)).toByteArray()
                 require(manifest.size <= MAX_MANIFEST_BYTES)
-                zip.putNextEntry(ZipEntry(MANIFEST_NAME))
+                zip.putNextEntry(archiveEntry(MANIFEST_NAME))
                 zip.write(manifest)
                 zip.closeEntry()
+                entries.size
             }
             onProgress(Progress(Stage.Saving))
             ZipFile(archive).use { readManifest(it) }
-            val output = requireNotNull(app.contentResolver.openOutputStream(target, "wt"))
-            output.use { archive.inputStream().use { input -> copy(input, it) } }
-            selected.size
+            require(archive.length() <= MAX_ARCHIVE_BYTES)
+            save(archive)
+            count
         } finally {
             archive.delete()
         }
@@ -450,9 +490,12 @@ internal class AppEntryArchive(
         require(crc.value == entry.crc)
     }
 
+    // ZIPs with identical app data produce the same checksum in scheduled backups.
+    private fun archiveEntry(name: String) = ZipEntry(name).apply { time = 0L }
+
     private suspend fun ZipOutputStream.writeFile(name: String, file: File) {
         require(file.length() <= MAX_FILE_BYTES)
-        putNextEntry(ZipEntry(name))
+        putNextEntry(archiveEntry(name))
         file.inputStream().buffered().use { copy(it, this, file.length()) }
         closeEntry()
     }

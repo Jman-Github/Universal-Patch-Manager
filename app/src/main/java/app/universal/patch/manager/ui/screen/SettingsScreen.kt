@@ -319,6 +319,7 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
                     R.string.auto_backup_patch_bundles,
                     R.string.auto_backup_patch_profiles,
                     R.string.auto_backup_manager_settings,
+                    R.string.auto_backup_app_entries,
                     R.string.reset_patch_selection,
                     R.string.reset_patch_options,
                     R.string.regenerate_keystore
@@ -370,6 +371,10 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
             ),
             SearchEntry(
                 R.string.bundles_tab_layout, R.string.bundles_tab_layout_description, R.string.general, Settings.General,
+                keywords = listOf(R.string.dashboard_layout_keywords)
+            ),
+            SearchEntry(
+                R.string.profiles_tab_layout, R.string.profiles_tab_layout_description, R.string.general, Settings.General,
                 keywords = listOf(R.string.dashboard_layout_keywords)
             ),
             SearchEntry(R.string.action_buttons_section, null, R.string.general, Settings.General),
@@ -501,6 +506,7 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
             SearchEntry(R.string.auto_backup_patch_bundles, R.string.auto_backup_patch_bundles_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section)),
             SearchEntry(R.string.auto_backup_patch_profiles, R.string.auto_backup_patch_profiles_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section)),
             SearchEntry(R.string.auto_backup_manager_settings, R.string.auto_backup_manager_settings_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section)),
+            SearchEntry(R.string.auto_backup_app_entries, R.string.auto_backup_app_entries_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section)),
             SearchEntry(R.string.reset_patch_selection, R.string.reset_patch_selection_description, R.string.import_export, Settings.ImportExport),
             SearchEntry(R.string.reset_patch_options, R.string.reset_patch_options_description, R.string.import_export, Settings.ImportExport),
             SearchEntry(R.string.api_url, R.string.api_url_description, R.string.advanced_system, Settings.AdvancedSystem),

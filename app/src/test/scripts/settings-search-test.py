@@ -67,6 +67,8 @@ fun main() {
     }
     check(results("app icons").any { it.title == R.string.manager_app_icon &&
         it.targetId == it.title && it.destination == Settings.General })
+    check(results("patch profiles grid").any { it.title == R.string.profiles_tab_layout &&
+        it.targetId == it.title && it.destination == Settings.General })
     for (query in listOf("design language", "UI engine", "Classic", "Material 3 Expressive", "M3E")) {
         check(results(query).any { it.title == R.string.design_language &&
             it.targetId == it.title && it.destination == Settings.General }) { query }
@@ -97,6 +99,7 @@ fun main() {
         listOf("backup patch bundles", R.string.auto_backup_patch_bundles),
         listOf("auto backup patch profiles", R.string.auto_backup_patch_profiles),
         listOf("backup manager settings", R.string.auto_backup_manager_settings),
+        listOf("auto backup app entries", R.string.auto_backup_app_entries),
         listOf("keystore schedule", R.string.auto_backup_keystore)
     )) {
         check(results(query as String).any { it.title == title && it.targetId == title &&
