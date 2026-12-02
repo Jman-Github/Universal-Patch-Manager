@@ -4,6 +4,24 @@ Release notes are generated automatically from Conventional Commits.
 
 Historical manually maintained release notes remain in `api/CHANGELOG.md` and `api/DEV-CHANGELOG.md`.
 
+# [2.2.0-dev.1](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.1.0...v2.2.0-dev.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **ARSCLib:** bump to latest ([8b8d761](https://github.com/Jman-Github/Universal-Patch-Manager/commit/8b8d761fae582e162cb77afcf0fbe6c008bda5a0))
+* **manager:** align design language buttons ([6d3bc5c](https://github.com/Jman-Github/Universal-Patch-Manager/commit/6d3bc5c0f48a8226144db6e33334a0c16e8ae67d)), closes [#901](https://github.com/Jman-Github/Universal-Patch-Manager/issues/901)
+* **manager:** prevent accidental exits from patch setup ([77884a8](https://github.com/Jman-Github/Universal-Patch-Manager/commit/77884a8ddbe2704830c08cdf04ec1267e076ca94))
+* **manager:** remove the obsolete Morphe DEX mode setting ([38420c8](https://github.com/Jman-Github/Universal-Patch-Manager/commit/38420c874dfeb135f555ed75812ce7aaa0fe0943))
+* **notifications:** prevent crashes from empty icon tints ([6b209ad](https://github.com/Jman-Github/Universal-Patch-Manager/commit/6b209ad5290d7cff054f6317012e3a5437e7f653))
+
+
+### Features
+
+* **manager:** add app-entry backups and profile layouts ([28a10e2](https://github.com/Jman-Github/Universal-Patch-Manager/commit/28a10e2bc1c57220cc6f122fb442a1126c116337)), closes [#896](https://github.com/Jman-Github/Universal-Patch-Manager/issues/896) [#897](https://github.com/Jman-Github/Universal-Patch-Manager/issues/897)
+* **manager:** add version prefixes and scrolling ([a9bd4d1](https://github.com/Jman-Github/Universal-Patch-Manager/commit/a9bd4d18292c38be026601fe4dc3d7890d688575)), closes [#907](https://github.com/Jman-Github/Universal-Patch-Manager/issues/907) [#908](https://github.com/Jman-Github/Universal-Patch-Manager/issues/908)
+* **manager:** prioritize compatible patch bundles ([e812bbc](https://github.com/Jman-Github/Universal-Patch-Manager/commit/e812bbc81f0541d31fe5ecb144922bb3516b820d)), closes [#899](https://github.com/Jman-Github/Universal-Patch-Manager/issues/899)
+
 # [2.1.0](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.0.0...v2.1.0) (2026-11-29)
 
 
