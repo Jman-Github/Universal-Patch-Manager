@@ -169,6 +169,12 @@ fun suggestedVersionLabel(
     )
 }
 
+internal fun String.withoutVersionPrefix(): String =
+    if (startsWith('v', ignoreCase = true)) drop(1) else this
+
+internal fun prefixedVersionLabel(version: String): String =
+    if (version.isBlank()) version else "v${version.withoutVersionPrefix()}"
+
 @Composable
 fun AppVersion(
     appInfo: PackageInfo?,
@@ -180,7 +186,7 @@ fun AppVersion(
     copyVersionOnLongPress: Boolean = false
 ) {
     val rawVersion = versionName?.takeIf { it.isNotBlank() } ?: return
-    val displayVersion = if (prefixVersion) "v${rawVersion.removePrefix("v").removePrefix("V")}" else rawVersion
+    val displayVersion = if (prefixVersion) prefixedVersionLabel(rawVersion) else rawVersion
 
     val clipboardModifier = if (copyVersionOnLongPress) {
         val context = LocalContext.current

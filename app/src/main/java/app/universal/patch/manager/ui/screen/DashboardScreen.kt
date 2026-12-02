@@ -3815,7 +3815,7 @@ private fun MergeSplitInstalledAppCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    AppVersion(packageInfo)
+                    AppVersion(packageInfo, prefixVersion = true)
                 }
             }
             Row(

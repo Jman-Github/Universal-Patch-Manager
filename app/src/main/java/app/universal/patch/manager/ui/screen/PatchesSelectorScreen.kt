@@ -163,6 +163,7 @@ import app.universal.patch.manager.domain.repository.PatchProfile
 import app.universal.patch.manager.domain.repository.resolvePatchProfileAppVersion
 import app.universal.patch.manager.ui.component.AppTopBar
 import app.universal.patch.manager.ui.component.appVersionLabel
+import app.universal.patch.manager.ui.component.prefixedVersionLabel
 import app.universal.patch.manager.ui.component.suggestedVersionLabel
 import app.universal.patch.manager.ui.component.CheckedFilterChip
 import app.universal.patch.manager.ui.component.ExperimentalVersionBadge
@@ -2710,9 +2711,9 @@ private fun PatchProfileBundleDialog(
                                         text = bundleDisplayNames[bundle.uid] ?: bundle.name,
                                         style = MaterialTheme.typography.bodyLarge
                                     )
-                                    bundle.version?.let { version ->
+                                    bundle.version?.takeIf { it.isNotBlank() }?.let { version ->
                                         Text(
-                                            text = version,
+                                            text = prefixedVersionLabel(version),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -2837,7 +2838,11 @@ private fun PatchProfileNameDialog(
                                 )?.let { version ->
                                     {
                                         Text(
-                                            text = version.ifBlank { stringResource(R.string.any_version) },
+                                            text = if (version.isBlank()) {
+                                                stringResource(R.string.any_version)
+                                            } else {
+                                                prefixedVersionLabel(version)
+                                            },
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                     }

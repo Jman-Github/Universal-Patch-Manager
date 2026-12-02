@@ -81,6 +81,8 @@ import app.universal.patch.manager.ui.component.AppLabel
 import app.universal.patch.manager.ui.component.AppTopBar
 import app.universal.patch.manager.ui.component.AppVersion
 import app.universal.patch.manager.ui.component.suggestedVersionLabel
+import app.universal.patch.manager.ui.component.withoutVersionPrefix
+import app.universal.patch.manager.ui.component.DASHBOARD_SCROLLBAR_THUMB_LENGTH
 import app.universal.patch.manager.ui.component.CheckedFilterChip
 import app.universal.patch.manager.ui.component.ExperimentalVersionBadge
 import app.universal.patch.manager.ui.component.ExpandableText
@@ -848,7 +850,7 @@ private fun AppSelectorCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    AppVersion(packageInfo)
+                    AppVersion(packageInfo, prefixVersion = true)
                 }
                 patchCount?.takeIf { it > 0 }?.let { count ->
                     Surface(
@@ -1142,71 +1144,76 @@ private fun OtherSupportedVersionsInfoDialog(
         },
         title = { CenteredDialogTitle(stringResource(R.string.other_supported_versions_title, bundleName)) },
         text = {
-            Column(
+            LazyColumnWithScrollbar(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                thumbLength = DASHBOARD_SCROLLBAR_THUMB_LENGTH,
+                reserveScrollbarSpace = true
             ) {
                 recommendedVersion?.let { version ->
-                    VersionSearchRow(
-                        label = stringResource(
-                            R.string.bundle_version_suggested_label,
-                            suggestedVersionLabel(
-                                versionName = version,
-                                versionCodes = recommendedVersionCodes,
-                                displayVersion = stringResource(R.string.version_label, version)
-                            )
-                        ),
-                        packageName = packageName,
-                        version = version,
-                        versionCodes = recommendedVersionCodes,
-                        searchEngineHost = searchEngineHost,
-                        modifier = Modifier.align(Alignment.CenterHorizontally),
-                        highlighted = true,
-                        experimental = recommendedVersionExperimental
-                    )
+                    item {
+                        VersionSearchRow(
+                            label = stringResource(
+                                R.string.bundle_version_suggested_label,
+                                suggestedVersionLabel(
+                                    versionName = version,
+                                    versionCodes = recommendedVersionCodes,
+                                    displayVersion = stringResource(
+                                        R.string.version_label,
+                                        version.withoutVersionPrefix()
+                                    )
+                                )
+                            ),
+                            packageName = packageName,
+                            version = version,
+                            versionCodes = recommendedVersionCodes,
+                            searchEngineHost = searchEngineHost,
+                            highlighted = true,
+                            experimental = recommendedVersionExperimental
+                        )
+                    }
                 }
+
                 when {
-                    otherVersions.isNotEmpty() -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            otherVersions.chunked(2).forEach { row ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    row.forEach { info ->
-                                        VersionSearchRow(
-                                            label = suggestedVersionLabel(
-                                                versionName = info.version,
-                                                versionCodes = info.versionCodes,
-                                                displayVersion = stringResource(R.string.version_label, info.version)
-                                            ),
-                                            packageName = packageName,
-                                            version = info.version,
-                                            versionCodes = info.versionCodes,
-                                            searchEngineHost = searchEngineHost,
-                                            modifier = Modifier.weight(1f),
-                                            experimental = info.experimental
+                    otherVersions.isNotEmpty() -> items(otherVersions.chunked(2)) { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            row.forEach { info ->
+                                VersionSearchRow(
+                                    label = suggestedVersionLabel(
+                                        versionName = info.version,
+                                        versionCodes = info.versionCodes,
+                                        displayVersion = stringResource(
+                                            R.string.version_label,
+                                            info.version.withoutVersionPrefix()
                                         )
-                                    }
-                                    if (row.size == 1) {
-                                        Spacer(modifier = Modifier.weight(1f))
-                                    }
-                                }
+                                    ),
+                                    packageName = packageName,
+                                    version = info.version,
+                                    versionCodes = info.versionCodes,
+                                    searchEngineHost = searchEngineHost,
+                                    modifier = Modifier.weight(1f),
+                                    experimental = info.experimental
+                                )
+                            }
+                            if (row.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
                         }
                     }
-                    supportsAllVersions -> {
+                    supportsAllVersions -> item {
                         VersionSearchRow(
                             label = stringResource(R.string.other_supported_versions_all),
                             packageName = packageName,
                             version = null,
                             searchEngineHost = searchEngineHost,
-                            modifier = Modifier.align(Alignment.CenterHorizontally),
                             highlighted = true
                         )
                     }
-                    else -> {
+                    else -> item {
                         Text(
                             stringResource(R.string.other_supported_versions_empty),
                             style = MaterialTheme.typography.bodyMedium
@@ -1252,7 +1259,10 @@ private fun BundleSuggestionCard(
                     suggestedVersionLabel(
                         versionName = version,
                         versionCodes = suggestion.recommendedVersionCodes,
-                        displayVersion = stringResource(R.string.version_label, version)
+                        displayVersion = stringResource(
+                            R.string.version_label,
+                            version.withoutVersionPrefix()
+                        )
                     )
                 }
                 ?: stringResource(R.string.bundle_version_all_versions)
