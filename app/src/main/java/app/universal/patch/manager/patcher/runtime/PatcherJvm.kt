@@ -9,7 +9,7 @@ package app.universal.patch.manager.patcher.runtime
 // https://github.com/MorpheApp/morphe-manager/commit/76b5477eca7a97b393a95cc5880d90d1ab47354a
 
 // https://github.com/MorpheApp/morphe-manager/commit/ded5f5bcbdb7c47d3dc551a882b4546dcf803b8c
-// https://github.com/MorpheApp/morphe-manager/pull/1474
+// https://github.com/MorpheApp/morphe-manager/pull/1565
 
 import android.app.ActivityManager
 import android.app.Application
@@ -114,7 +114,7 @@ class PatcherJvm private constructor(
             // A debug override can change cache-sensitive flags; do not cache those runs.
             val aot = if (allowAot && debug.isEmpty() && !aotBusy.get()) runCatching {
                 JvmAotCache(app.managerStorageContext.cacheDir.resolve("jvm-aot"),
-                    installed.home, installed.hostJar).also { it.prepare() }
+                    installed.home, installed.hostJar, requestedHeapMb).also { it.prepare() }
             }.getOrNull() else null
             val recording = aot != null && !aot.cache.isFile &&
                 runCatching { aot.canRecord() }.getOrDefault(false) && aotBusy.compareAndSet(false, true)
@@ -123,22 +123,20 @@ class PatcherJvm private constructor(
                 aot?.cache?.isFile == true -> aot.useOptions()
                 else -> emptyList()
             }
-            val tuning = JvmTuning.options(Process.is64Bit(), aotOptions) + debug
+            val tuning = JvmTuning.options(Process.is64Bit(), requestedHeapMb, aotOptions) + debug
             val options = listOf(
                 "-Djava.class.path=" + installed.hostJar, "-Djava.io.tmpdir=" + fs.tempDir,
                 // Bundled JNI libraries load from unnamed modules.
                 // https://github.com/MorpheApp/morphe-manager/commit/e785b35cc5159a9f65e28b3d240f345d3c6555d3
                 "--enable-native-access=ALL-UNNAMED",
-                "-Djdk.lang.Process.launchMechanism=FORK", "-Xmx" + requestedHeapMb + "m",
+                "-Xmx" + requestedHeapMb + "m",
                 // https://github.com/MorpheApp/morphe-manager/commit/42ddd283dc17c44937711dc28a242f5759a6a30b
                 "-Xms${minOf(512, requestedHeapMb)}m", "-Xrs",
                 "-XX:-UsePerfData", "-XX:ErrorFile=" + errorFile
             ) + tuning
             val launch = JvmLaunch(installed.command, options,
                 "app.universal.patch.manager.patcher.host.HostMainKt", engine.entry,
-                localeDirectory = installed.home.resolve("glibc/locale").takeIf {
-                    it.resolve("C.UTF-8/LC_CTYPE").isFile
-                }?.path)
+                jvmLibraryDirectory = installed.libraryDirectory)
             errorFile.delete()
             val runtime = try {
                 BoundArtRuntimes.get(app).takeJvm(launch)
@@ -182,7 +180,7 @@ class PatcherJvm private constructor(
                     }
                     started = true
                     onMessage("log", mapOf("level" to "INFO", "message" to
-                        "Runtime mode: bound JVM worker (Liberica 25); requested memory budget: ${requestedHeapMb}MB"))
+                        "Runtime mode: bound JVM worker (OpenJDK 25); requested memory budget: ${requestedHeapMb}MB"))
                     onMessage("log", mapOf("level" to "INFO", "message" to
                         "Patcher process: pid=$pid servicePid=${runtime.pid} vm=JVM engine=${engine.name} heap=requested-${requestedHeapMb}MB bits=${if (Process.is64Bit()) 64 else 32} age=0s"))
                     onMessage("log", mapOf("level" to "INFO", "message" to
@@ -265,11 +263,7 @@ class PatcherJvm private constructor(
     private suspend fun createAotCache(aot: JvmAotCache, launch: JvmLaunch) {
         if (!aot.directory.isDirectory) return // Cache cleared during recording.
         check(aot.configuration.isFile) { "The JVM recorded no AOT configuration" }
-        val tuning = JvmTuning.options(Process.is64Bit(), aot.createOptions())
-        val createLaunch = launch.copy(options = launch.options.filterNot {
-            it.startsWith("-XX:AOT") || it.startsWith("-Xlog:aot") ||
-                it.startsWith("-XX:TieredStopAtLevel")
-        } + tuning)
+        val createLaunch = launch.copy(options = launch.options - aot.recordOptions().toSet() + aot.createOptions())
         val worker = BoundArtRuntimes.get(app).takeJvm(createLaunch)
         try {
             val (events, sink) = ParcelFileDescriptor.createPipe()

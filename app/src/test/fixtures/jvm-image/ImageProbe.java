@@ -19,6 +19,8 @@ public final class ImageProbe {
         if (!ImageIO.write(original, "png", png)) throw new AssertionError("PNG writer missing");
         BufferedImage decoded = ImageIO.read(new ByteArrayInputStream(png.toByteArray()));
         if (decoded == null || decoded.getRGB(1, 1) != 0xff123456) throw new AssertionError("PNG roundtrip failed");
-        System.out.println("PASS: Android JVM loads Apktool nine-patch decoder and roundtrips PNG pixels");
+        int exitCode = new ProcessBuilder("/system/bin/true").start().waitFor();
+        if (exitCode != 0) throw new AssertionError("Subprocess exited with " + exitCode);
+        System.out.println("PASS: Android JVM loads the nine-patch decoder, roundtrips PNG pixels, and runs a subprocess");
     }
 }

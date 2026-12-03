@@ -87,7 +87,7 @@ open class PatcherService : Service() {
                 outputSink.use { sink ->
                     val command = launch.command + launch.options +
                         listOf(launch.mainClass, requestFile, "/proc/self/fd/${events.fd}", launch.entryClass)
-                    EmbeddedJvm.spawn(command, events.fd, sink.fd, launch.localeDirectory)
+                    EmbeddedJvm.spawn(command, events.fd, sink.fd, requireNotNull(launch.jvmLibraryDirectory))
                 }
             } catch (error: Throwable) {
                 writeJvmEvent(events, "startup_failed", mapOf("error" to (error.message ?: error.javaClass.simpleName)))

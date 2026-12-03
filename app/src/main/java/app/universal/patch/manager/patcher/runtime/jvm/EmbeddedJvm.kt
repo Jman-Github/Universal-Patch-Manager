@@ -5,19 +5,19 @@
 package app.universal.patch.manager.patcher.runtime.jvm
 
 // Code adapted from Morphe, see third-party/NOTICE.txt for more information.
-// https://github.com/MorpheApp/morphe-manager/pull/1474
+// https://github.com/MorpheApp/morphe-manager/pull/1565
+
+import java.io.File
 
 internal object EmbeddedJvm {
-    init { System.loadLibrary("jvm_launcher") }
+    init { System.loadLibrary("process_spawner") }
 
     /** Start the child on the same thread that will wait for it. */
-    fun spawn(command: List<String>, eventsFd: Int, outputFd: Int, localeDirectory: String?): Int {
-        val environment = System.getenv().toMutableMap()
-        if (localeDirectory != null) {
-            environment.remove("LC_ALL")
-            environment["LOCPATH"] = localeDirectory
-            environment["LC_CTYPE"] = "C.UTF-8"
-        }
+    fun spawn(command: List<String>, eventsFd: Int, outputFd: Int, libraryDirectory: String): Int {
+        val environment = System.getenv() + mapOf(
+            "LD_LIBRARY_PATH" to libraryDirectory,
+            "FONTCONFIG_FILE" to "${File(libraryDirectory).parent}/conf/fonts/fonts.conf"
+        )
         val entries = environment.map { (key, value) -> "$key=$value" }.toTypedArray()
         return spawnProcess(command.toTypedArray(), entries, intArrayOf(eventsFd), outputFd)
     }

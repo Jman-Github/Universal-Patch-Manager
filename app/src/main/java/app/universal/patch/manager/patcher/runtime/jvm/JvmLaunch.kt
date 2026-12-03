@@ -16,7 +16,7 @@ import kotlinx.parcelize.Parcelize
 /**
  * Launch data for a disposable embedded JVM or ART worker in [PatcherService].
  *
- * @param command The glibc loader and JVM executable. Empty for ART.
+ * @param command The installed JVM launcher. Empty for ART.
  * @param mainClass The JVM host's fully qualified class name.
  */
 @Parcelize
@@ -27,5 +27,5 @@ data class JvmLaunch(
     val entryClass: String,
     val runtimeClassPath: String? = null,
     val nativeLibraryDir: String? = null,
-    val localeDirectory: String? = null
+    val jvmLibraryDirectory: String? = null
 ) : Parcelable

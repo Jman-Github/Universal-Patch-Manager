@@ -4,9 +4,8 @@
 
 // Starts the JVM that patches as a process of the patcher service and waits for it to end.
 //
-// The JVM is built for the GNU C library, which Android's own cannot load into the service, so the
-// loader of that library runs it as a program of its own. The service hands it the pipes of the run
-// and outlives it, as nothing but the end of its process stops a JVM.
+// The child has its own signal handlers and address space, separate from ART.
+// The service hands the child the pipes for the run and waits for it to exit.
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
