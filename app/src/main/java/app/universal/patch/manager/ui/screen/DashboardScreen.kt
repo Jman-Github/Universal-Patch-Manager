@@ -23,7 +23,6 @@ import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -49,15 +48,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -66,8 +62,6 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
@@ -105,8 +99,6 @@ import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -178,6 +170,7 @@ import app.universal.patch.manager.ui.component.AlertDialogExtended
 import app.universal.patch.manager.ui.component.AppIcon
 import app.universal.patch.manager.ui.component.AppLabel
 import app.universal.patch.manager.ui.component.AppTopBar
+import app.universal.patch.manager.ui.component.CollapsibleFloatingActions
 import app.universal.patch.manager.ui.component.AppVersion
 import app.universal.patch.manager.ui.component.AutoUpdatesDialog
 import app.universal.patch.manager.ui.component.AvailableUpdateDialog
@@ -2617,64 +2610,34 @@ fun DashboardScreen(
                         storedOrder, listOf("discovery", "add"), hiddenButtons, "bundles"
                     )
                     if (visibleButtons.isNotEmpty()) {
-                        val enterExitSpec = tween<IntOffset>(durationMillis = 220, easing = FastOutSlowInEasing)
-                        val sizeSpec = tween<IntSize>(durationMillis = 220, easing = FastOutSlowInEasing)
-                        Row(
-                            modifier = Modifier
-                                .height(56.dp)
-                                .offset(x = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            AnimatedVisibility(
-                                visible = !bundlesFabCollapsed,
-                                enter = fadeIn(animationSpec = tween(180)) +
-                                    expandHorizontally(expandFrom = Alignment.End, animationSpec = sizeSpec) +
-                                    slideInHorizontally(
-                                        initialOffsetX = { it / 2 },
-                                        animationSpec = enterExitSpec
-                                    ),
-                                exit = fadeOut(animationSpec = tween(180)) +
-                                    shrinkHorizontally(shrinkTowards = Alignment.End, animationSpec = sizeSpec) +
-                                    slideOutHorizontally(
-                                        targetOffsetX = { it / 2 },
-                                        animationSpec = enterExitSpec
-                                    )
-                            ) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    visibleButtons.forEach { button ->
-                                        when (button) {
-                                            "discovery" -> HapticFloatingActionButton(
-                                                onClick = onBundleDiscoveryClick
-                                            ) {
-                                                Icon(
-                                                    Icons.Outlined.Public,
-                                                    stringResource(R.string.patch_bundle_discovery_title)
-                                                )
-                                            }
-                                            "add" -> HapticFloatingActionButton(
-                                                onClick = {
-                                                    vm.cancelSourceSelection()
-                                                    installedAppsViewModel.clearSelection()
-                                                    patchProfilesViewModel.handleEvent(PatchProfilesViewModel.Event.CANCEL)
-                                                    showAddBundleDialog = true
-                                                }
-                                            ) { Icon(Icons.Default.Add, stringResource(R.string.add)) }
-                                        }
-                                    }
+                        CollapsibleFloatingActions(
+                            collapsed = bundlesFabCollapsed,
+                            onToggle = {
+                                composableScope.launch {
+                                    prefs.dashboardBundlesFabCollapsed.update(!bundlesFabCollapsed)
                                 }
                             }
-                            BundleFabHandle(
-                                collapsed = bundlesFabCollapsed,
-                                onToggle = {
-                                    composableScope.launch {
-                                        prefs.dashboardBundlesFabCollapsed.update(!bundlesFabCollapsed)
+                        ) {
+                            visibleButtons.forEach { button ->
+                                when (button) {
+                                    "discovery" -> HapticFloatingActionButton(
+                                        onClick = onBundleDiscoveryClick
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.Public,
+                                            stringResource(R.string.patch_bundle_discovery_title)
+                                        )
                                     }
+                                    "add" -> HapticFloatingActionButton(
+                                        onClick = {
+                                            vm.cancelSourceSelection()
+                                            installedAppsViewModel.clearSelection()
+                                            patchProfilesViewModel.handleEvent(PatchProfilesViewModel.Event.CANCEL)
+                                            showAddBundleDialog = true
+                                        }
+                                    ) { Icon(Icons.Default.Add, stringResource(R.string.add)) }
                                 }
-                            )
+                            }
                         }
                     }
                 }
@@ -2686,147 +2649,78 @@ fun DashboardScreen(
                         storedOrder, listOf("storage", "add", "batch"), hiddenButtons, "apps"
                     )
                     if (visibleButtons.isNotEmpty()) {
-                        val enterExitSpec = tween<IntOffset>(durationMillis = 220, easing = FastOutSlowInEasing)
-                        val sizeSpec = tween<IntSize>(durationMillis = 220, easing = FastOutSlowInEasing)
-                        Row(
-                            modifier = Modifier
-                                .height(56.dp)
-                                .offset(x = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        CollapsibleFloatingActions(
+                            collapsed = appsFabCollapsed,
+                            onToggle = {
+                                composableScope.launch {
+                                    prefs.dashboardAppsFabCollapsed.update(!appsFabCollapsed)
+                                }
+                            }
                         ) {
-                            AnimatedVisibility(
-                                visible = !appsFabCollapsed,
-                                enter = fadeIn(animationSpec = tween(180)) +
-                                    expandHorizontally(expandFrom = Alignment.End, animationSpec = sizeSpec) +
-                                    slideInHorizontally(
-                                        initialOffsetX = { it / 2 },
-                                        animationSpec = enterExitSpec
-                                    ),
-                                exit = fadeOut(animationSpec = tween(180)) +
-                                    shrinkHorizontally(shrinkTowards = Alignment.End, animationSpec = sizeSpec) +
-                                    slideOutHorizontally(
-                                        targetOffsetX = { it / 2 },
-                                        animationSpec = enterExitSpec
-                                    )
-                            ) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    visibleButtons.forEach { button ->
-                                        when (button) {
-                                            "storage" -> HapticFloatingActionButton(
-                                                onClick = { attemptAppInput(openStoragePicker) },
-                                                enabled = appInputEnabled,
-                                                containerColor = if (appInputEnabled) {
-                                                    FloatingActionButtonDefaults.containerColor
-                                                } else {
-                                                    disabledAppInputFabColor
-                                                }
-                                            ) {
-                                                Icon(Icons.Default.Storage, stringResource(R.string.select_from_storage))
-                                            }
-                                            "add" -> HapticFloatingActionButton(
-                                                onClick = { attemptAppInput(onAppSelectorClick) },
-                                                enabled = appInputEnabled,
-                                                containerColor = if (appInputEnabled) {
-                                                    FloatingActionButtonDefaults.containerColor
-                                                } else {
-                                                    disabledAppInputFabColor
-                                                }
-                                            ) {
-                                                Icon(Icons.Default.Add, stringResource(R.string.add))
-                                            }
-                                            "batch" -> HapticFloatingActionButton(
-                                                onClick = { attemptAppInput(onBatchQueueClick) },
-                                                enabled = appInputEnabled,
-                                                containerColor = if (appInputEnabled) {
-                                                    FloatingActionButtonDefaults.containerColor
-                                                } else {
-                                                    disabledAppInputFabColor
-                                                }
-                                            ) {
-                                                Icon(
-                                                    Icons.AutoMirrored.Outlined.PlaylistPlay,
-                                                    stringResource(R.string.batch_queue_create)
-                                                )
-                                            }
+                            visibleButtons.forEach { button ->
+                                when (button) {
+                                    "storage" -> HapticFloatingActionButton(
+                                        onClick = { attemptAppInput(openStoragePicker) },
+                                        enabled = appInputEnabled,
+                                        containerColor = if (appInputEnabled) {
+                                            FloatingActionButtonDefaults.containerColor
+                                        } else {
+                                            disabledAppInputFabColor
                                         }
+                                    ) {
+                                        Icon(Icons.Default.Storage, stringResource(R.string.select_from_storage))
+                                    }
+                                    "add" -> HapticFloatingActionButton(
+                                        onClick = { attemptAppInput(onAppSelectorClick) },
+                                        enabled = appInputEnabled,
+                                        containerColor = if (appInputEnabled) {
+                                            FloatingActionButtonDefaults.containerColor
+                                        } else {
+                                            disabledAppInputFabColor
+                                        }
+                                    ) {
+                                        Icon(Icons.Default.Add, stringResource(R.string.add))
+                                    }
+                                    "batch" -> HapticFloatingActionButton(
+                                        onClick = { attemptAppInput(onBatchQueueClick) },
+                                        enabled = appInputEnabled,
+                                        containerColor = if (appInputEnabled) {
+                                            FloatingActionButtonDefaults.containerColor
+                                        } else {
+                                            disabledAppInputFabColor
+                                        }
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Outlined.PlaylistPlay,
+                                            stringResource(R.string.batch_queue_create)
+                                        )
                                     }
                                 }
                             }
-                            BundleFabHandle(
-                                collapsed = appsFabCollapsed,
-                                onToggle = {
-                                    composableScope.launch {
-                                        prefs.dashboardAppsFabCollapsed.update(!appsFabCollapsed)
-                                    }
-                                }
-                            )
                         }
                     }
                 }
 
                 DashboardPage.LSPOSED -> {
-                    val enterExitSpec = tween<IntOffset>(
-                        durationMillis = 220,
-                        easing = FastOutSlowInEasing,
-                    )
-                    val sizeSpec = tween<IntSize>(
-                        durationMillis = 220,
-                        easing = FastOutSlowInEasing,
-                    )
-                    Row(
-                        modifier = Modifier
-                            .height(56.dp)
-                            .offset(x = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        AnimatedVisibility(
-                            visible = !lsposedFabCollapsed,
-                            enter = fadeIn(animationSpec = tween(180)) +
-                                expandHorizontally(
-                                    expandFrom = Alignment.End,
-                                    animationSpec = sizeSpec,
-                                ) +
-                                slideInHorizontally(
-                                    initialOffsetX = { it / 2 },
-                                    animationSpec = enterExitSpec,
-                                ),
-                            exit = fadeOut(animationSpec = tween(180)) +
-                                shrinkHorizontally(
-                                    shrinkTowards = Alignment.End,
-                                    animationSpec = sizeSpec,
-                                ) +
-                                slideOutHorizontally(
-                                    targetOffsetX = { it / 2 },
-                                    animationSpec = enterExitSpec,
-                                ),
-                        ) {
-                            HapticFloatingActionButton(
-                                onClick = { showAddLsposedDialog = true },
-                                enabled = lsposedRootAvailable,
-                                containerColor = if (lsposedRootAvailable) {
-                                    FloatingActionButtonDefaults.containerColor
-                                } else {
-                                    disabledAppInputFabColor
-                                },
-                            ) {
-                                Icon(Icons.Default.Add, stringResource(R.string.add))
+                    CollapsibleFloatingActions(
+                        collapsed = lsposedFabCollapsed,
+                        onToggle = {
+                            composableScope.launch {
+                                prefs.dashboardLsposedFabCollapsed.update(!lsposedFabCollapsed)
                             }
                         }
-                        BundleFabHandle(
-                            collapsed = lsposedFabCollapsed,
-                            onToggle = {
-                                composableScope.launch {
-                                    prefs.dashboardLsposedFabCollapsed.update(
-                                        !lsposedFabCollapsed
-                                    )
-                                }
+                    ) {
+                        HapticFloatingActionButton(
+                            onClick = { showAddLsposedDialog = true },
+                            enabled = lsposedRootAvailable,
+                            containerColor = if (lsposedRootAvailable) {
+                                FloatingActionButtonDefaults.containerColor
+                            } else {
+                                disabledAppInputFabColor
                             },
-                        )
+                        ) {
+                            Icon(Icons.Default.Add, stringResource(R.string.add))
+                        }
                     }
                 }
 
@@ -4121,48 +4015,6 @@ private fun DashboardTabUpdateBadge(updateCount: Int) {
         Text(
             text = updateCount.toString(),
             style = MaterialTheme.typography.labelSmall
-        )
-    }
-}
-
-@Composable
-private fun BundleFabHandle(
-    collapsed: Boolean,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val shape = RoundedCornerShape(
-        topStart = 22.dp,
-        bottomStart = 22.dp,
-        topEnd = 0.dp,
-        bottomEnd = 0.dp
-    )
-    val interactionSource = remember { MutableInteractionSource() }
-    val container = MaterialTheme.colorScheme.primaryContainer
-    val contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-    val icon = if (collapsed) {
-        Icons.Outlined.ChevronLeft
-    } else {
-        Icons.Outlined.ChevronRight
-    }
-
-    Box(
-        modifier = modifier
-            .size(width = 22.dp, height = 56.dp)
-            .clip(shape)
-            .background(container)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onToggle
-            ),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = contentColor,
-            modifier = Modifier.size(16.dp)
         )
     }
 }
