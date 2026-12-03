@@ -4,6 +4,24 @@ Release notes are generated automatically from Conventional Commits.
 
 Historical manually maintained release notes remain in `api/CHANGELOG.md` and `api/DEV-CHANGELOG.md`.
 
+# [2.2.0-dev.2](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.2.0-dev.1...v2.2.0-dev.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **manager:** honor ReSeam patch preset rules ([27b0b74](https://github.com/Jman-Github/Universal-Patch-Manager/commit/27b0b748d5d9a2657520a164ae99e276f3feec91))
+
+
+### Features
+
+* **manager:** add a folder selection button ([217d24e](https://github.com/Jman-Github/Universal-Patch-Manager/commit/217d24e78c5bb83ee7a1f3ec41f1767ccb843427))
+* **manager:** add auto-backup retention settings ([dbf2365](https://github.com/Jman-Github/Universal-Patch-Manager/commit/dbf2365aa9446569a756c641569ff860fe61d289)), closes [#662](https://github.com/Jman-Github/Universal-Patch-Manager/issues/662)
+
+
+### Performance Improvements
+
+* **manager:** switch to Android-native OpenJDK ([24e68b9](https://github.com/Jman-Github/Universal-Patch-Manager/commit/24e68b9408e467d9ea8b9eca4a373a9a3b383ce2)), closes [MorpheApp/morphe-manager#1565](https://github.com/MorpheApp/morphe-manager/issues/1565)
+
 # [2.2.0-dev.1](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.1.0...v2.2.0-dev.1) (2026-12-02)
 
 
