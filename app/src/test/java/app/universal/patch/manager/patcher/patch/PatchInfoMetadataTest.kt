@@ -16,6 +16,23 @@ class PatchInfoMetadataTest {
         assertEquals("packageName", patch.options!!.single().key)
     }
 
+    @Test fun reseamThemeChoicesAndCustomValuePolicySurviveTheRuntimeBridge() {
+        val presets = linkedMapOf("OLED" to "#000000", "Light" to "#ffffff")
+        val metadata = mapOf(
+            "key" to "theme",
+            "type" to "kotlin.String",
+            "default" to "#000000",
+            "presets" to presets
+        )
+        val option = Option.fromMorpheMetadata(metadata + ("allowsCustom" to false), preserveDouble = true)
+
+        assertEquals(presets, option.presets)
+        assertEquals(presets.keys.toList(), option.presets!!.keys.toList())
+        assertEquals("#000000", option.default)
+        assertFalse(option.allowsCustom)
+        assertTrue(Option.fromMorpheMetadata(metadata).allowsCustom)
+    }
+
     @Test fun selectorUsesOneRowForEachBundlePatchKey() {
         val compatible = PatchInfo.fromMorpheMetadata(mapOf("name" to "Patch"))
         val duplicate = compatible.copy(description = "Duplicate metadata")
