@@ -1,6 +1,7 @@
 package app.universal.patch.manager.ui.viewmodel
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.util.Log
 import android.widget.Toast
@@ -38,6 +39,7 @@ import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.a
 import app.universal.patch.manager.domain.bundles.PatchBundleChangelogEntry
 import app.universal.patch.manager.domain.repository.remapLocalBundles
 import app.universal.patch.manager.domain.worker.WorkerRepository
+import app.universal.patch.manager.worker.AutoBackupRetention
 import app.universal.patch.manager.worker.AutoBackupWorker
 import app.universal.patch.manager.patcher.worker.AutoPatchWorker
 import app.universal.patch.manager.domain.bundles.bundleEndpointIdentity
@@ -195,7 +197,8 @@ data class ManagerSettingsExportFile(
      * tree stays with the install that chose it, so an import restores only one it can still write
      * to and offers the rest as where to choose again. Null when none was chosen.
      */
-    val autoBackupFolder: String? = null
+    val autoBackupFolder: String? = null,
+    val autoBackupRetention: AutoBackupRetention? = null
 )
 
 /**
@@ -842,9 +845,7 @@ class ImportExportViewModel(
     }
 
     private suspend fun buildManagerSettingsExportFile() =
-        managerSettingsBackup(
-            preferencesManager, patchBundleRepository, AutoBackupWorker.exportFrequencies(app), AutoBackupWorker.folder(app)
-        )
+        managerSettingsBackup(app, preferencesManager, patchBundleRepository)
 
     /**
      * Restores backed-up section states onto the bundles installed here. Bundles the backup doesn't
@@ -1570,7 +1571,9 @@ class ImportExportViewModel(
                     val previousSettings = preferencesManager.exportSettings()
                     applyImportedManagerSettings(exportFile.settings, previousSettings)
                     try {
-                        AutoBackupWorker.importSettings(app, exportFile.autoBackup, exportFile.autoBackupFolder)
+                        AutoBackupWorker.importSettings(
+                            app, exportFile.autoBackup, exportFile.autoBackupFolder, exportFile.autoBackupRetention
+                        )
                         importPatchSectionStates(exportFile.patchSectionStates, exportFile.settings)
                         refreshImportedRepositories(exportFile.settings, previousSettings)
                     } finally {
@@ -1695,8 +1698,7 @@ class ImportExportViewModel(
     }
 
     private suspend fun buildEverythingExportFile(): EverythingExportFile = everythingBackup(
-        preferencesManager, patchBundleRepository, patchProfileRepository, selectionRepository, optionsRepository,
-        AutoBackupWorker.exportFrequencies(app), AutoBackupWorker.folder(app)
+        app, preferencesManager, patchBundleRepository, patchProfileRepository, selectionRepository, optionsRepository
     )
 
     private suspend fun rollbackImportedNotificationSettings(
@@ -1927,7 +1929,10 @@ class ImportExportViewModel(
                     val importToasts = mutableMapOf<EverythingImportToast, String>()
                     try {
                         AutoBackupWorker.importSettings(
-                            app, exportFile.managerSettings.autoBackup, exportFile.managerSettings.autoBackupFolder
+                            app,
+                            exportFile.managerSettings.autoBackup,
+                            exportFile.managerSettings.autoBackupFolder,
+                            exportFile.managerSettings.autoBackupRetention
                         )
                         refreshImportedRepositories(settings, previousSettings)
                         importPatchBundleExportFile(exportFile.patchBundles) {
@@ -1961,15 +1966,11 @@ class ImportExportViewModel(
     }
 }
 
-/**
- * The manager settings as "Export manager settings" writes them, with [autoBackup] and
- * [autoBackupFolder] as the auto-backup schedule of [ManagerSettingsExportFile].
- */
+/** The manager settings as "Export manager settings" writes them. */
 internal suspend fun managerSettingsBackup(
+    context: Context,
     preferencesManager: PreferencesManager,
-    patchBundleRepository: PatchBundleRepository,
-    autoBackup: Map<String, String>?,
-    autoBackupFolder: String?
+    patchBundleRepository: PatchBundleRepository
 ): ManagerSettingsExportFile {
     val bundlesByUid = patchBundleRepository.sources.first().associateBy { it.uid }
     val sections = preferencesManager.patchSelectionSectionOverrides.get().mapNotNull { key ->
@@ -1987,8 +1988,9 @@ internal suspend fun managerSettingsBackup(
     return ManagerSettingsExportFile(
         settings = preferencesManager.exportSettings(),
         patchSectionStates = sections,
-        autoBackup = autoBackup,
-        autoBackupFolder = autoBackupFolder
+        autoBackup = AutoBackupWorker.exportFrequencies(context),
+        autoBackupFolder = AutoBackupWorker.folder(context),
+        autoBackupRetention = AutoBackupWorker.retention(context)
     )
 }
 
@@ -2054,16 +2056,15 @@ internal suspend fun patchSelectionBackup(
 
 /** Everything "Export everything" writes: bundles, profiles, manager settings and patch selections. */
 internal suspend fun everythingBackup(
+    context: Context,
     preferencesManager: PreferencesManager,
     patchBundleRepository: PatchBundleRepository,
     patchProfileRepository: PatchProfileRepository,
     selectionRepository: PatchSelectionRepository,
-    optionsRepository: PatchOptionsRepository,
-    autoBackup: Map<String, String>?,
-    autoBackupFolder: String?
+    optionsRepository: PatchOptionsRepository
 ): EverythingExportFile = EverythingExportFile(
     patchBundles = patchBundlesBackup(patchBundleRepository).exportFile,
     patchProfiles = PatchProfileExportFile(patchProfileRepository.exportProfiles()),
-    managerSettings = managerSettingsBackup(preferencesManager, patchBundleRepository, autoBackup, autoBackupFolder),
+    managerSettings = managerSettingsBackup(context, preferencesManager, patchBundleRepository),
     patchSelection = patchSelectionBackup(patchBundleRepository, selectionRepository, optionsRepository)
 )

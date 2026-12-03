@@ -93,14 +93,21 @@ def models(directory, legacy=False):
     names = ["PatchBundleExportFile", "PatchBundleSnapshot", "PatchProfileExportFile",
              "ManagerSettingsExportFile", "EverythingExportFile", "PatchSelectionExportFile",
              "PatchSelectionBundleExport"]
+    retention_import = ""
     if not legacy:
-        # Older baselines predate saved section states.
+        # Older baselines predate saved section states and configurable backup retention.
         names.append("PatchSectionStateExport")
+        worker = source("worker/AutoBackupWorker", legacy)
+        keep_copies = re.search(r"const val KEEP_COPIES = \d+", worker)[0]
+        write("Retention.kt", "worker", "",
+              constructor(worker, "AutoBackupRetention")
+              + "\ninternal object AutoBackupPolicy { " + keep_copies + " }")
+        retention_import = f"\nimport {ns}.worker.AutoBackupRetention"
     body = "\n\n".join(constructor(vm, name) for name in names)
     body += "\n@Serializable\n" + re.search(r"enum class OfficialBundleState\s*\{[^}]*\}", vm)[0] + "\n"
     write("BackupModels.kt", "ui.viewmodel",
           f"import {ns}.domain.manager.PreferencesManager\nimport {ns}.domain.bundles.PatchBundleChangelogEntry"
-          f"\nimport {ns}.domain.repository.*", body)
+          f"\nimport {ns}.domain.repository.*" + retention_import, body)
     return files
 
 def main():
@@ -142,6 +149,7 @@ def main():
             files += [tests / "domain/manager/LegacyManagerImportTest.kt",
                       tests / "domain/manager/KeystoreRecoveryTest.kt",
                       tests / "ui/viewmodel/LegacyUrVBackupTest.kt",
+                      tests / "ui/viewmodel/ManagerSettingsAutoBackupExportTest.kt",
                       tests / "ui/viewmodel/PatchBundleImportCompatibilityTest.kt"]
         subprocess.run(list(map(str, [JAVA, "-cp", classpath(compiler),
             "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect", "-jvm-target", "17",
@@ -157,6 +165,7 @@ def main():
                 "app.universal.patch.manager.domain.manager.LegacyManagerImportTest",
                 "app.universal.patch.manager.domain.manager.KeystoreRecoveryTest",
                 "app.universal.patch.manager.ui.viewmodel.LegacyUrVBackupTest",
+                "app.universal.patch.manager.ui.viewmodel.ManagerSettingsAutoBackupExportTest",
                 "app.universal.patch.manager.ui.viewmodel.PatchBundleImportCompatibilityTest"])), check=True, timeout=120)
 
 if __name__ == "__main__":

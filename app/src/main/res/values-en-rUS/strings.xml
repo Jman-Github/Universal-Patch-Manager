@@ -2856,7 +2856,18 @@ Details: %2$s</string>
     <string name="monthly">Monthly</string>
     <string name="auto_backup_section">Auto-backup</string>
     <string name="auto_backup_folder">Backup folder</string>
-    <string name="auto_backup_folder_description">Choose where scheduled backups are saved. Each kind keeps its seven newest copies, and every keystore is kept.</string>
+    <string name="auto_backup_folder_description">Choose where scheduled backups are saved.</string>
+    <string name="auto_backup_retention">Backup retention</string>
+    <string name="auto_backup_replace_existing">Replace existing backup</string>
+    <string name="auto_backup_keep_latest">Keep only the latest backup of each type</string>
+    <string name="auto_backup_copies_to_keep">Copies to keep</string>
+    <string name="auto_backup_count_description">Total per backup type, including the newest copy</string>
+    <string name="auto_backup_invalid_count">Enter a positive whole number within the supported range.</string>
+    <string name="auto_backup_retention_description">Applies after the next successful backup of each type. All distinct signing keystores are kept.</string>
+    <plurals name="auto_backup_retention_count">
+        <item quantity="one">Keep %1$d copy per backup type</item>
+        <item quantity="other">Keep %1$d copies per backup type</item>
+    </plurals>
     <string name="auto_backup_folder_current">Saving to %1$s</string>
     <string name="auto_backup_folder_not_set">No folder chosen. Scheduled backups start once you choose one.</string>
     <string name="auto_backup_folder_lost">Lost access to %1$s. Choose the folder again to keep backing up.</string>
