@@ -21,6 +21,7 @@ import app.universal.patch.manager.di.*
 import app.universal.patch.manager.domain.batch.batchOriginalPackageName
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.manager.normalizeLegacyManagerApi
+import app.universal.patch.manager.domain.installer.InstallerFileProvider
 import app.universal.patch.manager.domain.installer.RootInstaller
 import app.universal.patch.manager.domain.installer.root.RootMountFeedback
 import app.universal.patch.manager.domain.installer.root.RootMountResult
@@ -186,6 +187,9 @@ class ManagerApplication : Application() {
 
         bundleUpdateWebSocketCoordinator.start()
         observeLauncherShortcuts()
+        scope.launch(Dispatchers.IO) {
+            InstallerFileProvider.pruneAbandonedShares(this@ManagerApplication)
+        }
         scope.launch {
             try {
                 repatchSourceCleanup.observe()
