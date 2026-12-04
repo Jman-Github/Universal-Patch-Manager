@@ -150,13 +150,13 @@ class ManagerApplication : Application() {
         PatcherRuntimePluginRegistry.install {
             patcherRuntimePluginRepository.loadedRuntimeSnapshot
         }
-        runCatching {
+        val runtimePluginsLoaded = runCatching {
             runBlocking(Dispatchers.IO) {
                 patcherRuntimePluginRepository.reload()
             }
         }.onFailure {
             Log.e(tag, "Failed to load patcher runtime plugins", it)
-        }
+        }.isSuccess
 
         SingletonImageLoader.setSafe { context ->
             ImageLoader.Builder(context)
@@ -280,7 +280,7 @@ class ManagerApplication : Application() {
             scope.launch(Dispatchers.Default) {
                 runCatching {
                     with(patcherRuntimePluginRepository) {
-                        reload()
+                        if (!runtimePluginsLoaded) reload()
                         updateCheck()
                     }
                 }.onFailure {
@@ -289,26 +289,26 @@ class ManagerApplication : Application() {
             }
             scope.launch(Dispatchers.Default) {
                 patcherRuntimePluginRepository.hasLoadedInitialState.first { it }
-                // Include the first emission: an auto-update may finish before this
-                // collector starts, after the initial bundle load used the older runtime.
+                // The first runtime snapshot also drives startup's bundle load.
+                var checkForUpdates = true
                 patcherRuntimePluginRepository.loadedRuntimes.distinctUntilChanged().collect {
-                    Log.d(tag, "Loaded patcher runtimes changed, reloading patch bundles")
-                    runCatching {
+                    try {
                         patchBundleRepository.reload()
-                    }.onFailure {
-                        if (it is CancellationException) throw it
-                        Log.w(tag, "Failed to reload patch bundles after runtime change", it)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        Log.w(tag, "Failed to load patch bundles for the current runtimes", error)
+                        return@collect
+                    }
+
+                    if (checkForUpdates) {
+                        checkForUpdates = false
+                        scope.launch(Dispatchers.Default) { patchBundleRepository.updateCheck() }
                     }
                 }
             }
             scope.launch(Dispatchers.Default) {
                 PatchListCatalog.refreshIfNeeded(httpService)
-            }
-            scope.launch(Dispatchers.Default) {
-                with(patchBundleRepository) {
-                    reload()
-                    updateCheck()
-                }
             }
         }
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {

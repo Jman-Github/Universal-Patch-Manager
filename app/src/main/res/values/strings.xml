@@ -687,6 +687,7 @@
     <string name="patch_selection_no_selected_bundle_toast">No patches to deselect in %s</string>
     <string name="patch_selection_selected_all_toast">Selected all patches</string>
     <string name="patch_selection_select_all_empty_toast">No patches available to select</string>
+    <string name="patch_selection_no_available_patches">No patches are available for this app.</string>
     <string name="patch_selection_selected_bundle_toast">Selected all patches in %s</string>
     <string name="patch_selection_select_bundle_empty_toast">No selectable patches in %s</string>
     <string name="patch_selection_all_actions_hidden_toast">All action buttons are hidden, enable at least one in settings</string>

@@ -302,7 +302,7 @@ fun DashboardScreen(
     val pm: PM = koinInject()
     val installedApps by installedAppsViewModel.apps.collectAsStateWithLifecycle(initialValue = emptyList())
     val profiles by patchProfilesViewModel.profiles.collectAsStateWithLifecycle(emptyList())
-    val bundleSources by patchBundleRepository.sources.collectAsStateWithLifecycle(emptyList())
+    val hasBundleSources by patchBundleRepository.hasSources.collectAsStateWithLifecycle(false)
     var appsSearchActive by rememberSaveable { mutableStateOf(false) }
     var appsSearchQuery by rememberSaveable { mutableStateOf("") }
     var bundlesSearchActive by rememberSaveable { mutableStateOf(false) }
@@ -420,8 +420,6 @@ fun DashboardScreen(
     EventEffect(flow = vm.openSplitMergeScreenFlow) {
         onMergeSplitClick()
     }
-    val bundleUpdateProgress by vm.bundleUpdateProgress.collectAsStateWithLifecycle(null)
-    val bundleImportProgress by vm.bundleImportProgress.collectAsStateWithLifecycle(null)
     val storageSuggestedVersions by storageVm.suggestedAppVersions.collectAsStateWithLifecycle(emptyMap())
     val androidContext = LocalContext.current
     val composableScope = rememberCoroutineScope()
@@ -1222,13 +1220,21 @@ fun DashboardScreen(
 
     @Composable
     fun BundleProgressBanner(modifier: Modifier = Modifier) {
+        val bundleUpdateProgress = vm.bundleUpdateProgress.collectAsStateWithLifecycle(null)
+        val bundleImportProgress = vm.bundleImportProgress.collectAsStateWithLifecycle(null)
+        val updateStartedOrder by remember(bundleUpdateProgress) {
+            derivedStateOf { bundleUpdateProgress.value?.startedOrder }
+        }
+        val importStartedOrder by remember(bundleImportProgress) {
+            derivedStateOf { bundleImportProgress.value?.startedOrder }
+        }
         val bannerSizeSpec = tween<IntSize>(durationMillis = 260, easing = FastOutSlowInEasing)
         val bannerOffsetSpec = tween<IntOffset>(durationMillis = 260, easing = FastOutSlowInEasing)
         val bannerExitAlphaSpec = tween<Float>(durationMillis = 240, easing = FastOutSlowInEasing)
         var lastImportBannerOrder by remember { mutableStateOf(Long.MAX_VALUE) }
         var lastUpdateBannerOrder by remember { mutableStateOf(Long.MAX_VALUE) }
-        val importBannerOrder = bundleImportProgress?.startedOrder ?: lastImportBannerOrder
-        val updateBannerOrder = bundleUpdateProgress?.startedOrder ?: lastUpdateBannerOrder
+        val importBannerOrder = importStartedOrder ?: lastImportBannerOrder
+        val updateBannerOrder = updateStartedOrder ?: lastUpdateBannerOrder
         val bannerOrder = remember(importBannerOrder, updateBannerOrder) {
             BundleProgressBannerType.entries.sortedWith(
                 compareBy<BundleProgressBannerType> { bannerType ->
@@ -1240,8 +1246,8 @@ fun DashboardScreen(
             )
         }
         SideEffect {
-            bundleImportProgress?.startedOrder?.let { lastImportBannerOrder = it }
-            bundleUpdateProgress?.startedOrder?.let { lastUpdateBannerOrder = it }
+            importStartedOrder?.let { lastImportBannerOrder = it }
+            updateStartedOrder?.let { lastUpdateBannerOrder = it }
         }
 
         Column(
@@ -1252,7 +1258,7 @@ fun DashboardScreen(
                 key(bannerType) {
                     when (bannerType) {
                         BundleProgressBannerType.IMPORT -> AnimatedVisibility(
-                            visible = bundleImportProgress != null,
+                            visible = importStartedOrder != null,
                             enter = fadeIn(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)) +
                                 expandVertically(expandFrom = Alignment.Top, animationSpec = bannerSizeSpec) +
                                 slideInVertically(
@@ -1266,7 +1272,7 @@ fun DashboardScreen(
                                     animationSpec = bannerOffsetSpec
                                 )
                         ) {
-                            bundleImportProgress?.let { progress ->
+                            bundleImportProgress.value?.let { progress ->
                                 val context = LocalContext.current
                                 val total = progress.total.coerceAtLeast(1)
                                 val bundleCount = progress.bundleCount.coerceAtLeast(1)
@@ -1348,7 +1354,7 @@ fun DashboardScreen(
                         }
 
                         BundleProgressBannerType.UPDATE -> AnimatedVisibility(
-                            visible = bundleUpdateProgress != null,
+                            visible = updateStartedOrder != null,
                             enter = fadeIn(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)) +
                                 expandVertically(expandFrom = Alignment.Top, animationSpec = bannerSizeSpec) +
                                 slideInVertically(
@@ -1362,7 +1368,7 @@ fun DashboardScreen(
                                     animationSpec = bannerOffsetSpec
                                 )
                         ) {
-                            bundleUpdateProgress?.let { progress ->
+                            bundleUpdateProgress.value?.let { progress ->
                                 val context = LocalContext.current
                                 val perBundleFraction = progress.bytesTotal
                                     ?.takeIf { it > 0L }
@@ -2548,7 +2554,7 @@ fun DashboardScreen(
                                     onClick = {
                                         installedAppsViewModel.clearSelection()
                                         patchProfilesViewModel.handleEvent(PatchProfilesViewModel.Event.CANCEL)
-                                        if (bundleSources.isEmpty()) {
+                                        if (!hasBundleSources) {
                                             androidContext.toast(
                                                 androidContext.getString(R.string.bundle_reorder_empty_toast)
                                             )

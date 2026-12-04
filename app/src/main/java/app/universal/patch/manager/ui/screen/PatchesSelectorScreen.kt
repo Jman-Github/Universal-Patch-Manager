@@ -95,6 +95,7 @@ import androidx.compose.material3.rememberSearchBarState
 import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import app.universal.patch.manager.ui.component.design.CircularProgressIndicator
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -213,17 +214,16 @@ fun PatchesSelectorScreen(
     recommendedBundleUid: Int? = null
 ) {
     val appInfo by viewModel.selectedAppInfo.collectAsStateWithLifecycle()
-    val patchSectionsState = viewModel.patchSectionsFlow.collectAsStateWithLifecycle(
-        initialValue = emptyList<PatchBundleInfo.Scoped>() to emptyMap()
-    )
+    val patchSectionsState = viewModel.patchSectionsFlow.collectAsStateWithLifecycle(initialValue = null)
+    val isLoadingBundles by viewModel.isLoadingBundles.collectAsStateWithLifecycle()
     val currentRecommendedBundleUid by rememberUpdatedState(recommendedBundleUid)
     val bundles by remember(patchSectionsState) {
         derivedStateOf {
-            orderPatchSelectionBundles(patchSectionsState.value.first, currentRecommendedBundleUid)
+            orderPatchSelectionBundles(patchSectionsState.value?.first.orEmpty(), currentRecommendedBundleUid)
         }
     }
     val newPatchNamesByBundle by remember(patchSectionsState) {
-        derivedStateOf { patchSectionsState.value.second }
+        derivedStateOf { patchSectionsState.value?.second.orEmpty() }
     }
     val bundleDisplayNames by viewModel.bundleDisplayNames.collectAsStateWithLifecycle(initialValue = emptyMap())
     val bundleTypes by viewModel.bundleTypes.collectAsStateWithLifecycle(initialValue = emptyMap<Int, BundleSourceType>())
@@ -755,7 +755,7 @@ fun PatchesSelectorScreen(
 
     if (showBundleDialog) {
         PatchProfileBundleDialog(
-            bundles = patchSectionsState.value.first,
+            bundles = patchSectionsState.value?.first.orEmpty(),
             bundleDisplayNames = bundleDisplayNames,
             bundleTypes = bundleTypes,
             selectedBundleUids = selectedBundleUids,
@@ -1179,6 +1179,24 @@ fun PatchesSelectorScreen(
             incompatiblePatches.withSettingsFilter()
         } else {
             emptyList()
+        }
+        if (regular.isEmpty() && universal.isEmpty() && incompatible.isEmpty()) {
+            val message = if (regularPatches.isEmpty() && incompatiblePatches.isEmpty() && universalPatches.isEmpty() &&
+                query.isBlank()
+            ) {
+                R.string.patch_selection_no_available_patches
+            } else {
+                R.string.search_no_results
+            }
+            item(key = "empty:$uid") {
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(stringResource(message), style = MaterialTheme.typography.bodyLarge)
+                }
+            }
+            return
         }
         val compatible = regular + universal
         val newNames = if (viewModel.showNewPatchesSection) newPatchNamesByBundle[uid].orEmpty() else emptySet()
@@ -1766,6 +1784,19 @@ fun PatchesSelectorScreen(
                 .padding(top = 16.dp)
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
+                if (bundles.isEmpty()) {
+                    if (patchSectionsState.value == null || isLoadingBundles) {
+                        CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                    } else {
+                        Text(
+                            text = stringResource(R.string.patch_selection_no_available_patches),
+                            modifier = Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                    }
+                    return@Box
+                }
+
                 Column(modifier = Modifier.fillMaxSize()) {
                     // Expressive tabs share the page color with the search bar above them.
                     val bundleTabContainerColor = if (LocalExpressiveDesign.current) {

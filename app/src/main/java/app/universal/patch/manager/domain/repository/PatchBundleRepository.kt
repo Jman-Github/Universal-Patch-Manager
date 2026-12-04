@@ -89,6 +89,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -125,6 +126,12 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+// Map equality ignores order, but bundle tabs and recommendation tie-breaks use it.
+private fun <T : Map<Int, PatchBundleInfo.Global>?> Flow<T>.distinctBundleInfo(): Flow<T> =
+    distinctUntilChanged { previous, current ->
+        previous === current || previous?.entries?.toList() == current?.entries?.toList()
+    }
+
 class PatchBundleRepository(
     private val app: Application,
     private val networkInfo: NetworkInfo,
@@ -144,6 +151,7 @@ class PatchBundleRepository(
     private val bundleDigestHashCache = ConcurrentHashMap<Int, String>()
 
     val sources = store.state.map { it.sources.values.toList() }
+    val hasSources = store.state.map { it.sources.isNotEmpty() }.distinctUntilChanged()
     val bundles = store.state.map {
         it.sources.mapNotNull { (uid, src) ->
             uid to (src.patchBundle ?: return@mapNotNull null)
@@ -151,13 +159,17 @@ class PatchBundleRepository(
     }
     private val cachedAppList = MutableStateFlow<Map<Int, PatchBundleInfo.Global>>(emptyMap())
     // Preview metadata is never exposed to patch execution or option editors.
-    val appListBundleInfoFlow = kotlinx.coroutines.flow.combine(cachedAppList, store.state) { cached, state ->
-        (if (state.metadataLoaded) state.info else cached).filterValues { it.enabled }
-    }
-    val allBundlesInfoFlow = store.state.map { it.info }
+    val appListBundleInfoFlow = kotlinx.coroutines.flow.combine(
+        cachedAppList,
+        store.state.map { state -> state.info.takeIf { state.metadataLoaded } }
+            .distinctBundleInfo()
+    ) { cached, loaded ->
+        (loaded ?: cached).filterValues { it.enabled }
+    }.distinctBundleInfo()
+    val allBundlesInfoFlow = store.state.map { it.info }.distinctBundleInfo()
     val enabledBundlesInfoFlow = allBundlesInfoFlow.map { info ->
-        info.filter { (_, bundleInfo) -> bundleInfo.enabled }
-    }
+        info.filterValues { it.enabled }
+    }.distinctBundleInfo()
     val bundleInfoFlow = enabledBundlesInfoFlow
 
     fun bundlesByType(type: PatchBundleType) = store.state.map { state ->
@@ -773,12 +785,14 @@ class PatchBundleRepository(
         val entities = loadFromDb()
 
         val sources = entities.associate { it.uid to it.load() }.toMutableMap()
-        cachedAppList.value = withContext(Dispatchers.IO) {
-            sources.mapNotNull { (uid, source) ->
-                if (source.patchBundle == null) return@mapNotNull null
-                PatchableAppCache.read(directoryOf(uid), uid, source.displayTitle, source.version, source.enabled)
-                    ?.let { uid to it }
-            }.toMap()
+        if (!store.state.value.metadataLoaded) {
+            cachedAppList.value = withContext(Dispatchers.IO) {
+                sources.mapNotNull { (uid, source) ->
+                    if (source.patchBundle == null) return@mapNotNull null
+                    PatchableAppCache.read(directoryOf(uid), uid, source.displayTitle, source.version, source.enabled)
+                        ?.let { uid to it }
+                }.toMap()
+            }
         }
         val entityByUid = entities.associateBy { it.uid }
         sources.forEach { (uid, source) ->

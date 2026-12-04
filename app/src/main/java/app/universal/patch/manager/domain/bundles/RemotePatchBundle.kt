@@ -10,6 +10,7 @@ import app.universal.patch.manager.network.dto.GitHubRelease
 import app.universal.patch.manager.network.dto.GitLabRelease
 import app.universal.patch.manager.network.dto.GitLabReleaseLink
 import app.universal.patch.manager.network.dto.ReVancedAsset
+import app.universal.patch.manager.network.dto.parseReleaseTimestamp
 import app.universal.patch.manager.network.service.HttpService
 import app.universal.patch.manager.network.utils.APIResponse
 import app.universal.patch.manager.network.utils.getOrNull
@@ -1520,10 +1521,8 @@ class ExternalGraphqlPatchBundle(
 
     private fun parseCreatedAt(raw: String?): LocalDateTime {
         val trimmed = raw?.trim().orEmpty()
-        val instantParsed = runCatching { Instant.parse(trimmed).toLocalDateTime(TimeZone.UTC) }.getOrNull()
-        if (instantParsed != null) return instantParsed
-        val localParsed = runCatching { LocalDateTime.parse(trimmed) }.getOrNull()
-        return localParsed ?: Clock.System.now().toLocalDateTime(TimeZone.UTC)
+        return runCatching { parseReleaseTimestamp(trimmed) }
+            .getOrElse { Clock.System.now().toLocalDateTime(TimeZone.UTC) }
     }
 
     private fun pickLatestSnapshot(

@@ -73,7 +73,8 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.flatMapLatest
@@ -152,9 +153,20 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
             }
         }
 
-    // Publish the leading section with the same bundle snapshot used by selection actions.
+    val isLoadingBundles = patchBundleRepository.reloadInProgress
+
     val patchSectionsFlow = scopedBundlesFlow
-        .mapLatest { bundles -> bundles to loadNewPatchNames(bundles) }
+        .distinctUntilChanged()
+        .combine(prefs.patchSelectionShowNewPatches.flow) { bundles, showNew -> bundles to showNew }
+        .transformLatest { (bundles, showNew) ->
+            // Patch rows can be shown before looking up the optional "New patches" section.
+            emit(bundles to emptyMap<Int, Set<String>>())
+            if (showNew) {
+                val newPatchNames = loadNewPatchNames(bundles)
+                if (newPatchNames.isNotEmpty()) emit(bundles to newPatchNames)
+            }
+        }
+        .flowOn(Dispatchers.Default)
         .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
     val bundlesFlow = patchSectionsFlow.map { it.first }.distinctUntilChanged()
     private val currentBundles: List<PatchBundleInfo.Scoped>
@@ -1155,6 +1167,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
         bundles: List<PatchBundleInfo.Scoped>
     ): Map<Int, Set<String>> = withContext(Dispatchers.Default) {
         bundles.mapNotNull { bundle ->
+            if (bundle.patches.isEmpty()) return@mapNotNull null
             val seenPatchNames = patchSelectionRepository.getSeenPatches(packageName, bundle.uid)
                 ?: return@mapNotNull null
             val currentPatchNames = bundle.patches.map(PatchInfo::name).toSet()
