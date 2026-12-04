@@ -466,11 +466,15 @@ fun ImportExportSettingsScreen(
         }
     }
     val resolveExportFileName = { target: ExportPicker ->
-        defaultExportFileName(
-            picker = target,
-            selectionAction = vm.selectionAction,
-            selectedBundleDisplayTitle = vm.selectedBundle?.displayTitle
-        )
+        if (target == ExportPicker.Keystore && vm.keystoreDiagnostics?.type == "PKCS12") {
+            "upm_keystore.p12"
+        } else {
+            defaultExportFileName(
+                picker = target,
+                selectionAction = vm.selectionAction,
+                selectedBundleDisplayTitle = vm.selectedBundle?.displayTitle
+            )
+        }
     }
     val openExportPicker: (ExportPicker) -> Unit = open@{ target ->
         if (filePickerBusy()) return@open
@@ -905,7 +909,7 @@ fun ImportExportSettingsScreen(
                     ExportPicker.PatchSelection -> ::isJsonFile
                 }
                 val fileTypeLabel = when (picker) {
-                    ExportPicker.Keystore -> ".keystore"
+                    ExportPicker.Keystore -> ".${resolveExportFileName(picker).substringAfterLast('.')}"
                     ExportPicker.AppEntries -> ".zip"
                     ExportPicker.PatchBundles,
                     ExportPicker.PatchProfiles,
@@ -2355,8 +2359,7 @@ private enum class ImportPicker {
 
 private fun documentMimeForImportPicker(picker: ImportPicker): String =
     when (picker) {
-        ImportPicker.Keystore -> "application/octet-stream"
-        ImportPicker.AppEntries -> "*/*"
+        ImportPicker.Keystore, ImportPicker.AppEntries -> "*/*"
         ImportPicker.PatchBundles,
         ImportPicker.PatchProfiles,
         ImportPicker.ManagerSettings,

@@ -1337,7 +1337,7 @@ Patch profiles are not affected.</string>
     <string name="split_installer_log_jump_latest">Jump to latest log entry</string>
     <string name="tools_keystore_creator_title">Keystore creator</string>
     <string name="tools_keystore_creator_description">Create a new keystore with your own alias, passwords, and output format.</string>
-    <string name="tools_keystore_creator_info">Generate an RSA or ECDSA P-256 signing keystore, then save it using your selected file picker mode.</string>
+    <string name="tools_keystore_creator_info">Generate a signing keystore. For Reseam compatibility, select ECDSA P-256 and PKCS12 (.p12).</string>
     <string name="tools_keystore_creator_format_title">Keystore format</string>
     <string name="tools_keystore_creator_action">Create keystore</string>
     <string name="tools_keystore_creator_created">Keystore created.</string>
@@ -1347,7 +1347,11 @@ Patch profiles are not affected.</string>
     <string name="tools_keystore_creator_save_failed">Failed to save keystore.</string>
     <string name="tools_keystore_converter_title">Keystore converter</string>
     <string name="tools_keystore_converter_description">Convert a keystore file between supported formats (BKS, JKS, PKCS12).</string>
-    <string name="tools_keystore_converter_info">Select a keystore, enter credentials, choose a target format, then save the converted file.</string>
+    <string name="tools_keystore_converter_info">Select a keystore, enter its credentials, and choose the output format. Reseam imports ECDSA P-256 keys in .p12 or .pfx files.</string>
+    <string name="tools_keystore_invalid_file_name">Enter a file name without a folder path.</string>
+    <string name="tools_keystore_converter_output_password">Output password (optional)</string>
+    <string name="tools_keystore_converter_pkcs12_password">Leave the output password empty to reuse the source keystore password. PKCS12 uses one password for both the file and the key.</string>
+    <string name="tools_keystore_pkcs12_password_unsupported">Use a password without emoji or other characters outside the Basic Multilingual Plane for a Reseam-compatible keystore.</string>
     <string name="tools_keystore_converter_select_input">Select keystore file</string>
     <string name="tools_keystore_converter_selected_input">Input: %1$s</string>
     <string name="tools_keystore_converter_alias_optional">Alias is optional. Leave blank to auto-detect.</string>

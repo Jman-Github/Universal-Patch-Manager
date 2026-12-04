@@ -540,7 +540,9 @@ class ImportExportViewModel(
     fun canExport() = keystoreManager.hasKeystore()
 
     fun exportKeystore(target: Uri) = viewModelScope.launch {
-        keystoreManager.export(contentResolver.openOutputStream(target)!!)
+        contentResolver.openOutputStream(target)!!.use { output ->
+            keystoreManager.export(output)
+        }
         app.toast(app.getString(R.string.export_keystore_success))
     }
 
