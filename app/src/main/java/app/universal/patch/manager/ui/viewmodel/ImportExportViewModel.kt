@@ -4,7 +4,6 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.util.Log
-import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -48,15 +47,13 @@ import app.universal.patch.manager.domain.bundles.legacyBundleEndpointsMatch
 import app.universal.patch.manager.util.tag
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.uiSafe
+import app.universal.patch.manager.util.withRepeatingToast
 import app.universal.patch.manager.util.permission.hasNotificationPermission
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -1094,31 +1091,12 @@ class ImportExportViewModel(
     ) {
         // Only an explicit legacy bundle entry is imported; settings never add sources.
         val importedBundles = exportFile.bundles.mapNotNull { it.asUserManagedBundle() }
-        coroutineScope {
+        val summary = app.withRepeatingToast(
+            R.string.import_patch_bundles_in_progress,
+            repeatIntervalMillis = 1_750L
+        ) {
             val importActive = AtomicBoolean(true)
-            val progressToast = withContext(Dispatchers.Main) {
-                Toast.makeText(
-                    app,
-                    app.getString(R.string.import_patch_bundles_in_progress),
-                    Toast.LENGTH_SHORT
-                )
-            }
-
-            withContext(Dispatchers.Main) { progressToast.show() }
-
-            val toastRepeater = launch(Dispatchers.Main) {
-                try {
-                    while (isActive) {
-                        delay(1_750)
-                        progressToast.show()
-                    }
-                } catch (_: CancellationException) {
-                    // Ignore cancellation.
-                }
-            }
-
-
-            val summary = try {
+            try {
                 withContext(Dispatchers.Default) {
                     val initialSources = patchBundleRepository.sources.first()
                         .mapNotNull { it.asRemoteOrNull }
@@ -1395,23 +1373,18 @@ class ImportExportViewModel(
                     PatchBundleImportSummary(createdCount, updatedCount, skippedCount)
                 }
             } finally {
-                toastRepeater.cancel()
-                withContext(Dispatchers.Main) { progressToast.cancel() }
                 importActive.set(false)
                 patchBundleRepository.setBundleImportProgress(null)
             }
-
-            val totalCreated = summary.created
-            val totalUpdated = summary.updated
-
-            onToast(
-                buildPatchBundleImportMessage(
-                    imported = totalCreated,
-                    updated = totalUpdated,
-                    skipped = summary.skipped
-                )
-            )
         }
+
+        onToast(
+            buildPatchBundleImportMessage(
+                imported = summary.created,
+                updated = summary.updated,
+                skipped = summary.skipped
+            )
+        )
     }
 
     private suspend fun buildPatchBundleExportResult(): PatchBundleExportResult =

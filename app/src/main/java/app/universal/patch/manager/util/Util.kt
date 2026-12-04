@@ -100,22 +100,33 @@ fun Context.openUrl(url: String) {
 }
 
 fun Context.toastHandle(string: String, duration: Int = Toast.LENGTH_SHORT): Toast =
-    Toast.makeText(this, string, duration).apply { show() }
+    createManagerToast(string, duration).apply { show() }
 
 fun Context.toast(string: String, duration: Int = Toast.LENGTH_SHORT) {
     toastHandle(string, duration)
 }
 
-suspend fun <T> Context.withRepeatingToast(@StringRes messageRes: Int, block: suspend () -> T): T =
+suspend fun <T> Context.withRepeatingToast(
+    @StringRes messageRes: Int,
+    repeatIntervalMillis: Long = 2_500L,
+    block: suspend () -> T
+): T =
     withContext(Dispatchers.Main.immediate) {
         coroutineScope {
             val message = getString(messageRes)
-            var progressToast = toastHandle(message)
+            var icon = managerToastIcon()
+            var progressToast = createManagerToast(message, Toast.LENGTH_SHORT, icon).apply { show() }
             val repeater = launch {
                 while (isActive) {
-                    delay(2_500L)
-                    progressToast.cancel()
-                    progressToast = toastHandle(message)
+                    delay(repeatIntervalMillis)
+                    val nextIcon = managerToastIcon()
+                    if (nextIcon != icon) {
+                        progressToast.cancel()
+                        icon = nextIcon
+                        progressToast = createManagerToast(message, Toast.LENGTH_SHORT, icon)
+                    }
+                    // Reusing the toast lets Android refresh its existing queue entry.
+                    progressToast.show()
                 }
             }
             try {

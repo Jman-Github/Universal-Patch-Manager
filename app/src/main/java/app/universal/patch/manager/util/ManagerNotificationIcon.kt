@@ -7,8 +7,10 @@ import android.graphics.drawable.Icon
 import app.universal.patch.manager.ManagerApplication
 import app.universal.patch.manager.R
 
-fun Notification.Builder.applyManagerNotificationIcon(context: Context): Notification.Builder {
-    val icon = (context.applicationContext as ManagerApplication).notificationAppIcon()
+fun Notification.Builder.applyManagerNotificationIcon(
+    context: Context,
+    icon: ManagerAppIcon = (context.applicationContext as ManagerApplication).notificationAppIcon()
+): Notification.Builder {
     // Android renders the small notification icon as a monochrome silhouette.
     val statusIcon = if (icon == ManagerAppIcon.DEFAULT || icon.foreground == ManagerIconForeground.ORIGINAL) {
         R.drawable.ic_notification_status

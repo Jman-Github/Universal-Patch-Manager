@@ -21,6 +21,7 @@ import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import app.universal.patch.manager.patcher.split.SplitApkFiles
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
+import app.universal.patch.manager.util.toast
 import java.io.File
 import java.io.InputStream
 import java.io.IOException
@@ -831,11 +832,10 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
 
     private suspend fun notifyInvalidKeystoreCredentials() {
         withContext(Dispatchers.Main) {
-            Toast.makeText(
-                appContext,
+            appContext.toast(
                 "Keystore credentials are not correct. Re-import or regenerate the keystore.",
                 Toast.LENGTH_LONG
-            ).show()
+            )
         }
     }
 
