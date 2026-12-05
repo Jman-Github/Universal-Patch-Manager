@@ -14,6 +14,7 @@ package app.universal.patch.manager.patcher.runtime
 import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import app.universal.patch.manager.BuildConfig
@@ -22,7 +23,9 @@ import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.patcher.host.RuntimeProtocol
 import app.universal.patch.manager.patcher.runtime.jvm.JvmInstallation
 import app.universal.patch.manager.patcher.runtime.jvm.JvmLaunch
+import app.universal.patch.manager.util.describe
 import app.universal.patch.manager.util.managerStorageContext
+import app.universal.patch.manager.util.processExits
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
@@ -136,8 +139,10 @@ class PatcherJvm private constructor(
             ) + tuning
             val launch = JvmLaunch(installed.command, options,
                 "app.universal.patch.manager.patcher.host.HostMainKt", engine.entry,
-                jvmLibraryDirectory = installed.libraryDirectory)
+                jvmLibraryDirectory = installed.libraryDirectory,
+                keepForegroundWhilePatching = engine != RuntimeEngine.TOOLS)
             errorFile.delete()
+            val attemptStartedAt = System.currentTimeMillis()
             val runtime = try {
                 BoundArtRuntimes.get(app).takeJvm(launch)
             } catch (error: Throwable) {
@@ -174,8 +179,11 @@ class PatcherJvm private constructor(
                             heapNotReserved = earlyExit.heapNotReserved, usedAot = aotOptions.isNotEmpty())
                     }
                     if (first?.get("type") != "started") {
-                        val threads = if (first == null && pid > 0) describeStartupThreads(pid) else ""
-                        throw StartupFailure((first?.get("error") as? String ?: "The embedded JVM did not start reporting") + threads,
+                        val diagnostic = if (first == null) {
+                            describeWorkerExit(runtime.pid, attemptStartedAt)?.let { ". Patcher service exit: $it" }
+                                ?: if (pid > 0) describeStartupThreads(pid) else ""
+                        } else ""
+                        throw StartupFailure((first?.get("error") as? String ?: "The embedded JVM did not start reporting") + diagnostic,
                             usedAot = aotOptions.isNotEmpty())
                     }
                     started = true
@@ -200,6 +208,9 @@ class PatcherJvm private constructor(
                                 throw BoundRuntimeFailureException(it, originalStackTrace = it)
                             }
                             succeeded = true
+                            if (recording && launch.keepForegroundWhilePatching) {
+                                runCatching { runtime.finishForegroundWork() }
+                            }
                             return@withLock
                         }
                         if (type == "memory" && !memoryReported) {
@@ -209,7 +220,11 @@ class PatcherJvm private constructor(
                         onMessage(type, event)
                     }
                     checkCancelled()
-                    throw BoundRuntimeFailureException("The JVM worker ended during patching. Android may have stopped its process.")
+                    val exit = describeWorkerExit(runtime.pid, attemptStartedAt)
+                    checkCancelled()
+                    val details = exit?.let { "Patcher service exit: $it" }
+                        ?: "Android may have stopped its process."
+                    throw BoundRuntimeFailureException("The JVM worker ended during patching. $details")
                 } finally {
                     channel.cancel()
                 }
@@ -259,11 +274,29 @@ class PatcherJvm private constructor(
         }
     }
 
+    private suspend fun describeWorkerExit(pid: Int, attemptStartedAt: Long): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        // Android can record the service exit shortly after the event pipe closes.
+        repeat(4) { attempt ->
+            val exit = try {
+                app.processExits(limit = 1, pid = pid).firstOrNull()
+            } catch (_: RuntimeException) {
+                return null
+            }
+            if (exit != null && exit.timestamp >= attemptStartedAt) return exit.describe()
+            if (attempt < 3) delay(100L)
+        }
+        return null
+    }
+
     // Adapted from Morphe commit ded5f5bcbdb7c47d3dc551a882b4546dcf803b8c.
     private suspend fun createAotCache(aot: JvmAotCache, launch: JvmLaunch) {
         if (!aot.directory.isDirectory) return // Cache cleared during recording.
         check(aot.configuration.isFile) { "The JVM recorded no AOT configuration" }
-        val createLaunch = launch.copy(options = launch.options - aot.recordOptions().toSet() + aot.createOptions())
+        val createLaunch = launch.copy(
+            options = launch.options - aot.recordOptions().toSet() + aot.createOptions(),
+            keepForegroundWhilePatching = false
+        )
         val worker = BoundArtRuntimes.get(app).takeJvm(createLaunch)
         try {
             val (events, sink) = ParcelFileDescriptor.createPipe()

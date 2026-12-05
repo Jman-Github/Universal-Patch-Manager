@@ -2195,6 +2195,22 @@ class PatcherWorker(
             return channel.id
         }
 
+        internal fun runtimeForegroundNotification(context: Context): Notification {
+            // Reuse the posted progress when available. Android can defer the first post,
+            // and a failed lookup should still let the worker enter foreground.
+            val posted = try {
+                context.getSystemService(NotificationManager::class.java)?.activeNotifications
+                    ?.firstOrNull { it.id == NOTIFICATION_ID && it.tag == null }?.notification
+            } catch (error: RuntimeException) {
+                Log.w("PatcherWorker", "Could not read the active patching notification", error)
+                null
+            }
+            return posted ?: createNotificationBuilder(context)
+                .setContentText(context.getText(R.string.patcher_notification_text))
+                .setProgress(0, 0, true)
+                .build()
+        }
+
         private fun createNotificationBuilder(
             context: Context,
             title: CharSequence = context.getText(R.string.patcher_notification_title)
