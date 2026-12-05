@@ -84,6 +84,7 @@ import app.universal.patch.manager.R
 import app.universal.patch.manager.network.runtime.PatcherRuntimeKind
 import app.universal.patch.manager.network.runtime.PatcherRuntimePluginSourceState
 import app.universal.patch.manager.network.runtime.PatcherRuntimePluginState
+import app.universal.patch.manager.network.runtime.isInternalSupport
 import app.universal.patch.manager.network.runtime.toRuntimeMainName
 import app.universal.patch.manager.ui.component.AppIcon
 import app.universal.patch.manager.ui.component.AppTopBar
@@ -268,9 +269,11 @@ private fun RuntimeSummaryCard(
             }
         )
         ExpressiveSettingsDivider()
-        PatcherRuntimeKind.entries.filterNot { it == PatcherRuntimeKind.SHARED_SUPPORT }.forEach { kind ->
+        PatcherRuntimeKind.entries.forEach { kind ->
             RuntimeAvailabilityRow(
-                name = kind.displayName,
+                name = if (kind == PatcherRuntimeKind.SHARED_SUPPORT) {
+                    stringResource(R.string.runtime_shared_support_name)
+                } else kind.displayName,
                 available = kind in loadedRuntimes
             )
         }
@@ -388,12 +391,15 @@ private fun ManagedRuntimeCard(
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showRevokeTrustDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
-    val untrusted = source.state as? PatcherRuntimePluginSourceState.State.Untrusted
+    val internalSupport = source.isInternalSupport
+    val untrusted = (source.state as? PatcherRuntimePluginSourceState.State.Untrusted)
+        ?.takeUnless { internalSupport }
     val failed = source.state as? PatcherRuntimePluginSourceState.State.Failed
     val actionsEnabled = remoteSourceBusyState == null
     val context = LocalContext.current
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
-    val sourceName = remember(source.name) { source.name.toRuntimeMainName() }
+    val sourceName = if (internalSupport) stringResource(R.string.runtime_shared_support_name)
+    else remember(source.name) { source.name.toRuntimeMainName() }
     val sourceLabel = remember(sourceName) { sourceName.toRuntimeDisplayLabel() }
 
     RuntimePluginCard(
@@ -416,10 +422,11 @@ private fun ManagedRuntimeCard(
         leadingContent = {
             app.universal.patch.manager.ui.component.RuntimePluginIcon(
                 apk = viewModel.sourceIconFile(source.entry),
-                pm = viewModel.pm, previewUrl = null, modifier = Modifier.size(44.dp)
+                pm = viewModel.pm, previewUrl = null, modifier = Modifier.size(44.dp),
+                fallbackResource = R.drawable.ic_shared_support_runtime.takeIf { internalSupport }
             )
         },
-        secondaryActionLabel = stringResource(R.string.delete),
+        secondaryActionLabel = if (internalSupport) null else stringResource(R.string.delete),
         onSecondaryAction = { showDeleteDialog = true },
         middleActionLabel = stringResource(R.string.settings),
         onMiddleAction = { showSettingsDialog = true },
@@ -443,7 +450,7 @@ private fun ManagedRuntimeCard(
         secondaryActionEnabled = actionsEnabled,
         footerActionLabel = stringResource(R.string.downloader_plugin_revoke_trust)
             .takeIf {
-                source.state !is PatcherRuntimePluginSourceState.State.Untrusted &&
+                !internalSupport && source.state !is PatcherRuntimePluginSourceState.State.Untrusted &&
                     source.state !is PatcherRuntimePluginSourceState.State.Missing
             },
         footerActionStyle = RuntimeActionStyle.FilledTonal,
@@ -485,7 +492,7 @@ private fun ManagedRuntimeCard(
             onDismiss = { showErrorDialog = false }
         )
     }
-    if (showDeleteDialog) {
+    if (showDeleteDialog && !internalSupport) {
         ConfirmDialog(
             title = stringResource(R.string.patcher_runtime_source_delete_title),
             description = stringResource(R.string.patcher_runtime_source_delete_description, sourceLabel),
@@ -499,7 +506,7 @@ private fun ManagedRuntimeCard(
         )
     }
     if (
-        showRevokeTrustDialog &&
+        showRevokeTrustDialog && !internalSupport &&
         source.state !is PatcherRuntimePluginSourceState.State.Untrusted &&
         source.state !is PatcherRuntimePluginSourceState.State.Missing
     ) {
@@ -520,6 +527,7 @@ private fun ManagedRuntimeCard(
     if (showSettingsDialog) {
         RuntimeSourceSettingsDialog(
             source = source,
+            sourceLabel = sourceLabel,
             onDismiss = { showSettingsDialog = false },
             onAutoUpdateChanged = { viewModel.setPluginSourceAutoUpdate(source.entry.id, it) },
             onLatestChanged = { viewModel.setPluginSourceLatest(source.entry.id, it) },
@@ -688,7 +696,7 @@ private fun RuntimePluginCard(
     type: RuntimePluginType,
     detail: String,
     primaryActionLabel: String,
-    secondaryActionLabel: String,
+    secondaryActionLabel: String?,
     onPrimaryAction: () -> Unit,
     onSecondaryAction: () -> Unit,
     modifier: Modifier = Modifier,
@@ -788,12 +796,14 @@ private fun RuntimePluginCard(
                 .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            OutlinedButton(
-                onClick = onSecondaryAction,
-                enabled = secondaryActionEnabled,
-                modifier = Modifier.weight(1f)
-            ) {
-                RuntimeActionText(secondaryActionLabel)
+            if (secondaryActionLabel != null) {
+                OutlinedButton(
+                    onClick = onSecondaryAction,
+                    enabled = secondaryActionEnabled,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    RuntimeActionText(secondaryActionLabel)
+                }
             }
             if (middleActionLabel != null && onMiddleAction != null) {
                 OutlinedButton(
@@ -942,14 +952,13 @@ private fun RuntimePluginDetailBox(detail: String) {
 @Composable
 private fun RuntimeSourceSettingsDialog(
     source: PatcherRuntimePluginSourceState,
+    sourceLabel: String,
     onDismiss: () -> Unit,
     onAutoUpdateChanged: (Boolean) -> Unit,
     onLatestChanged: (Boolean) -> Unit,
     onPrereleaseChanged: (Boolean) -> Unit,
     onCopyRepoUrl: () -> Unit
 ) {
-    val sourceName = remember(source.name) { source.name.toRuntimeMainName() }
-    val sourceLabel = remember(sourceName) { sourceName.toRuntimeDisplayLabel() }
     AlertDialog(
         onDismissRequest = onDismiss,
         // Wider than the platform default so the switch rows keep room for their descriptions.

@@ -41654,7 +41654,6 @@ HPLapp/universal/patch/manager/network/dto/GitHubAsset$$serializer;->deserialize
 HPLapp/universal/patch/manager/network/dto/GitHubRelease$$serializer;->deserialize(Lkotlinx/serialization/encoding/Decoder;)Lapp/universal/patch/manager/network/dto/GitHubRelease;
 Lapp/universal/patch/manager/network/runtime/InternalRuntimeSupportKt;
 HSPLapp/universal/patch/manager/network/runtime/InternalRuntimeSupportKt;->isInternalSupport(Lapp/universal/patch/manager/network/runtime/PatcherRuntimePluginSourceEntry;)Z
-HSPLapp/universal/patch/manager/network/runtime/InternalRuntimeSupportKt;->withInternalSupportPolicy(Lapp/universal/patch/manager/network/runtime/PatcherRuntimePluginSourceEntry;)Lapp/universal/patch/manager/network/runtime/PatcherRuntimePluginSourceEntry;
 Lapp/universal/patch/manager/network/runtime/LoadedPatcherRuntimePlugin;
 HSPLapp/universal/patch/manager/network/runtime/LoadedPatcherRuntimePlugin;-><clinit>()V
 HSPLapp/universal/patch/manager/network/runtime/LoadedPatcherRuntimePlugin;-><init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lapp/universal/patch/manager/network/runtime/PatcherRuntimeKind;Ljava/lang/String;Ljava/io/File;JJLjava/lang/String;)V
