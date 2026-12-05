@@ -70,6 +70,7 @@ import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import app.universal.patch.manager.data.room.apps.installed.InstalledApp
 import app.universal.patch.manager.domain.lsposed.LsposedRepository
+import app.universal.patch.manager.domain.installer.InstallerFileProvider
 import app.universal.patch.manager.domain.manager.AutoClearCacheInterval
 import app.universal.patch.manager.domain.manager.KeystoreManager
 import app.universal.patch.manager.domain.manager.PreferencesManager
@@ -1196,7 +1197,9 @@ private suspend fun loadStorageSnapshot(
             description = context.getString(R.string.storage_no_backup_files_description),
             stats = noBackupStats,
             clearTarget = StorageClearTarget.NoBackupFiles,
-            clearableBytes = context.managerStorageContext.noBackupFilesDir.clearableStorageBytes()
+            clearableBytes = context.managerStorageContext.noBackupFilesDir.clearableStorageBytes(
+                listOf(InstallerFileProvider.shareDirectory(context))
+            )
         ),
         StorageAreaUsage(
             targetKey = R.string.storage_downloaded_apps,
@@ -1338,7 +1341,10 @@ private suspend fun clearStorageTarget(
         }
         prefs.customBackgroundImageUri.update("")
     }
-    StorageClearTarget.NoBackupFiles -> clearStorageDirectories(context.managerStorageContext.noBackupFilesDir)
+    StorageClearTarget.NoBackupFiles -> clearStorageDirectoriesExcept(
+        directories = listOf(context.managerStorageContext.noBackupFilesDir),
+        excludedFiles = listOf(InstallerFileProvider.shareDirectory(context))
+    )
     StorageClearTarget.CustomBackgrounds -> measureClearedStorage(context.managerStorageContext.filesDir.resolve("custom_background")) {
         withContext(Dispatchers.IO) {
             context.managerStorageContext.filesDir.resolve("custom_background").deleteContentsAndReturnBytes()

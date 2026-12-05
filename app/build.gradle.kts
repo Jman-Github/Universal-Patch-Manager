@@ -387,6 +387,7 @@ android {
         )
         jniLibs {
             useLegacyPackaging = true
+            keepDebugSymbols += "**/libjava_exec.so"
         }
     }
 
@@ -423,26 +424,21 @@ android {
     }
 }
 
-// glibc loader pins must match shared-support in Universal-Patch-Manager-Runtimes.
-// Adapted from https://github.com/MorpheApp/morphe-manager/pull/1474
-val glibcRelease = "gpkg-3"
-val glibcLoaderLibrary = "libglibc_loader.so"
-val glibcLoaderTasks = mapOf(
-    "arm64-v8a" to Triple("aarch64", "a190d90f0d097465a49d7467d630da69f9be38dfb5d838cd46e258c3c1d762fb", "ld-linux-aarch64.so.1"),
-    "armeabi-v7a" to Triple("arm", "29a2580243674498bb7fb56a66590a599924d2599a7b50d88f6d1b1fc918bf06", "ld-linux-armhf.so.3"),
-    "x86_64" to Triple("x86_64", "b0bca2eb75d84b14a752df801b3ea40cb60ccb17410d33657a257b0f72e7e470", "ld-linux-x86-64.so.2")
+// The launcher and Shared Support image must come from the same OpenJDK release.
+// https://github.com/MorpheApp/morphe-manager/pull/1565
+val embeddedJvmRelease = "jdk-25.0.5.1-1"
+val jvmLauncherTasks = mapOf(
+    "arm64-v8a" to ("aarch64" to "6706c3d07b5c9d378bc55f2d7f4fd7073106e1852a994237e6a1cf40b10b347e"),
+    "armeabi-v7a" to ("arm" to "2919d1d34df22d968f2554435ed7927ae8603e744e9d05f113d0634d77d34da7"),
+    "x86_64" to ("x86_64" to "139563de162d0030863d6098dc7a05036761b84e19b81409bd3df2b1654a5e3f")
 ).map { (targetAbi, build) ->
-    val (arch, digest, loaderName) = build
-    tasks.register<PrepareGlibcTask>("prepareJvmLoader" + targetAbi.replace("-", "").replace("_", "")) {
-        packages.set(mapOf("https://github.com/MorpheApp/morphe-jvm/releases/download/$glibcRelease/glibc-2.44-0-$arch.pkg.tar.xz" to digest))
-        libraryDirectory.set("data/data/com.termux/files/usr/glibc/lib")
-        libraries.set(emptyList())
-        loader.set(loaderName)
+    val (arch, digest) = build
+    tasks.register<PrepareJvmLauncherTask>("prepareJvmLauncher" + targetAbi.replace("-", "").replace("_", "")) {
+        url.set("https://github.com/MorpheApp/morphe-jvm/releases/download/$embeddedJvmRelease/openjdk-$arch.tar.xz")
+        sha256.set(digest)
         abi.set(targetAbi)
-        loaderLibraryName.set(glibcLoaderLibrary)
         downloadCache.set(File(gradle.gradleUserHomeDir, "caches/upm-embedded-jvm"))
-        runtimeFiles.set(layout.buildDirectory.dir("generated/glibcLoaderNotices/$targetAbi"))
-        nativeLibraries.set(layout.buildDirectory.dir("generated/glibcLoader/$targetAbi"))
+        nativeLibraries.set(layout.buildDirectory.dir("generated/embeddedJvmLauncher/$targetAbi"))
     }
 }
 
@@ -464,8 +460,8 @@ androidComponents {
         variant.sources.res?.addGeneratedSourceDirectory(generateManagerIcons, GenerateManagerAppIcons::resourcesDir)
         variant.sources.kotlin?.addGeneratedSourceDirectory(generateManagerIcons, GenerateManagerAppIcons::sourcesDir)
         variant.sources.manifests.addGeneratedManifestFile(generateManagerIcons, GenerateManagerAppIcons::manifestFile)
-        glibcLoaderTasks.forEach { task ->
-            variant.sources.jniLibs?.addGeneratedSourceDirectory(task, PrepareGlibcTask::nativeLibraries)
+        jvmLauncherTasks.forEach { task ->
+            variant.sources.jniLibs?.addGeneratedSourceDirectory(task, PrepareJvmLauncherTask::nativeLibraries)
         }
         val developmentBuild = variant.buildType == "debug" || variant.buildType == "dev"
         variant.outputs.forEach { output ->

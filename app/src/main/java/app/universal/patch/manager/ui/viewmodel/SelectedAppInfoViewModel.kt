@@ -253,7 +253,8 @@ class SelectedAppInfoViewModel(
     ) { scopedBundles, selectedPatchNames, activePackageName ->
         scopedBundles.associate { scoped ->
             val selected = selectedPatchNames[scoped.uid]?.takeIf { it.isNotEmpty() }
-            scoped.uid to scoped.recommendedVersionForSelection(activePackageName, selected)
+            val patches = scoped.appSpecificRecommendationPatches(activePackageName, selected)
+            scoped.uid to scoped.recommendedVersionForPatches(activePackageName, patches)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
     val preferredBundleVersionFlow = combine(
@@ -275,9 +276,10 @@ class SelectedAppInfoViewModel(
         sources.mapNotNull { source ->
             val scoped = bundlesByUid[source.uid] ?: return@mapNotNull null
             val selected = selectedPatchNames[scoped.uid]?.takeIf { it.isNotEmpty() }
-            val support = scoped.collectBundleSupport(activePackageName, selected)
-            if (!support.hasSupport) return@mapNotNull null
-            val recommended = scoped.recommendedVersionForSelection(activePackageName, selected)
+            val patches = scoped.appSpecificRecommendationPatches(activePackageName, selected)
+            if (patches.isEmpty()) return@mapNotNull null
+            val support = scoped.collectBundleSupport(activePackageName, patches)
+            val recommended = scoped.recommendedVersionForPatches(activePackageName, patches)
             if (
                 recommended == null &&
                 support.versions.isEmpty() &&
@@ -474,6 +476,7 @@ class SelectedAppInfoViewModel(
                         bundles.map(PatchBundleInfo.Scoped::withoutUniversalPatches)
                     }
                     bundleInfoFlowInternal.value = visibleBundles
+                    validateBundleRecommendation(visibleBundles)
                     removeDeletedPatchesFromSavedSelection()
                     pruneSelectionForAvailability(visibleBundles, allowIncompatible)
                 }
@@ -1168,11 +1171,39 @@ class SelectedAppInfoViewModel(
         }
     }
 
+    private fun validateBundleRecommendation(bundles: List<PatchBundleInfo.Scoped>) {
+        val uid = preferredBundleUidFlow.value ?: return
+        val bundle = bundles.firstOrNull { it.uid == uid }
+        val patches = bundle?.appSpecificRecommendationPatches(packageName).orEmpty()
+        if (bundle == null || patches.isEmpty()) {
+            selectBundleRecommendation(null, null)
+            return
+        }
+
+        val override = preferredBundleOverrideFlow.value
+        val targetsAllVersions = preferredBundleAllVersionsFlow.value
+        if ((override != null || targetsAllVersions) &&
+            !bundle.collectBundleSupport(packageName, patches).allowsRecommendation(override, targetsAllVersions)
+        ) {
+            savedStateHandle["preferred_bundle_override"] = null
+            savedStateHandle["preferred_bundle_all_versions"] = false
+        }
+    }
+
     fun selectBundleRecommendation(
         bundleUid: Int?,
         versionOverride: String?,
         targetsAllVersions: Boolean = false
     ) {
+        if (bundleUid != null) {
+            val bundle = bundleInfoFlow.value.firstOrNull { it.uid == bundleUid } ?: return
+            val patches = bundle.appSpecificRecommendationPatches(packageName)
+            if (patches.isEmpty()) return
+            if ((versionOverride != null || targetsAllVersions) &&
+                !bundle.collectBundleSupport(packageName, patches).allowsRecommendation(versionOverride, targetsAllVersions)
+            ) return
+        }
+
         val customSelectionEmpty =
             (selectionState as? SelectionState.Customized)
                 ?.patchSelection
@@ -1861,48 +1892,48 @@ class SelectedAppInfoViewModel(
         SourceSelectionRequired(R.string.downloader_helper_source_required)
     }
 
+    private fun PatchBundleInfo.Scoped.appSpecificRecommendationPatches(
+        packageName: String,
+        selectedPatches: Set<String>? = null
+    ): List<PatchInfo> {
+        val appPatches = patches.filter { patch ->
+            patch.compatiblePackages?.any { it.packageName.equals(packageName, ignoreCase = true) } == true
+        }
+        if (selectedPatches == null) return appPatches
+        return appPatches.filter { it.name in selectedPatches }.ifEmpty { appPatches }
+    }
+
     private fun PatchBundleInfo.Scoped.collectBundleSupport(
         packageName: String,
-        selectedPatches: Set<String>?
+        patches: List<PatchInfo>
     ): BundleSupport {
         var supportsAllVersions = false
         val versions = mutableSetOf<String>()
         val stableVersions = mutableSetOf<String>()
         val experimentalVersions = mutableSetOf<String>()
         val versionCodes = mutableMapOf<String, MutableSet<Long>>()
-        var hasSupport = false
 
         patches.asSequence()
-            .filter { selectedPatches == null || it.name in selectedPatches }
-            .forEach { patch ->
-            if (patch.compatiblePackages == null) {
-                hasSupport = true
-                supportsAllVersions = true
-                return@forEach
-            }
-            patch.compatiblePackages
-                ?.filter { it.packageName.equals(packageName, ignoreCase = true) }
-                ?.forEach { compatible ->
-                    hasSupport = true
-                    if (bundleType == PatchBundleType.MORPHE) {
-                        compatible.versionCodes.orEmpty().forEach { (version, codes) ->
-                            versionCodes.getOrPut(version) { mutableSetOf() } += codes
-                        }
-                    }
-                    val supportedVersions = compatible.versions
-                    if (supportedVersions.isNullOrEmpty()) {
-                        supportsAllVersions = true
-                    } else {
-                        val supportedExperimentalVersions = compatible.experimentalVersions.orEmpty().toSet()
-                        versions += supportedVersions
-                        experimentalVersions += supportedExperimentalVersions
-                        stableVersions += supportedVersions.filterNot { it in supportedExperimentalVersions }
+            .flatMap { it.compatiblePackages.orEmpty().asSequence() }
+            .filter { it.packageName.equals(packageName, ignoreCase = true) }
+            .forEach { compatible ->
+                if (bundleType == PatchBundleType.MORPHE) {
+                    compatible.versionCodes.orEmpty().forEach { (version, codes) ->
+                        versionCodes.getOrPut(version) { mutableSetOf() } += codes
                     }
                 }
-        }
+                val supportedVersions = compatible.versions
+                if (supportedVersions.isNullOrEmpty()) {
+                    supportsAllVersions = true
+                } else {
+                    val supportedExperimentalVersions = compatible.experimentalVersions.orEmpty()
+                    versions += supportedVersions
+                    experimentalVersions += supportedExperimentalVersions
+                    stableVersions += supportedVersions.filterNot { it in supportedExperimentalVersions }
+                }
+            }
 
         return BundleSupport(
-            hasSupport = hasSupport,
             supportsAllVersions = supportsAllVersions,
             versions = versions,
             stableVersions = stableVersions,
@@ -1912,19 +1943,23 @@ class SelectedAppInfoViewModel(
     }
 
     private data class BundleSupport(
-        val hasSupport: Boolean,
         val supportsAllVersions: Boolean,
         val versions: Set<String>,
         val stableVersions: Set<String>,
         val experimentalVersions: Set<String>,
         val versionCodes: Map<String, Set<Long>>
-    )
+    ) {
+        fun allowsRecommendation(versionOverride: String?, targetsAllVersions: Boolean): Boolean = when {
+            targetsAllVersions -> supportsAllVersions
+            versionOverride != null -> supportsAllVersions || versionOverride in versions
+            else -> true
+        }
+    }
 
-    private fun PatchBundleInfo.Scoped.recommendedVersionForSelection(
+    private fun PatchBundleInfo.Scoped.recommendedVersionForPatches(
         packageName: String,
-        selectedPatches: Set<String>?
+        patches: List<PatchInfo>
     ): String? {
-        val patches = patches.filter { selectedPatches == null || it.name in selectedPatches }
         if (patches.isEmpty()) return null
 
         return when (bundleType) {

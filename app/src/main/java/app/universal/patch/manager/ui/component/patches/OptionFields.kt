@@ -258,6 +258,7 @@ fun <T : Any> OptionItem(
     val editor = remember(
         option.type,
         option.presets,
+        option.allowsCustom,
         option.explicitKind,
         option.allowedExtensions,
         option.recommendedSize
@@ -266,10 +267,9 @@ fun <T : Any> OptionItem(
         val baseOptionEditor =
             optionEditors.getOrDefault(option.type, UnknownTypeEditor) as OptionEditor<T>
 
-        if (option.type != typeOf<Boolean>() && option.presets != null) PresetOptionEditor(
-            baseOptionEditor
-        )
-        else baseOptionEditor
+        if (!option.allowsCustom || (option.type != typeOf<Boolean>() && option.presets != null)) {
+            PresetOptionEditor(baseOptionEditor)
+        } else baseOptionEditor
     }
 
     WithOptionEditor(editor, option, value, setValue, selectionWarningEnabled) {
@@ -1305,15 +1305,14 @@ private class PresetOptionEditor<T : Any>(private val innerEditor: OptionEditor<
     OptionEditor<T> {
     @Composable
     override fun ListItemTrailingContent(scope: OptionEditorScope<T>) {
-        innerEditor.ListItemTrailingContent(scope)
+        if (scope.option.allowsCustom) innerEditor.ListItemTrailingContent(scope)
+        else super.ListItemTrailingContent(scope)
     }
 
     @Composable
     override fun Dialog(scope: OptionEditorScope<T>) {
         var selectedPreset by rememberSaveable(scope.value, scope.option.presets) {
-            val presets = scope.option.presets!!
-
-            mutableStateOf(presets.entries.find { it.value == scope.value }?.key)
+            mutableStateOf(scope.option.presets?.entries?.firstOrNull { it.value == scope.value }?.key)
         }
 
         WithOptionEditor(
@@ -1343,13 +1342,14 @@ private class PresetOptionEditor<T : Any>(private val innerEditor: OptionEditor<
                 onDismissRequest = scope.dismissDialog,
                 confirmButton = {
                     TextButton(
+                        enabled = selectedPreset != null || scope.option.allowsCustom,
                         onClick = {
                             if (selectedPreset != null) scope.submitDialog(
                                 scope.option.presets?.get(
                                     selectedPreset
                                 )
                             )
-                            else {
+                            else if (scope.option.allowsCustom) {
                                 // Hide the presets dialog so it doesn't show up in the background.
                                 hidePresetsDialog = true
                                 // Open the custom dialog on the next frame to avoid flicker.
@@ -1404,8 +1404,10 @@ private class PresetOptionEditor<T : Any>(private val innerEditor: OptionEditor<
                             Item(it.key, it.value, it.key)
                         }
 
-                        item(key = null) {
-                            Item(stringResource(R.string.option_preset_custom_value), null, null)
+                        if (scope.option.allowsCustom) {
+                            item {
+                                Item(stringResource(R.string.option_preset_custom_value), null, null)
+                            }
                         }
                     }
                 }

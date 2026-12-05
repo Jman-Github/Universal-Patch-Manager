@@ -215,7 +215,7 @@ fun SelectedAppInfoScreen(
                     ?: preferredBundleVersion?.takeUnless { it.isBlank() }
             }
             val fileVersion = when (app) {
-                is SelectedApp.Local, is SelectedApp.Download -> app.version?.takeUnless { it.isNullOrBlank() }
+                is SelectedApp.Download -> app.version?.takeUnless { it.isBlank() }
                 else -> null
             }
             val versionOverride = fileVersion
@@ -233,14 +233,7 @@ fun SelectedAppInfoScreen(
                     version = versionOverride,
                     versionCode = app.versionCode.takeIf { app.version == versionOverride }
                 )
-                is SelectedApp.Local -> app.copy(
-                    version = versionOverride,
-                    versionCode = app.versionCode.takeIf { app.version == versionOverride }
-                )
-                is SelectedApp.Installed -> app.copy(
-                    version = versionOverride,
-                    versionCode = app.versionCode.takeIf { app.version == versionOverride }
-                )
+                is SelectedApp.Local, is SelectedApp.Installed -> app
             }
         }
     }
@@ -829,7 +822,7 @@ private fun BundleVersionSelectionDialog(
     onSelect: (Int?, String?, Boolean) -> Unit,
     onDismissRequest: () -> Unit
 ) {
-    var otherVersionsTarget by rememberSaveable { mutableStateOf<BundleRecommendationDetail?>(null) }
+    var otherVersionsBundleUid by rememberSaveable { mutableStateOf<Int?>(null) }
 
     AlertDialogExtended(
         wide = true,
@@ -896,7 +889,7 @@ private fun BundleVersionSelectionDialog(
                         },
                         onShowOtherVersions = {
                             if (recommendationsEnabled) {
-                                otherVersionsTarget = detail
+                                otherVersionsBundleUid = detail.bundleUid
                             }
                         }
                     )
@@ -905,7 +898,14 @@ private fun BundleVersionSelectionDialog(
         }
     )
 
-    val targetDetail = if (recommendationsEnabled) otherVersionsTarget else null
+    val targetDetail = details.firstOrNull {
+        it.bundleUid == otherVersionsBundleUid && it.otherSupportedVersions.isNotEmpty()
+    }?.takeIf { recommendationsEnabled }
+    if (targetDetail == null && otherVersionsBundleUid != null) {
+        LaunchedEffect(otherVersionsBundleUid) {
+            otherVersionsBundleUid = null
+        }
+    }
     if (targetDetail != null) {
         OtherSupportedVersionsSelectionDialog(
             appInfo = appInfo,
@@ -913,9 +913,9 @@ private fun BundleVersionSelectionDialog(
             selectedOverride = if (selectedUid == targetDetail.bundleUid) selectedOverride else null,
             onSelect = { version ->
                 onSelect(targetDetail.bundleUid, version, false)
-                otherVersionsTarget = null
+                otherVersionsBundleUid = null
             },
-            onDismissRequest = { otherVersionsTarget = null }
+            onDismissRequest = { otherVersionsBundleUid = null }
         )
     }
 

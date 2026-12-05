@@ -11,16 +11,19 @@ package app.universal.patch.manager.patcher.runtime.jvm
 import android.app.Service
 import android.util.Log
 import android.content.Intent
+import android.os.Binder
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import app.universal.patch.manager.patcher.host.RuntimeProtocol
-import java.util.concurrent.CompletableFuture
+import app.universal.patch.manager.patcher.worker.PatcherWorker
 import kotlin.system.exitProcess
 import kotlin.concurrent.thread
 
 /** Disposable worker: one ART or embedded JVM run, isolated from the manager. */
 open class PatcherService : Service() {
     private var running = false
+    private var startedForRun = false
+    private var unbound = false
     private var launch: JvmLaunch? = null
     private val binder = object : IPatcherService.Stub() {
         @Synchronized
@@ -35,8 +38,20 @@ open class PatcherService : Service() {
             val launch = checkNotNull(this@PatcherService.launch) { "The runtime was not prepared" }
             check(!running) { "The worker runs once per process" }
             running = true
+            if (launch.keepForegroundWhilePatching && requestFile.isNotEmpty()) enterForeground()
             if (launch.command.isNotEmpty()) {
-                return startJvm(launch, requestFile, events)
+                val worker = EmbeddedJvmWorker(launch, managedByService = true)
+                return try {
+                    worker.start(requestFile, events) { status ->
+                        leaveForeground()
+                        if (status != null) exitProcess(status)
+                    }
+                } catch (error: Exception) {
+                    leaveForeground()
+                    throw error
+                } finally {
+                    events.close()
+                }
             }
             thread(name = "BoundPatcherRuntime") {
                 try {
@@ -53,85 +68,72 @@ open class PatcherService : Service() {
                             ?.invoke(device.getField("INSTANCE").get(null), params["device"])
                         RuntimeProtocol.invoke(loader.loadClass(launch.entryClass), params, send)
                     }
-                } finally { Process.killProcess(Process.myPid()) }
+                } finally {
+                    leaveForeground()
+                    Process.killProcess(Process.myPid())
+                }
             }
             return Process.myPid()
         }
-    }
 
-    // Adapted from Morphe PR #1474 for UPM's file-based requests and JSON event pipe.
-    private fun startJvm(launch: JvmLaunch, requestFile: String, events: ParcelFileDescriptor): Int {
-        val (output, outputSink) = try {
-            ParcelFileDescriptor.createPipe()
-        } catch (error: Exception) {
-            events.close()
-            throw error
-        }
-        val tail = ArrayDeque<String>()
-        val reader = thread(isDaemon = true, name = "PatcherJvmOutput") {
-            runCatching {
-                ParcelFileDescriptor.AutoCloseInputStream(output).bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
-                        Log.i(JVM_TAG, line.takeLast(MAX_OUTPUT_CHARS))
-                        synchronized(tail) {
-                            if (tail.size == MAX_OUTPUT_LINES) tail.removeFirst()
-                            tail.addLast(line.takeLast(MAX_OUTPUT_CHARS))
-                        }
-                    }
-                }
-            }
-        }
-        val started = CompletableFuture<Int>()
-        thread(name = "PatcherJvm") {
-            val pid = try {
-                outputSink.use { sink ->
-                    val command = launch.command + launch.options +
-                        listOf(launch.mainClass, requestFile, "/proc/self/fd/${events.fd}", launch.entryClass)
-                    EmbeddedJvm.spawn(command, events.fd, sink.fd, launch.localeDirectory)
-                }
-            } catch (error: Throwable) {
-                writeJvmEvent(events, "startup_failed", mapOf("error" to (error.message ?: error.javaClass.simpleName)))
-                started.complete(0)
-                return@thread
-            }
-            if (pid <= 0) {
-                writeJvmEvent(events, "startup_failed", mapOf("error" to "Could not fork the JVM (errno ${-pid})"))
-                started.complete(0)
-                return@thread
-            }
-            started.complete(pid)
-
-            // The child dies with this thread, including when cancellation unbinds the service.
-            val status = EmbeddedJvm.waitProcess(pid)
+        override fun finishForegroundWork() {
+            val identity = Binder.clearCallingIdentity()
             try {
-                reader.join(1000)
-                val diagnostics = synchronized(tail) { tail.toList() }
-                writeJvmEvent(events, "jvm_ended", mapOf("status" to status, "output" to diagnostics))
+                leaveForeground()
             } finally {
-                exitProcess(status)
+                Binder.restoreCallingIdentity(identity)
             }
         }
-        return started.get()
     }
 
-    private fun writeJvmEvent(events: ParcelFileDescriptor, type: String, values: Map<String, Any?>) {
-        // The manager can close its end after cancellation or after reading "finished".
-        runCatching {
-            ParcelFileDescriptor.AutoCloseOutputStream(events).bufferedWriter().use {
-                it.write(RuntimeProtocol.encode(values + ("type" to type)).toString())
-                it.newLine()
-            }
+    @Synchronized
+    private fun enterForeground() {
+        // Cancellation can unbind the service before this Binder call reaches promotion.
+        if (unbound) return
+        val identity = Binder.clearCallingIdentity()
+        try {
+            // The manager's foreground service protects its own process. Promote this
+            // bound worker before it forks the JVM, whose lifetime depends on this process.
+            if (startService(Intent(this, javaClass)) == null) return
+            startedForRun = true
+            startForeground(PatcherWorker.NOTIFICATION_ID, PatcherWorker.runtimeForegroundNotification(this))
+        } catch (error: RuntimeException) {
+            // A run can start after the app goes into the background. Android may deny
+            // promotion there. Keep the original binding and let the run proceed.
+            leaveForeground()
+            Log.w(JVM_TAG, "Could not promote the patcher worker to foreground", error)
+        } finally {
+            Binder.restoreCallingIdentity(identity)
         }
     }
+
+    @Synchronized
+    private fun leaveForeground() {
+        if (!startedForRun) return
+        startedForRun = false
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (error: RuntimeException) {
+            Log.w(JVM_TAG, "Could not remove foreground status from the patcher worker", error)
+        }
+        try {
+            stopSelf()
+        } catch (error: RuntimeException) {
+            Log.w(JVM_TAG, "Could not stop the patcher worker service", error)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
 
     private companion object {
         const val JVM_TAG = "EmbeddedJvm"
-        const val MAX_OUTPUT_LINES = 30
-        const val MAX_OUTPUT_CHARS = 4096
     }
 
     override fun onBind(intent: Intent) = binder
+    @Synchronized
     override fun onUnbind(intent: Intent): Boolean {
+        unbound = true
+        leaveForeground()
         Process.killProcess(Process.myPid())
         return false
     }

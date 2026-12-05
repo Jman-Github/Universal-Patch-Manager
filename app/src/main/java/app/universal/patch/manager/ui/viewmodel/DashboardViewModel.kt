@@ -65,6 +65,7 @@ import app.universal.patch.manager.service.SplitMergeTaskMonitorService
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.toastHandle
 import app.universal.patch.manager.util.uiSafe
+import app.universal.patch.manager.util.withRepeatingToast
 import app.universal.patch.manager.plugin.downloader.GetScope
 import app.universal.patch.manager.plugin.downloader.OutputDownloadScope
 import app.universal.patch.manager.plugin.downloader.PluginHostApi
@@ -92,7 +93,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -381,34 +381,8 @@ class DashboardViewModel(
     fun deleteSources() = sendEvent(BundleListViewModel.Event.DELETE_SELECTED)
     fun disableSources() = sendEvent(BundleListViewModel.Event.DISABLE_SELECTED)
 
-    private suspend fun <T> withPersistentImportToast(block: suspend () -> T): T = coroutineScope {
-        val progressToast = withContext(Dispatchers.Main) {
-            Toast.makeText(
-                app,
-                app.getString(R.string.import_patch_bundles_in_progress),
-                Toast.LENGTH_SHORT
-            )
-        }
-        withContext(Dispatchers.Main) { progressToast.show() }
-
-        val toastRepeater = launch(Dispatchers.Main) {
-            try {
-                while (isActive) {
-                    delay(1_750)
-                    progressToast.show()
-                }
-            } catch (_: CancellationException) {
-                // Ignore cancellation.
-            }
-        }
-
-        try {
-            block()
-        } finally {
-            toastRepeater.cancel()
-            withContext(Dispatchers.Main) { progressToast.cancel() }
-        }
-    }
+    private suspend fun <T> withPersistentImportToast(block: suspend () -> T): T =
+        app.withRepeatingToast(R.string.import_patch_bundles_in_progress, repeatIntervalMillis = 1_750L, block = block)
 
     // Code adapted from Morphe, see third-party/NOTICE for more information
     // https://github.com/MorpheApp/morphe-manager/blob/6688aa17ea35b5ab398a3c1922be13626290cbf1/app/src/main/java/app/morphe/manager/ui/viewmodel/HomeViewModel.kt#L201-L226

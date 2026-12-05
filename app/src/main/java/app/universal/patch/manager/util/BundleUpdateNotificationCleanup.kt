@@ -61,6 +61,7 @@ internal fun Notification.withoutUpdatedBundles(context: Context, updatedUids: S
     val style = Notification.InboxStyle().setBigContentTitle(title).addLine(header)
     lines.forEach(style::addLine)
     return Notification.Builder.recoverBuilder(context, this)
+        .applyManagerNotificationIcon(context)
         .setContentTitle(title)
         .setContentText((listOf(header) + lines).joinToString("\n"))
         .setStyle(style)

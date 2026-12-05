@@ -155,6 +155,20 @@ class Filesystem(private val app: Application) {
 
     fun externalFilesDir(): Path = Environment.getExternalStorageDirectory().toPath()
 
+    /** The mount path for display. A document URI grant can work without direct filesystem access. */
+    internal fun storageVolumePath(volumeUuid: String): Path? {
+        val storageManager = app.getSystemService(StorageManager::class.java) ?: return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return storageManager.storageVolumes
+                .firstOrNull { it.uuid.equals(volumeUuid, ignoreCase = true) }
+                ?.directory?.toPath()
+        }
+        return legacyStorageRoots().firstOrNull { root ->
+            val uuid = runCatching { storageManager.getStorageVolume(root)?.uuid }.getOrNull()
+            uuid.equals(volumeUuid, ignoreCase = true)
+        }?.toPath()
+    }
+
     fun storageRoots(): List<StorageRoot> {
         val roots = LinkedHashMap<String, StorageRoot>()
         val storageManager = app.getSystemService(Context.STORAGE_SERVICE) as StorageManager
@@ -169,8 +183,7 @@ class Filesystem(private val app: Application) {
                 )
             }
         } else {
-            app.getExternalFilesDirs(null).forEach { appSpecific ->
-                val root = appSpecific?.let(::resolveLegacyStorageRoot) ?: return@forEach
+            legacyStorageRoots().forEach { root ->
                 val volume = runCatching { storageManager.getStorageVolume(root) }.getOrNull()
                 addStorageRoot(
                     roots = roots,
@@ -210,6 +223,9 @@ class Filesystem(private val app: Application) {
             StorageRoot(path = path, label = label, isRemovable = isRemovable)
         )
     }
+
+    private fun legacyStorageRoots() =
+        app.getExternalFilesDirs(null).asSequence().filterNotNull().mapNotNull(::resolveLegacyStorageRoot)
 
     private fun resolveLegacyStorageRoot(appSpecificDir: File): File? {
         val canonical = runCatching { appSpecificDir.canonicalFile }.getOrElse { appSpecificDir.absoluteFile }

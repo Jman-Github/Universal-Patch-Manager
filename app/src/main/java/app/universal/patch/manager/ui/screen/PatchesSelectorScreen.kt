@@ -45,6 +45,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
@@ -95,12 +96,14 @@ import androidx.compose.material3.rememberSearchBarState
 import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import app.universal.patch.manager.ui.component.design.CircularProgressIndicator
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
@@ -163,6 +166,7 @@ import app.universal.patch.manager.domain.repository.PatchProfile
 import app.universal.patch.manager.domain.repository.resolvePatchProfileAppVersion
 import app.universal.patch.manager.ui.component.AppTopBar
 import app.universal.patch.manager.ui.component.appVersionLabel
+import app.universal.patch.manager.ui.component.prefixedVersionLabel
 import app.universal.patch.manager.ui.component.suggestedVersionLabel
 import app.universal.patch.manager.ui.component.CheckedFilterChip
 import app.universal.patch.manager.ui.component.ExperimentalVersionBadge
@@ -207,15 +211,20 @@ import app.universal.patch.manager.ui.component.CenteredDialogTitle
 fun PatchesSelectorScreen(
     onSave: (PatchSelection?, Options, Set<String>) -> Unit,
     onBackClick: () -> Unit,
-    viewModel: PatchesSelectorViewModel
+    viewModel: PatchesSelectorViewModel,
+    recommendedBundleUid: Int? = null
 ) {
     val appInfo by viewModel.selectedAppInfo.collectAsStateWithLifecycle()
-    val patchSectionsState = viewModel.patchSectionsFlow.collectAsStateWithLifecycle(
-        initialValue = emptyList<PatchBundleInfo.Scoped>() to emptyMap()
-    )
-    val bundles by remember(patchSectionsState) { derivedStateOf { patchSectionsState.value.first } }
+    val patchSectionsState = viewModel.patchSectionsFlow.collectAsStateWithLifecycle(initialValue = null)
+    val isLoadingBundles by viewModel.isLoadingBundles.collectAsStateWithLifecycle()
+    val currentRecommendedBundleUid by rememberUpdatedState(recommendedBundleUid)
+    val bundles by remember(patchSectionsState) {
+        derivedStateOf {
+            orderPatchSelectionBundles(patchSectionsState.value?.first.orEmpty(), currentRecommendedBundleUid)
+        }
+    }
     val newPatchNamesByBundle by remember(patchSectionsState) {
-        derivedStateOf { patchSectionsState.value.second }
+        derivedStateOf { patchSectionsState.value?.second.orEmpty() }
     }
     val bundleDisplayNames by viewModel.bundleDisplayNames.collectAsStateWithLifecycle(initialValue = emptyMap())
     val bundleTypes by viewModel.bundleTypes.collectAsStateWithLifecycle(initialValue = emptyMap<Int, BundleSourceType>())
@@ -747,7 +756,7 @@ fun PatchesSelectorScreen(
 
     if (showBundleDialog) {
         PatchProfileBundleDialog(
-            bundles = bundles,
+            bundles = patchSectionsState.value?.first.orEmpty(),
             bundleDisplayNames = bundleDisplayNames,
             bundleTypes = bundleTypes,
             selectedBundleUids = selectedBundleUids,
@@ -1172,6 +1181,24 @@ fun PatchesSelectorScreen(
         } else {
             emptyList()
         }
+        if (regular.isEmpty() && universal.isEmpty() && incompatible.isEmpty()) {
+            val message = if (regularPatches.isEmpty() && incompatiblePatches.isEmpty() && universalPatches.isEmpty() &&
+                query.isBlank()
+            ) {
+                R.string.patch_selection_no_available_patches
+            } else {
+                R.string.search_no_results
+            }
+            item(key = "empty:$uid") {
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(stringResource(message), style = MaterialTheme.typography.bodyLarge)
+                }
+            }
+            return
+        }
         val compatible = regular + universal
         val newNames = if (viewModel.showNewPatchesSection) newPatchNamesByBundle[uid].orEmpty() else emptySet()
         fun PatchInfo.hasCustomSection() = showCustomSections && category != null
@@ -1458,7 +1485,7 @@ fun PatchesSelectorScreen(
             onActiveChange = { searchActive = it },
             placeholder = { Text(stringResource(R.string.search_patches)) }
         ) {
-            val bundle = bundles[settledPageIndex]
+            val bundle = bundles.getOrNull(settledPageIndex) ?: return@SearchView
             val suggestedVersion = suggestedVersionsByBundle[bundle.uid]?.get(viewModel.appPackageName)
             val searchQuery = query
             val regularPatches = bundle.compatible.searched(searchQuery)
@@ -1671,7 +1698,7 @@ fun PatchesSelectorScreen(
                         }
                     }
                 ) {
-                    val bundle = bundles[settledPageIndex]
+                    val bundle = bundles.getOrNull(settledPageIndex) ?: return@SearchBar
                     val suggestedVersion = suggestedVersionsByBundle[bundle.uid]?.get(viewModel.appPackageName)
                     val searchQuery = query
                     val regularPatches = bundle.compatible.searched(searchQuery)
@@ -1758,6 +1785,19 @@ fun PatchesSelectorScreen(
                 .padding(top = 16.dp)
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
+                if (bundles.isEmpty()) {
+                    if (patchSectionsState.value == null || isLoadingBundles) {
+                        CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                    } else {
+                        Text(
+                            text = stringResource(R.string.patch_selection_no_available_patches),
+                            modifier = Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                    }
+                    return@Box
+                }
+
                 Column(modifier = Modifier.fillMaxSize()) {
                     // Expressive tabs share the page color with the search bar above them.
                     val bundleTabContainerColor = if (LocalExpressiveDesign.current) {
@@ -1835,6 +1875,7 @@ fun PatchesSelectorScreen(
 
                     HorizontalPager(
                         state = pagerState,
+                        key = { index -> bundles[index].uid },
                         flingBehavior = pagerFlingBehavior,
                         userScrollEnabled = !disablePatchSelectionTabSwipe,
                         pageContent = { index ->
@@ -2423,7 +2464,8 @@ private fun PatchVersionsDialog(
     searchEngineHost: String,
     onDismiss: () -> Unit
 ) {
-    val scrollState = rememberScrollState()
+    val versionRows = remember(versions) { versions.chunked(2) }
+    val listState = rememberLazyListState()
     AlertDialog(
         onDismissRequest = onDismiss,
         confirmButton = {
@@ -2435,19 +2477,15 @@ private fun PatchVersionsDialog(
             CenteredDialogTitle(stringResource(R.string.patch_versions_dialog_title, patchName))
         },
         text = {
-            Column(
+            LazyColumnWithScrollbar(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                state = listState,
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 320.dp)
-                    .verticalScroll(scrollState)
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                reserveScrollbarSpace = listState.canScrollBackward || listState.canScrollForward
             ) {
                 suggestedVersion?.let { info ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center
-                    ) {
+                    item {
                         PatchVersionSearchChip(
                             label = info.label,
                             packageName = packageName,
@@ -2455,40 +2493,40 @@ private fun PatchVersionsDialog(
                             versionCodes = info.versionCodes,
                             searchEngineHost = searchEngineHost,
                             highlighted = true,
-                            experimental = info.experimental
+                            experimental = info.experimental,
+                            modifier = Modifier.padding(bottom = 8.dp)
                         )
                     }
                 }
-                if (versions.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.other_supported_versions_empty),
+                if (versionRows.isEmpty()) {
+                    item {
+                        Text(
+                            text = stringResource(R.string.other_supported_versions_empty),
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+                items(versionRows) { row ->
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        textAlign = TextAlign.Center
-                    )
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        versions.chunked(2).forEach { row ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                row.forEach { info ->
-                                    PatchVersionSearchChip(
-                                        label = info.label,
-                                        packageName = packageName,
-                                        version = info.version,
-                                        versionCodes = info.versionCodes,
-                                        searchEngineHost = searchEngineHost,
-                                        outlined = true,
-                                        experimental = info.experimental,
-                                        fullWidth = true,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                if (row.size == 1) {
-                                    Spacer(modifier = Modifier.weight(1f))
-                                }
-                            }
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        row.forEach { info ->
+                            PatchVersionSearchChip(
+                                label = info.label,
+                                packageName = packageName,
+                                version = info.version,
+                                versionCodes = info.versionCodes,
+                                searchEngineHost = searchEngineHost,
+                                outlined = true,
+                                experimental = info.experimental,
+                                fullWidth = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (row.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -2590,6 +2628,18 @@ private fun bundleTypeLabelRes(type: BundleSourceType?): Int = when (type) {
 
     BundleSourceType.Remote -> R.string.bundle_type_remote
     else -> R.string.bundle_type_local
+}
+
+internal fun orderPatchSelectionBundles(
+    bundles: List<PatchBundleInfo.Scoped>,
+    recommendedBundleUid: Int?
+): List<PatchBundleInfo.Scoped> = bundles.sortedBy { bundle ->
+    // The stable sort keeps the original order within each priority.
+    when {
+        bundle.compatible.isEmpty() -> 2
+        bundle.uid == recommendedBundleUid -> 0
+        else -> 1
+    }
 }
 
 @Composable
@@ -2710,9 +2760,9 @@ private fun PatchProfileBundleDialog(
                                         text = bundleDisplayNames[bundle.uid] ?: bundle.name,
                                         style = MaterialTheme.typography.bodyLarge
                                     )
-                                    bundle.version?.let { version ->
+                                    bundle.version?.takeIf { it.isNotBlank() }?.let { version ->
                                         Text(
-                                            text = version,
+                                            text = prefixedVersionLabel(version),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -2837,7 +2887,11 @@ private fun PatchProfileNameDialog(
                                 )?.let { version ->
                                     {
                                         Text(
-                                            text = version.ifBlank { stringResource(R.string.any_version) },
+                                            text = if (version.isBlank()) {
+                                                stringResource(R.string.any_version)
+                                            } else {
+                                                prefixedVersionLabel(version)
+                                            },
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                     }

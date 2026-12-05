@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -83,7 +84,16 @@ fun BundleListScreen(
     val prefs: PreferencesManager = koinInject()
     val bundlesLayout by prefs.bundlesTabLayout.getAsState()
     val normalizedQuery = searchQuery.trim().lowercase()
-    val filteredSources = sources?.let { currentSources ->
+    val previousQuery = remember { arrayOf(normalizedQuery) }
+    SideEffect {
+        if (previousQuery[0] != normalizedQuery) {
+            previousQuery[0] = normalizedQuery
+            listState.requestScrollToItem(0)
+            gridState.requestScrollToItem(0)
+        }
+    }
+    val filteredSources = remember(sources, normalizedQuery) {
+        val currentSources = sources ?: return@remember null
         if (normalizedQuery.isBlank()) {
             currentSources
         } else {

@@ -15,7 +15,7 @@ fun rebindImportedRuntimeSources(
             else candidate.repoUrl.repositoryKey() == desired.repoUrl.repositoryKey() &&
                 candidate.assetSelector == desired.assetSelector
         }
-        val entry = when {
+        when {
             existing == null || desired.catalogId != null -> desired.copy(id = existing?.id ?: desired.id)
             !desired.autoUpdate && !desired.latest && desired.versionKey != null &&
                 desired.versionKey != existing.versionKey -> {
@@ -35,7 +35,6 @@ fun rebindImportedRuntimeSources(
             }
             else -> desired.copy(id = existing.id)
         }
-        entry.withInternalSupportPolicy()
     }
     require(rebound.map { it.id }.distinct().size == rebound.size) { "Duplicate imported runtime source" }
     return rebound

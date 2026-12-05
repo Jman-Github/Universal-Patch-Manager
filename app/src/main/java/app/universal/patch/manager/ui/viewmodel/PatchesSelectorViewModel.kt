@@ -73,7 +73,8 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.flatMapLatest
@@ -100,9 +101,10 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
 
     val selectedApp = input.app
     private val packageName = selectedApp.packageName
-    val selectedAppInfo = flow {
+    private val resolvedSelectedAppInfo = flow {
         emit(resolveSelectedAppInfo())
-    }.stateIn(
+    }.shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
+    val selectedAppInfo = resolvedSelectedAppInfo.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
         initialValue = null
@@ -118,7 +120,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
     val appPackageName: String
         get() = packageName
     val currentAppVersion: String?
-        get() = appVersion
+        get() = selectedApkVersion(selectedAppInfo.value) ?: appVersion
     private val installerType = installerTypeFor(input.useMount)
     private val patchAvailabilityEnabled = prefs.patchAvailabilityEnabled.getBlocking()
     private val removeGmsCoreForMount = input.useMount &&
@@ -136,7 +138,8 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
     private val suggestedVersionSafeguardEnabled = prefs.suggestedVersionSafeguard.getBlocking()
     private val allowUniversalPatchesFlow = prefs.disableUniversalPatchCheck.flow
     private val scopedBundlesFlow =
-        combine(appVersionState, selectedAppInfo) { version, info ->
+        combine(appVersionState, resolvedSelectedAppInfo) { versionHint, info ->
+            val version = selectedApkVersion(info) ?: versionHint
             val resolvedVersionCode =
                 info?.takeIf { it.versionName == version }?.let(pm::getVersionCode)
             val knownVersionCode =
@@ -150,9 +153,20 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
             }
         }
 
-    // Publish the leading section with the same bundle snapshot used by selection actions.
+    val isLoadingBundles = patchBundleRepository.reloadInProgress
+
     val patchSectionsFlow = scopedBundlesFlow
-        .mapLatest { bundles -> bundles to loadNewPatchNames(bundles) }
+        .distinctUntilChanged()
+        .combine(prefs.patchSelectionShowNewPatches.flow) { bundles, showNew -> bundles to showNew }
+        .transformLatest { (bundles, showNew) ->
+            // Patch rows can be shown before looking up the optional "New patches" section.
+            emit(bundles to emptyMap<Int, Set<String>>())
+            if (showNew) {
+                val newPatchNames = loadNewPatchNames(bundles)
+                if (newPatchNames.isNotEmpty()) emit(bundles to newPatchNames)
+            }
+        }
+        .flowOn(Dispatchers.Default)
         .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
     val bundlesFlow = patchSectionsFlow.map { it.first }.distinctUntilChanged()
     private val currentBundles: List<PatchBundleInfo.Scoped>
@@ -873,7 +887,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
             return existingProfileVersion
         }
 
-        val existing = appVersion?.takeUnless { it.isBlank() }
+        val existing = currentAppVersion?.takeUnless { it.isBlank() }
         if (existing != null) return existing
 
         downloadedAppRepository.getLatest(packageName)?.version?.takeUnless { it.isNullOrBlank() }?.let {
@@ -1095,6 +1109,13 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
         else -> value.toString()
     }
 
+    private fun selectedApkVersion(info: PackageInfo?): String? = when (selectedApp) {
+        is SelectedApp.Installed, is SelectedApp.Local ->
+            info?.versionName?.takeIf { it.isNotBlank() }
+                ?: selectedApp.version?.takeIf { it.isNotBlank() }
+        else -> null
+    }
+
     private fun setAppVersion(value: String?) {
         val normalized = value?.takeUnless { it.isBlank() }
         if (normalized == appVersion) return
@@ -1146,6 +1167,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
         bundles: List<PatchBundleInfo.Scoped>
     ): Map<Int, Set<String>> = withContext(Dispatchers.Default) {
         bundles.mapNotNull { bundle ->
+            if (bundle.patches.isEmpty()) return@mapNotNull null
             val seenPatchNames = patchSelectionRepository.getSeenPatches(packageName, bundle.uid)
                 ?: return@mapNotNull null
             val currentPatchNames = bundle.patches.map(PatchInfo::name).toSet()

@@ -11,11 +11,13 @@ import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import app.universal.patch.manager.worker.AutoBackupFrequency
 import app.universal.patch.manager.worker.AutoBackupItem
+import app.universal.patch.manager.worker.AutoBackupRetention
 import app.universal.patch.manager.worker.AutoBackupWorker
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.text.format.DateUtils
 import android.os.Build
+import android.os.Environment
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,7 +32,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -59,6 +63,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -76,8 +81,10 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -152,6 +159,7 @@ fun ImportExportSettingsScreen(
         }
     }
     val autoBackupFolder = remember(autoBackupRevision) { AutoBackupWorker.folder(context) }
+    val autoBackupRetention = remember(autoBackupRevision) { AutoBackupWorker.retention(context) }
     val autoBackupFolderAccess = remember(autoBackupRevision) { AutoBackupWorker.hasFolderAccess(context) }
     val autoBackupSuggestedFolder = remember(autoBackupRevision) { AutoBackupWorker.suggestedFolder(context) }
     val autoBackupSchedule = remember(autoBackupRevision) {
@@ -160,6 +168,7 @@ fun ImportExportSettingsScreen(
         }
     }
     var autoBackupFrequencyItem by rememberSaveable { mutableStateOf<AutoBackupItem?>(null) }
+    var autoBackupRetentionOpen by rememberSaveable { mutableStateOf(false) }
     var autoBackupPathPickerOpen by rememberSaveable { mutableStateOf(false) }
     val autoBackupFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { folder ->
         if (folder != null) {
@@ -226,6 +235,9 @@ fun ImportExportSettingsScreen(
     val coroutineScope = rememberCoroutineScope()
     var selectorDialog by rememberSaveable { mutableStateOf<(@Composable () -> Unit)?>(null) }
     val fs: Filesystem = koinInject()
+    val autoBackupFolderPath = remember(fs, autoBackupFolder, autoBackupSuggestedFolder, autoBackupRevision) {
+        (autoBackupFolder ?: autoBackupSuggestedFolder)?.let(fs::autoBackupFolderLabel)
+    }
     val storageRoots = remember { fs.storageRoots() }
     val (permissionContract, permissionName) = remember { fs.permissionContract() }
     var pendingImportPicker by rememberSaveable { mutableStateOf<ImportPicker?>(null) }
@@ -454,11 +466,15 @@ fun ImportExportSettingsScreen(
         }
     }
     val resolveExportFileName = { target: ExportPicker ->
-        defaultExportFileName(
-            picker = target,
-            selectionAction = vm.selectionAction,
-            selectedBundleDisplayTitle = vm.selectedBundle?.displayTitle
-        )
+        if (target == ExportPicker.Keystore && vm.keystoreDiagnostics?.type == "PKCS12") {
+            "upm_keystore.p12"
+        } else {
+            defaultExportFileName(
+                picker = target,
+                selectionAction = vm.selectionAction,
+                selectedBundleDisplayTitle = vm.selectedBundle?.displayTitle
+            )
+        }
     }
     val openExportPicker: (ExportPicker) -> Unit = open@{ target ->
         if (filePickerBusy()) return@open
@@ -717,6 +733,16 @@ fun ImportExportSettingsScreen(
         )
     }
 
+    if (autoBackupRetentionOpen) {
+        AutoBackupRetentionDialog(
+            current = autoBackupRetention,
+            onDismiss = { autoBackupRetentionOpen = false },
+            onConfirm = {
+                AutoBackupWorker.setRetention(context, it)
+                autoBackupRetentionOpen = false
+            }
+        )
+    }
     autoBackupFrequencyItem?.let { item ->
         AutoBackupFrequencyDialog(
             item = item,
@@ -883,7 +909,7 @@ fun ImportExportSettingsScreen(
                     ExportPicker.PatchSelection -> ::isJsonFile
                 }
                 val fileTypeLabel = when (picker) {
-                    ExportPicker.Keystore -> ".keystore"
+                    ExportPicker.Keystore -> ".${resolveExportFileName(picker).substringAfterLast('.')}"
                     ExportPicker.AppEntries -> ".zip"
                     ExportPicker.PatchBundles,
                     ExportPicker.PatchProfiles,
@@ -1354,14 +1380,33 @@ fun ImportExportSettingsScreen(
                         modifier = highlightModifier,
                         headlineContent = stringResource(R.string.auto_backup_folder),
                         supportingContent = when {
-                            autoBackupFolder == null -> autoBackupSuggestedFolder
-                                ?.let { stringResource(R.string.auto_backup_folder_suggested, autoBackupFolderLabel(it)) }
-                                ?: stringResource(R.string.auto_backup_folder_not_set)
-                            !autoBackupFolderAccess ->
-                                stringResource(R.string.auto_backup_folder_lost, autoBackupFolderLabel(autoBackupFolder))
-                            else -> stringResource(R.string.auto_backup_folder_current, autoBackupFolderLabel(autoBackupFolder))
+                            autoBackupFolderPath == null -> stringResource(R.string.auto_backup_folder_not_set)
+                            autoBackupFolder == null -> stringResource(R.string.auto_backup_folder_suggested, autoBackupFolderPath)
+                            !autoBackupFolderAccess -> stringResource(R.string.auto_backup_folder_lost, autoBackupFolderPath)
+                            else -> stringResource(R.string.auto_backup_folder_current, autoBackupFolderPath)
                         },
                         onClick = ::chooseAutoBackupFolder
+                    )
+                }
+                ExpressiveSettingsDivider()
+                SettingsSearchHighlight(
+                    targetKey = R.string.auto_backup_retention,
+                    activeKey = highlightTarget,
+                    onHighlightComplete = { highlightTarget = null }
+                ) { highlightModifier ->
+                    ExpressiveSettingsItem(
+                        modifier = highlightModifier,
+                        headlineContent = stringResource(R.string.auto_backup_retention),
+                        supportingContent = if (autoBackupRetention.replaceExisting) {
+                            stringResource(R.string.auto_backup_keep_latest)
+                        } else {
+                            pluralStringResource(
+                                R.plurals.auto_backup_retention_count,
+                                autoBackupRetention.copiesToKeep,
+                                autoBackupRetention.copiesToKeep
+                            )
+                        },
+                        onClick = { autoBackupRetentionOpen = true }
                     )
                 }
                 AutoBackupItem.entries.forEach { item ->
@@ -1616,11 +1661,94 @@ private fun autoBackupPickerStart(tree: String): Uri {
         .getOrDefault(uri)
 }
 
-/** The backup folder as it reads to people: a path as it is, a tree URI such as primary:Documents/UPM as Documents/UPM. */
-private fun autoBackupFolderLabel(tree: String): String {
-    if (!AutoBackupWorker.isTree(tree)) return tree
-    val documentId = runCatching { DocumentsContract.getTreeDocumentId(Uri.parse(tree)) }.getOrNull() ?: return tree
-    return documentId.substringAfter(':').ifBlank { documentId }
+/** The local path to display for a backup folder, or its full URI for providers without a local path. */
+private fun Filesystem.autoBackupFolderLabel(folder: String): String {
+    if (!AutoBackupWorker.isTree(folder)) return folder
+    val tree = Uri.parse(folder)
+    val documentId = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull() ?: return folder
+    if (tree.authority == "com.android.providers.downloads.documents") {
+        return when {
+            documentId == "downloads" -> externalFilesDir().resolve(Environment.DIRECTORY_DOWNLOADS).toString()
+            documentId.startsWith("raw:/") -> documentId.removePrefix("raw:")
+            else -> folder
+        }
+    }
+    if (tree.authority != "com.android.externalstorage.documents" || ':' !in documentId) return folder
+    val volumeId = documentId.substringBefore(':')
+    val root = when (volumeId) {
+        "primary" -> externalFilesDir()
+        "home" -> externalFilesDir().resolve(Environment.DIRECTORY_DOCUMENTS)
+        else -> storageVolumePath(volumeId) ?: return folder
+    }
+    return runCatching { root.resolve(documentId.substringAfter(':').trimStart('/')).toString() }.getOrDefault(folder)
+}
+
+@Composable
+private fun AutoBackupRetentionDialog(
+    current: AutoBackupRetention,
+    onDismiss: () -> Unit,
+    onConfirm: (AutoBackupRetention) -> Unit
+) {
+    var replaceExisting by rememberSaveable(current) { mutableStateOf(current.replaceExisting) }
+    var countInput by rememberSaveable(current) { mutableStateOf(current.copiesToKeep.toString()) }
+    val copiesToKeep = countInput.toIntOrNull()?.takeIf { it > 0 }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.auto_backup_retention)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = replaceExisting,
+                            role = Role.Switch,
+                            onValueChange = { replaceExisting = it }
+                        ),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        stringResource(R.string.auto_backup_replace_existing),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(checked = replaceExisting, onCheckedChange = null)
+                }
+                if (replaceExisting) {
+                    Text(stringResource(R.string.auto_backup_keep_latest))
+                } else {
+                    OutlinedTextField(
+                        value = countInput,
+                        onValueChange = { countInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.auto_backup_copies_to_keep)) },
+                        supportingText = {
+                            Text(stringResource(
+                                if (copiesToKeep == null && countInput.isNotEmpty()) R.string.auto_backup_invalid_count
+                                else R.string.auto_backup_count_description
+                            ))
+                        },
+                        isError = copiesToKeep == null && countInput.isNotEmpty(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true
+                    )
+                }
+                Text(stringResource(R.string.auto_backup_retention_description))
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = replaceExisting || copiesToKeep != null,
+                onClick = {
+                    onConfirm(AutoBackupRetention(replaceExisting, copiesToKeep ?: current.copiesToKeep))
+                }
+            ) { Text(stringResource(R.string.apply)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+        }
+    )
 }
 
 @Composable
@@ -2231,8 +2359,7 @@ private enum class ImportPicker {
 
 private fun documentMimeForImportPicker(picker: ImportPicker): String =
     when (picker) {
-        ImportPicker.Keystore -> "application/octet-stream"
-        ImportPicker.AppEntries -> "*/*"
+        ImportPicker.Keystore, ImportPicker.AppEntries -> "*/*"
         ImportPicker.PatchBundles,
         ImportPicker.PatchProfiles,
         ImportPicker.ManagerSettings,

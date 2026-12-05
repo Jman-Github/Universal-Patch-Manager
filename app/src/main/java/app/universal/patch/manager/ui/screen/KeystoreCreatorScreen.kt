@@ -47,7 +47,6 @@ import app.universal.patch.manager.domain.manager.KeystoreManager
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.ui.component.AppScaffold
 import app.universal.patch.manager.ui.component.AppTopBar
-import app.universal.patch.manager.ui.component.ExportSavedApkFileNameDialog
 import app.universal.patch.manager.ui.component.PasswordField
 import app.universal.patch.manager.ui.component.haptics.HapticExtendedFloatingActionButton
 import app.universal.patch.manager.ui.component.patches.PathSelectorDialog
@@ -79,8 +78,8 @@ fun KeystoreCreatorScreen(onBackClick: () -> Unit) {
     var alias by rememberSaveable { mutableStateOf("") }
     var storePassword by rememberSaveable { mutableStateOf("") }
     var keyPassword by rememberSaveable { mutableStateOf("") }
-    var algorithm by rememberSaveable { mutableStateOf(SigningKeyAlgorithm.RSA) }
-    var format by rememberSaveable { mutableStateOf(KeystoreManager.KeystoreFormat.BKS) }
+    var algorithm by rememberSaveable { mutableStateOf(SigningKeyAlgorithm.ECDSA_P256) }
+    var format by rememberSaveable { mutableStateOf(KeystoreManager.KeystoreFormat.PKCS12) }
 
     var creating by rememberSaveable { mutableStateOf(false) }
     var createdKeystore by remember { mutableStateOf<KeystoreManager.KeystoreBinary?>(null) }
@@ -92,7 +91,7 @@ fun KeystoreCreatorScreen(onBackClick: () -> Unit) {
 
     fun defaultOutputName(): String {
         val name = sanitizeFileName(alias.ifBlank { "manager-keystore" })
-        return "$name.${format.extension}"
+        return "$name.${(createdKeystore?.format ?: format).extension}"
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(permissionContract) { granted ->
@@ -158,18 +157,18 @@ fun KeystoreCreatorScreen(onBackClick: () -> Unit) {
     }
 
     outputDialogState?.let { state ->
-        ExportSavedApkFileNameDialog(
+        KeystoreExportFileNameDialog(
+            directory = state.directory,
             initialName = state.fileName,
             onDismiss = { outputDialogState = null },
-            onConfirm = { enteredName ->
-                val bytes = createdKeystore?.bytes ?: return@ExportSavedApkFileNameDialog
-                val finalName = enteredName.trim().ifBlank { state.fileName }
+            onSave = { target, replaceExisting ->
+                val bytes = createdKeystore?.bytes ?: return@KeystoreExportFileNameDialog
                 outputDialogState = null
                 showOutputPicker = false
                 scope.launch {
                     runCatching {
                         withContext(Dispatchers.IO) {
-                            Files.write(state.directory.resolve(finalName), bytes)
+                            writeKeystoreExportFile(target, bytes, replaceExisting)
                         }
                     }.onSuccess {
                         context.toast(context.getString(R.string.tools_keystore_creator_saved))
@@ -257,13 +256,15 @@ fun KeystoreCreatorScreen(onBackClick: () -> Unit) {
                     label = { Text(stringResource(R.string.import_keystore_dialog_password_field)) }
                 )
             }
-            item {
-                PasswordField(
-                    modifier = Modifier.fillMaxWidth(),
-                    value = keyPassword,
-                    onValueChange = { if (!creating) { keyPassword = it; createdKeystore = null } },
-                    label = { Text(stringResource(R.string.import_keystore_dialog_key_password_field)) }
-                )
+            if (format != KeystoreManager.KeystoreFormat.PKCS12) {
+                item {
+                    PasswordField(
+                        modifier = Modifier.fillMaxWidth(),
+                        value = keyPassword,
+                        onValueChange = { if (!creating) { keyPassword = it; createdKeystore = null } },
+                        label = { Text(stringResource(R.string.import_keystore_dialog_key_password_field)) }
+                    )
+                }
             }
             item {
                 Text(stringResource(R.string.tools_keystore_creator_algorithm), style = MaterialTheme.typography.titleSmall)
@@ -323,7 +324,7 @@ fun KeystoreCreatorScreen(onBackClick: () -> Unit) {
                             creating = false
                         }
                     },
-                    enabled = !creating && alias.isNotBlank() && storePassword.isNotBlank(),
+                    enabled = !creating && alias.isNotBlank() && storePassword.isNotEmpty(),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     if (creating) {

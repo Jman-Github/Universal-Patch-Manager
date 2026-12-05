@@ -191,7 +191,6 @@ class PatcherProgressTrackerTest {
         ),
         stepSubSteps = mutableMapOf(),
         isMorpheSelection = { false },
-        morpheBytecodeMode = { null }
     )
 
     @Test fun dependencyExecutionOrderKeepsTheActivePatchAfterCompletedPatches() {
@@ -254,7 +253,6 @@ class PatcherProgressTrackerTest {
         ),
         stepSubSteps = mutableMapOf(),
         isMorpheSelection = { false },
-        morpheBytecodeMode = { null },
         dispatch = dispatch
     )
 
@@ -369,7 +367,6 @@ class PatcherProgressTrackerTest {
             ),
             stepSubSteps = mutableMapOf(),
             isMorpheSelection = { false },
-            morpheBytecodeMode = { null }
         )
         tracker.processProgressEventLocked(ProgressEvent.Completed(StepId.DownloadAPK))
         assertEquals(State.RUNNING, tracker.steps.single { it.id == StepId.LoadPatches }.state)
@@ -394,7 +391,6 @@ class PatcherProgressTrackerTest {
             ),
             stepSubSteps = mutableMapOf(),
             isMorpheSelection = { false },
-            morpheBytecodeMode = { null }
         )
         tracker.processProgressEventLocked(ProgressEvent.Completed(StepId.DownloadAPK))
         assertEquals(State.RUNNING, tracker.steps.single { it.id == StepId.PrepareSplitApk }.state)

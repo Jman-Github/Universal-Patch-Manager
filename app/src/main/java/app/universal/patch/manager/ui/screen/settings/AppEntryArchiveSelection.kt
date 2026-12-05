@@ -37,6 +37,7 @@ import app.universal.patch.manager.R
 import app.universal.patch.manager.ui.component.AppIcon
 import app.universal.patch.manager.ui.component.LazyColumnWithScrollbar
 import app.universal.patch.manager.ui.component.ScrollableBottomSheet
+import app.universal.patch.manager.ui.component.prefixedVersionLabel
 import app.universal.patch.manager.ui.component.haptics.HapticCheckbox
 
 internal data class AppEntryChoice(
@@ -163,7 +164,7 @@ internal fun AppEntryArchiveSelection(
                                 )
                                 if (entry.version.isNotBlank()) {
                                     Text(
-                                        entry.version,
+                                        prefixedVersionLabel(entry.version),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

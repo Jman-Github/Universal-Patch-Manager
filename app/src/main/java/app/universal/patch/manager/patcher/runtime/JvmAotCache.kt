@@ -10,9 +10,9 @@ import java.io.File
 import java.security.MessageDigest
 
 /** Rebuildable, bounded cache, separate from the installed runtime and host. */
-internal class JvmAotCache(directory: File, home: File, host: File) {
+internal class JvmAotCache(directory: File, home: File, host: File, heapLimitMb: Int) {
     private val key = MessageDigest.getInstance("SHA-256")
-        .digest((home.absolutePath + "\n" + host.absolutePath).toByteArray())
+        .digest((home.absolutePath + "\n" + host.absolutePath + "\n" + heapLimitMb).toByteArray())
         .joinToString("") { "%02x".format(it.toInt() and 255) }
     val directory = directory.resolve(key)
     val cache = this.directory.resolve("host.aot")

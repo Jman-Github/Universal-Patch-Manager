@@ -6,7 +6,10 @@ import android.content.Context
 import app.universal.patch.manager.patcher.ProgressEvent
 import app.universal.patch.manager.patcher.RemoteError
 import app.universal.patch.manager.patcher.StepId
+import app.universal.patch.manager.patcher.patch.BundleMetadata
+import app.universal.patch.manager.patcher.patch.PatchBundleType
 import app.universal.patch.manager.patcher.patch.PatchInfo
+import app.universal.patch.manager.patcher.patch.bundleMetadataEntries
 import app.universal.patch.manager.patcher.logger.LogLevel
 import app.universal.patch.manager.patcher.logger.Logger
 import app.universal.patch.manager.patcher.runtime.reseam.ReseamRuntimeAssets
@@ -71,10 +74,37 @@ object ReseamRuntimeBridge {
         (method.invokeReseamRuntime() as? String)?.trim()?.takeIf { it.isNotEmpty() }
     }
 
-    fun loadBundleName(bundlePath: String): String? = reseamRuntimeCall {
-        (ensureEntryClass().getMethod("loadBundleName", String::class.java)
-            .invokeReseamRuntime(bundlePath) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    internal fun loadCatalogMetadata(bundlePath: String): BundleMetadata = reseamRuntimeCall {
+        val entry = ensureEntryClass()
+        val catalogMethod = try {
+            entry.getMethod("loadCatalogMetadataForBundle", String::class.java)
+        } catch (_: NoSuchMethodException) {
+            null
+        }
+        if (catalogMethod != null) {
+            val catalog = catalogMethod.invokeReseamRuntime(bundlePath) as Map<*, *>
+            return@reseamRuntimeCall BundleMetadata(
+                PatchBundleType.RESEAM,
+                bundleMetadataEntries(catalog["patches"]),
+                catalogName(catalog["name"])
+            )
+        }
+
+        // Existing plugin releases expose the two reads separately.
+        val patches = entry.getMethod(LOAD_METADATA_FOR_BUNDLE_METHOD, String::class.java)
+            .invokeReseamRuntime(bundlePath)
+        val name = try {
+            entry.getMethod("loadBundleName", String::class.java).invokeReseamRuntime(bundlePath)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+        BundleMetadata(PatchBundleType.RESEAM, bundleMetadataEntries(patches), catalogName(name))
     }
+
+    private fun catalogName(value: Any?): String? =
+        (value as? String)?.trim()?.takeIf { it.isNotEmpty() }
 
     fun loadMetadata(bundlePath: String): List<PatchInfo> = reseamRuntimeCall {
         val method = ensureLoadMetadataForBundleMethod()

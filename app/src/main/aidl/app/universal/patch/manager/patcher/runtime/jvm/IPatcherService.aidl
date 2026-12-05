@@ -17,4 +17,7 @@ interface IPatcherService {
 
     // Starts the run and returns the PID of the process doing the patching.
     int run(String requestFile, in ParcelFileDescriptor events);
+
+    // Release foreground priority once patching is done, even if the JVM is still recording AOT data.
+    oneway void finishForegroundWork();
 }

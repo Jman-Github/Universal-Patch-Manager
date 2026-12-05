@@ -34,7 +34,8 @@ fun RuntimePluginIcon(
     previewUrl: String?,
     modifier: Modifier = Modifier,
     cacheKey: String? = null,
-    @DrawableRes previewResource: Int? = null
+    @DrawableRes previewResource: Int? = null,
+    @DrawableRes fallbackResource: Int? = null
 ) {
     if (previewResource != null) {
         val context = LocalContext.current
@@ -62,7 +63,17 @@ fun RuntimePluginIcon(
             value = withContext(Dispatchers.IO) { apk?.let { runCatching { pm.getPackageInfo(it) }.getOrNull() } }
         }
     }
-    if (packageInfo != null) {
+    if (fallbackResource != null && (packageInfo?.applicationInfo?.icon ?: 0) == 0) {
+        val context = LocalContext.current
+        val drawable = remember(context, fallbackResource) {
+            AppCompatResources.getDrawable(context, fallbackResource)
+        }
+        Image(
+            painter = rememberDrawablePainter(drawable),
+            contentDescription = null,
+            modifier = modifier
+        )
+    } else if (packageInfo != null) {
         AppIcon(packageInfo, null, modifier, cacheKey = iconKey, packageName = null)
     } else {
         val fallback = rememberVectorPainter(Icons.Default.Android)
