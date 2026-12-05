@@ -4,6 +4,28 @@ Release notes are generated automatically from Conventional Commits.
 
 Historical manually maintained release notes remain in `api/CHANGELOG.md` and `api/DEV-CHANGELOG.md`.
 
+# [2.2.0-dev.3](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.2.0-dev.2...v2.2.0-dev.3) (2026-12-05)
+
+
+### Bug Fixes
+
+* **installer:** keep staged APKs through cleanup ([3d8d1b5](https://github.com/Jman-Github/Universal-Patch-Manager/commit/3d8d1b5c0987bafb658fb1f7e762451b6ee7151c))
+* **keystore:** make PKCS12 compatible with Reseam ([40cd095](https://github.com/Jman-Github/Universal-Patch-Manager/commit/40cd0958b13f178b84de8c0705b58009ff75dafc))
+* **manager:** honor selected app icons in toasts and notifications ([2fc6a3c](https://github.com/Jman-Github/Universal-Patch-Manager/commit/2fc6a3c96e47007887cfc74e2b6d1c91b4db6ff4))
+* **manager:** improve bundle loading and release parsing ([44d3095](https://github.com/Jman-Github/Universal-Patch-Manager/commit/44d30955de956c69f6fbf5e5bbbfbe5f4ad4e6ef))
+* **patcher:** keep patch workers in the foreground ([5fbccc5](https://github.com/Jman-Github/Universal-Patch-Manager/commit/5fbccc507f5c1d1db9ee475a396f8604bb55e52f)), closes [#914](https://github.com/Jman-Github/Universal-Patch-Manager/issues/914)
+
+
+### Features
+
+* **manager:** add a scrollbar to supported patch versions ([02b56c0](https://github.com/Jman-Github/Universal-Patch-Manager/commit/02b56c0a65163b928f4cc08ec4c8217f83a1944a)), closes [#909](https://github.com/Jman-Github/Universal-Patch-Manager/issues/909)
+* **runtimes:** add Shared Support update controls ([8e5e6fe](https://github.com/Jman-Github/Universal-Patch-Manager/commit/8e5e6fe7b1bf94e9e34a755746f3c933428df341))
+
+
+### Performance Improvements
+
+* **manager:** speed up cold-start bundle loading ([fc9b10b](https://github.com/Jman-Github/Universal-Patch-Manager/commit/fc9b10b5fe74fd87d8d7ef616b6d20708109ac7a))
+
 # [2.2.0-dev.2](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.2.0-dev.1...v2.2.0-dev.2) (2026-12-03)
 
 
