@@ -420,7 +420,6 @@ fun DashboardScreen(
     EventEffect(flow = vm.openSplitMergeScreenFlow) {
         onMergeSplitClick()
     }
-    val storageSuggestedVersions by storageVm.suggestedAppVersions.collectAsStateWithLifecycle(emptyMap())
     val androidContext = LocalContext.current
     val composableScope = rememberCoroutineScope()
     var showBundleOrderDialog by rememberSaveable { mutableStateOf(false) }
@@ -1658,7 +1657,7 @@ fun DashboardScreen(
         NonSuggestedVersionDialog(
             suggestedVersion = storageVm.nonSuggestedVersionDialogSuggestedVersion
                 ?.takeUnless { it.isBlank() }
-                ?: storageSuggestedVersions[local.packageName].orEmpty().ifBlank { local.version },
+                ?: local.version,
             suggestedVersionCodes = storageVm.nonSuggestedVersionDialogSuggestedVersionCodes,
             requiresUniversalPatchesEnabled = storageVm.nonSuggestedVersionDialogRequiresUniversalEnabled,
             onDismiss = storageVm::dismissNonSuggestedVersionDialog

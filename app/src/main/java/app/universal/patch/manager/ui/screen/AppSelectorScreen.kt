@@ -233,7 +233,6 @@ fun AppSelectorScreen(
         )
     }
 
-    val suggestedVersions by vm.suggestedAppVersions.collectAsStateWithLifecycle(emptyMap())
     val bundleSuggestionsByApp by vm.bundleSuggestionsByApp.collectAsStateWithLifecycle(emptyMap())
 
     var filterText by rememberSaveable { mutableStateOf("") }
@@ -332,7 +331,7 @@ fun AppSelectorScreen(
         NonSuggestedVersionDialog(
             suggestedVersion = vm.nonSuggestedVersionDialogSuggestedVersion
                 ?.takeUnless { it.isBlank() }
-                ?: suggestedVersions[local.packageName].orEmpty().ifBlank { local.version },
+                ?: local.version,
             suggestedVersionCodes = vm.nonSuggestedVersionDialogSuggestedVersionCodes,
             requiresUniversalPatchesEnabled = vm.nonSuggestedVersionDialogRequiresUniversalEnabled,
             onDismiss = vm::dismissNonSuggestedVersionDialog

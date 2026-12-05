@@ -3,6 +3,7 @@ package app.universal.patch.manager.domain.repository
 import app.universal.patch.manager.patcher.patch.BundleMetadata
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo
 import app.universal.patch.manager.patcher.patch.PatchBundleType
+import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -107,6 +108,29 @@ class BundleMetadataCacheTest {
 
         assertNull(PatchableAppCache.read(dir, stamp, 1, "Bundle", true))
         assertNull(BundleMetadataCache.read(dir, key))
+    }
+
+    @Test fun previewRetainsMorpheBuildsAndReadsOlderSnapshots() {
+        val dir = temp.newFolder()
+        val stamp = BundleFileStamp(100L, 200L)
+        val tv = metadata.patches.single()
+        val phone = tv.copy(
+            name = "Phone patch",
+            compatiblePackages = persistentListOf(tv.compatiblePackages!!.single().copy(formFactor = "MOBILE"))
+        )
+        val info = PatchBundleInfo.Global("Bundle", null, 1, PatchBundleType.MORPHE, true, listOf(tv, phone))
+        PatchableAppCache.write(dir, stamp, info)
+
+        fun readPreview() = checkNotNull(PatchableAppCache.read(dir, stamp, 1, "Bundle", true))
+        val preview = readPreview()
+        assertEquals(setOf("example.app"), preview.splitBuildPackages)
+        assertEquals(listOf(tv.name), preview.forPackage("example.app", "1.0", apkFormFactor = "TV").patches.map { it.name })
+
+        val file = dir.resolve("patchable-apps.json")
+        file.writeText(file.readText().replace(Regex(",\"formFactor\":\"(?:TV|MOBILE)\""), ""))
+        assertTrue(readPreview().splitBuildPackages.isEmpty())
+        PatchableAppCache.write(dir, stamp, info)
+        assertEquals(setOf("example.app"), readPreview().splitBuildPackages)
     }
 
     @Test fun previewRejectsAnOldStampAndDoesNotRewriteUnchangedData() {

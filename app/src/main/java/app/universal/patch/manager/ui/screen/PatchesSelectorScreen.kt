@@ -197,6 +197,8 @@ import app.universal.patch.manager.util.consumeHorizontalScroll
 import app.universal.patch.manager.util.PatchSelection
 import app.universal.patch.manager.util.isScrollingUp
 import app.universal.patch.manager.util.openUrl
+import app.universal.patch.manager.util.apkBuildLabel
+import app.universal.patch.manager.util.noPatchesForBuild
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.withHapticFeedback
 import kotlinx.coroutines.flow.collectLatest
@@ -1163,12 +1165,13 @@ fun PatchesSelectorScreen(
     }
 
     fun LazyListScope.patchSections(
-        uid: Int,
+        bundle: PatchBundleInfo.Scoped,
         regularPatches: List<PatchInfo>,
         incompatiblePatches: List<PatchInfo>,
         universalPatches: List<PatchInfo>,
         suggestedVersion: String?
     ) {
+        val uid = bundle.uid
         fun List<PatchInfo>.withSettingsFilter() = when (resolvedSortSettingsMode) {
             PatchSortSettingsMode.HasSettings -> filter { !it.options.isNullOrEmpty() }
             PatchSortSettingsMode.NoSettings -> filter { it.options.isNullOrEmpty() }
@@ -1182,22 +1185,33 @@ fun PatchesSelectorScreen(
             emptyList()
         }
         if (regular.isEmpty() && universal.isEmpty() && incompatible.isEmpty()) {
-            val message = if (regularPatches.isEmpty() && incompatiblePatches.isEmpty() && universalPatches.isEmpty() &&
-                query.isBlank()
-            ) {
-                R.string.patch_selection_no_available_patches
+            val message = if (bundle.patches.isEmpty() && query.isBlank()) {
+                val missingBuild = bundle.formFactor.takeIf { bundle.otherBuildPatches.isNotEmpty() }
+                context.noPatchesForBuild(missingBuild)
+                    ?: context.getString(R.string.patch_selection_no_available_patches)
             } else {
-                R.string.search_no_results
+                context.getString(R.string.search_no_results)
             }
             item(key = "empty:$uid") {
                 Box(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(stringResource(message), style = MaterialTheme.typography.bodyLarge)
+                    Text(message, style = MaterialTheme.typography.bodyLarge)
                 }
             }
             return
+        }
+        if (query.isBlank()) {
+            context.apkBuildLabel(bundle.formFactor)?.let { label ->
+                item(key = "build:$uid") {
+                    Text(
+                        text = stringResource(R.string.patch_selection_patches_for_build, label),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
         val compatible = regular + universal
         val newNames = if (viewModel.showNewPatchesSection) newPatchNamesByBundle[uid].orEmpty() else emptySet()
@@ -1498,7 +1512,7 @@ fun PatchesSelectorScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 patchSections(
-                    uid = bundle.uid,
+                    bundle = bundle,
                     regularPatches = regularPatches,
                     incompatiblePatches = incompatiblePatches,
                     universalPatches = universalPatches,
@@ -1711,7 +1725,7 @@ fun PatchesSelectorScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         patchSections(
-                            uid = bundle.uid,
+                            bundle = bundle,
                             regularPatches = regularPatches,
                             incompatiblePatches = incompatiblePatches,
                             universalPatches = universalPatches,
@@ -1900,7 +1914,7 @@ fun PatchesSelectorScreen(
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                             patchSections(
-                                uid = bundle.uid,
+                                bundle = bundle,
                                 regularPatches = regularPatches,
                                 incompatiblePatches = incompatiblePatches,
                                 universalPatches = universalPatches,

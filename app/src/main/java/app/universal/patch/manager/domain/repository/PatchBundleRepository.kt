@@ -1,6 +1,6 @@
 package app.universal.patch.manager.domain.repository
 
-import app.universal.patch.manager.util.selectSuggestedPatchVersion
+import app.universal.patch.manager.patcher.patch.suggestedMorpheVersions
 
 import android.app.Application
 import android.content.Context
@@ -62,6 +62,7 @@ import app.universal.patch.manager.patcher.runtime.PatcherRuntimePluginRegistry
 import app.universal.patch.manager.patcher.patch.PatchBundle
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo
 import app.universal.patch.manager.patcher.patch.PatchBundleType
+import app.universal.patch.manager.patcher.patch.missingBuild
 import app.universal.patch.manager.patcher.patch.ReseamBundleFormat
 import app.universal.patch.manager.patcher.reseam.ReseamRuntimeBridge
 import app.universal.patch.manager.patcher.runtime.reseam.ReseamRuntimeAssets
@@ -269,11 +270,9 @@ class PatchBundleRepository(
         versionCode: Long? = null,
         selectedApp: SelectedApp? = null
     ) = enabledBundlesInfoFlow.map { bundles ->
-        val factors = if (selectedApp == null) emptySet() else bundles.values.asSequence()
-            .filter { it.bundleType == PatchBundleType.MORPHE }
-            .flatMap { it.patches }.flatMap { it.compatiblePackages.orEmpty() }
-            .filter { it.packageName == packageName }.mapNotNull { it.formFactor }.toSet()
-        val factor = if (factors.size < 2) null else withContext(Dispatchers.IO) {
+        val factor = if (selectedApp == null || bundles.values.none { it.splitsBuildsOf(packageName) }) {
+            null
+        } else withContext(Dispatchers.IO) {
             val apk = when (selectedApp) {
                 is SelectedApp.Local -> selectedApp.file
                 is SelectedApp.Installed -> runCatching {
@@ -296,39 +295,35 @@ class PatchBundleRepository(
 
     val patchCountsFlow = allBundlesInfoFlow.map { it.mapValues { (_, info) -> info.patches.size } }
 
-    private fun suggestedVersionsForFlow(flow: Flow<Map<Int, PatchBundleInfo.Global>>) = flow.map { bundleInfos ->
-        val revancedPatches = bundleInfos.values
+    private fun suggestedVersionsFor(bundleInfos: Collection<PatchBundleInfo>): Map<String, String?> {
+        val revancedPatches = bundleInfos
             .filter { it.bundleType == PatchBundleType.REVANCED }
             .flatMap { info -> info.patches.map(PatchInfo::toPatcherPatch) }
             .toSet()
-        val morphePatches = bundleInfos.values
+        val morphePatches = bundleInfos
             .filter { it.bundleType == PatchBundleType.MORPHE || it.bundleType == PatchBundleType.RESEAM }
             .flatMap { info -> info.patches }
-        val morpheSuggested = suggestedVersionsForMorphe(morphePatches)
+        val morpheSuggested = suggestedMorpheVersions(morphePatches)
         val revancedSuggested = suggestedVersionsForRevanced(revancedPatches)
-        morpheSuggested + revancedSuggested
+        return morpheSuggested + revancedSuggested
     }
 
-    private fun suggestedVersionsByBundleForFlow(flow: Flow<Map<Int, PatchBundleInfo.Global>>) = flow.map { bundleInfos ->
-        bundleInfos.mapValues { (_, info) ->
-            when (info.bundleType) {
-                PatchBundleType.REVANCED -> {
-                    val patches = info.patches.map(PatchInfo::toPatcherPatch).toSet()
-                    suggestedVersionsForRevanced(patches)
-                }
-                PatchBundleType.MORPHE -> {
-                    suggestedVersionsForMorphe(info.patches)
-                }
-                PatchBundleType.RESEAM -> suggestedVersionsForMorphe(info.patches)
-                PatchBundleType.AMPLE -> emptyMap()
+    internal fun suggestedVersionsForBundle(info: PatchBundleInfo): Map<String, String?> =
+        when (info.bundleType) {
+            PatchBundleType.REVANCED -> {
+                val patches = info.patches.map(PatchInfo::toPatcherPatch).toSet()
+                suggestedVersionsForRevanced(patches)
             }
+            PatchBundleType.MORPHE, PatchBundleType.RESEAM -> suggestedMorpheVersions(info.patches)
+            PatchBundleType.AMPLE -> emptyMap()
         }
-    }
 
-    val suggestedVersions = suggestedVersionsForFlow(enabledBundlesInfoFlow)
-    val suggestedVersionsByBundle = suggestedVersionsByBundleForFlow(enabledBundlesInfoFlow)
-    val appListSuggestedVersions = suggestedVersionsForFlow(appListBundleInfoFlow)
-    val appListSuggestedVersionsByBundle = suggestedVersionsByBundleForFlow(appListBundleInfoFlow)
+    internal fun suggestedVersionsByBundleFor(bundleInfos: Collection<PatchBundleInfo>) =
+        bundleInfos.associate { it.uid to suggestedVersionsForBundle(it) }
+
+    val suggestedVersions = enabledBundlesInfoFlow.map { suggestedVersionsFor(it.values) }
+    val suggestedVersionsByBundle = enabledBundlesInfoFlow.map { suggestedVersionsByBundleFor(it.values) }
+    val appListSuggestedVersionsByBundle = appListBundleInfoFlow.map { suggestedVersionsByBundleFor(it.values) }
 
     private val manualUpdateInfoFlow = MutableStateFlow<Map<Int, ManualBundleUpdateInfo>>(emptyMap())
     val manualUpdateInfo: StateFlow<Map<Int, ManualBundleUpdateInfo>> = manualUpdateInfoFlow.asStateFlow()
@@ -1458,16 +1453,12 @@ class PatchBundleRepository(
         metadata
     }
 
-    suspend fun findBestBundleVersionMatch(
+    private fun findBestBundleVersionMatch(
+        scopedBundles: List<PatchBundleInfo.Scoped>,
         packageName: String,
-        version: String?,
-        versionCode: Long? = null
-    ): BundleVersionMatch? =
-        withContext(Dispatchers.Default) {
-            val scopedBundles = scopedBundleInfoFlow(packageName, version, versionCode).first()
-            if (scopedBundles.isEmpty()) return@withContext null
-
-            val suggestedByBundle = suggestedVersionsByBundle.first()
+        version: String?
+    ): BundleVersionMatch? = run {
+            val suggestedByBundle = suggestedVersionsByBundleFor(scopedBundles)
             val normalizedVersion = version?.trim().orEmpty()
             var best: BundleVersionCandidate? = null
 
@@ -1529,14 +1520,15 @@ class PatchBundleRepository(
     suspend fun assessVersionSelection(
         packageName: String,
         version: String,
-        versionCode: Long? = null
+        versionCode: Long? = null,
+        selectedApp: SelectedApp? = null
     ) =
         withContext(Dispatchers.Default) {
-            val match = findBestBundleVersionMatch(packageName, version, versionCode)
-            val suggestedVersion = suggestedVersions.first()[packageName]
+            val bundles = scopedBundleInfoFlow(packageName, version, versionCode, selectedApp).first()
+            val match = findBestBundleVersionMatch(bundles, packageName, version)
+            val suggestedVersion = suggestedVersionsFor(bundles)[packageName]
             val suggestedVersionCodes = suggestedVersion?.let { targetVersion ->
-                enabledBundlesInfoFlow.first().values
-                    .asSequence()
+                bundles.asSequence()
                     .filter { it.bundleType == PatchBundleType.MORPHE }
                     .flatMap { it.patches.asSequence() }
                     .flatMap { it.compatiblePackages.orEmpty().asSequence() }
@@ -1571,7 +1563,8 @@ class PatchBundleRepository(
                 suggestedVersion = suggestedVersion,
                 suggestedVersionCodes = suggestedVersionCodes,
                 canContinueWithUniversalFallback = canContinueWithUniversalFallback,
-                requiresUniversalPatchesEnabled = requiresUniversalPatchesEnabled
+                requiresUniversalPatchesEnabled = requiresUniversalPatchesEnabled,
+                missingBuild = bundles.missingBuild()
             )
         }
 
@@ -3892,44 +3885,6 @@ class PatchBundleRepository(
         }
     }
 
-    private fun suggestedVersionsForMorphe(patches: Iterable<PatchInfo>): Map<String, String?> {
-        val versionCounts = mutableMapOf<String, MutableMap<String, MorpheVersionStats>>()
-
-        patches.forEach { patch ->
-            patch.compatiblePackages?.forEach { pkg ->
-                val versions = pkg.versions ?: return@forEach
-                val counts = versionCounts.getOrPut(pkg.packageName) { linkedMapOf() }
-                versions.sorted().forEach { version ->
-                    val stats = counts.getOrPut(version) { MorpheVersionStats() }
-                    if (pkg.experimentalVersions?.contains(version) == true) {
-                        stats.experimentalPatchCount += 1
-                    } else {
-                        stats.stablePatchCount += 1
-                    }
-                }
-            }
-        }
-
-        return versionCounts.mapValues { (_, versions) ->
-            if (versions.isEmpty()) return@mapValues null
-
-            val stableVersions = versions.mapValues { (_, stats) -> stats.stablePatchCount }
-                .filterValues { it > 0 }
-            val selectedVersions = stableVersions.ifEmpty {
-                versions.mapValues { (_, stats) -> stats.totalPatchCount }
-            }
-            selectSuggestedPatchVersion(selectedVersions)
-        }
-    }
-
-    private data class MorpheVersionStats(
-        var stablePatchCount: Int = 0,
-        var experimentalPatchCount: Int = 0
-    ) {
-        val totalPatchCount: Int
-            get() = stablePatchCount + experimentalPatchCount
-    }
-
     data class BundleVersionMatch(
         val bundleUid: Int,
         val versionOverride: String?,
@@ -3942,7 +3897,8 @@ class PatchBundleRepository(
         val suggestedVersion: String?,
         val suggestedVersionCodes: Set<Long> = emptySet(),
         val canContinueWithUniversalFallback: Boolean = false,
-        val requiresUniversalPatchesEnabled: Boolean = false
+        val requiresUniversalPatchesEnabled: Boolean = false,
+        val missingBuild: String? = null
     )
 
     private data class BundleVersionCandidate(

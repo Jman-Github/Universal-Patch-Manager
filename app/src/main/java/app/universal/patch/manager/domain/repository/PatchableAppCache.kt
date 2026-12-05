@@ -10,7 +10,7 @@ import java.io.File
 /** Only app-list previews live here. Execution always uses fresh runtime metadata. */
 internal object PatchableAppCache {
     @Serializable private data class Package(val name: String, val versions: Set<String>?,
-        val experimental: Set<String>?, val codes: Map<String, Set<Long>>?)
+        val experimental: Set<String>?, val codes: Map<String, Set<Long>>?, val formFactor: String? = null)
     @Serializable private data class Patch(val name: String, val packages: List<Package>?)
     @Serializable private data class Snapshot(
         val schema: Int,
@@ -46,7 +46,7 @@ internal object PatchableAppCache {
             saved.patches.map { patch ->
                 PatchInfo(patch.name, null, false, patch.packages?.map {
                     CompatiblePackage(it.name, it.versions?.toImmutableSet(), it.experimental?.toImmutableSet(),
-                        it.codes?.mapValues { (_, codes) -> codes.toImmutableSet() }?.toImmutableMap())
+                        it.codes?.mapValues { (_, codes) -> codes.toImmutableSet() }?.toImmutableMap(), it.formFactor)
                 }?.toImmutableList(), null)
             })
     }.getOrNull()
@@ -55,7 +55,7 @@ internal object PatchableAppCache {
         runCatching {
             val patches = info.patches.map { patch ->
                 Patch(patch.name, patch.compatiblePackages?.map {
-                    Package(it.packageName, it.versions, it.experimentalVersions, it.versionCodes)
+                    Package(it.packageName, it.versions, it.experimentalVersions, it.versionCodes, it.formFactor)
                 })
             }
             val snapshot = Snapshot(SCHEMA, stamp, info.bundleType.name, patches, info.version)

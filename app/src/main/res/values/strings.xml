@@ -688,6 +688,12 @@
     <string name="patch_selection_selected_all_toast">Selected all patches</string>
     <string name="patch_selection_select_all_empty_toast">No patches available to select</string>
     <string name="patch_selection_no_available_patches">No patches are available for this app.</string>
+    <string name="patch_selection_no_patches_for_build">No patches are available for the %1$s build of this app.</string>
+    <string name="patch_selection_patches_for_build">Showing patches for the %1$s build</string>
+    <string name="patch_form_factor_phone">phone</string>
+    <string name="patch_form_factor_tv">TV</string>
+    <string name="patch_form_factor_wearable">Wear OS</string>
+    <string name="patch_form_factor_automotive">automotive</string>
     <string name="patch_selection_selected_bundle_toast">Selected all patches in %s</string>
     <string name="patch_selection_select_bundle_empty_toast">No selectable patches in %s</string>
     <string name="patch_selection_all_actions_hidden_toast">All action buttons are hidden, enable at least one in settings</string>

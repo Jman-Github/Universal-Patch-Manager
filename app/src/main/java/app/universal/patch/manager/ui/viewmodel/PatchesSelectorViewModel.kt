@@ -248,7 +248,9 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
         }
     var showNewPatchesSection by mutableStateOf(prefs.patchSelectionShowNewPatches.getBlocking())
         private set
-    val suggestedVersionsByBundle = patchBundleRepository.suggestedVersionsByBundle
+    val suggestedVersionsByBundle = bundlesFlow
+        .map(patchBundleRepository::suggestedVersionsByBundleFor)
+        .flowOn(Dispatchers.Default)
 
     init {
         if (prefs.patchSelectionFilterFlags.getBlocking() < 0) {

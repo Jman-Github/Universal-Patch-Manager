@@ -1,5 +1,6 @@
 package app.universal.patch.manager.ui.viewmodel
 
+import app.universal.patch.manager.patcher.patch.suggestedMorpheVersions
 import app.universal.patch.manager.util.selectSuggestedPatchVersion
 
 import app.universal.patch.manager.patcher.runtime.PatcherJvm
@@ -78,6 +79,7 @@ import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.PatchSelection
 import app.universal.patch.manager.util.resolveSupportedApkExtension
 import app.universal.patch.manager.util.simpleMessage
+import app.universal.patch.manager.util.noPatchesForBuild
 import app.universal.patch.manager.util.toast
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.serialization.SerializationException
@@ -95,6 +97,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -179,22 +182,12 @@ class SelectedAppInfoViewModel(
     val bundleInfoFlow = bundleInfoFlowInternal.asStateFlow()
     private val preferredBundleOverrideFlow =
         savedStateHandle.getStateFlow("preferred_bundle_override", null as String?)
-    val suggestedVersionsByBundle = selectedAppState
-        .flatMapLatest { selected ->
-            combine(
-                bundleRepository.suggestedVersionsByBundle,
-                bundleInfoFlow
-            ) { bundleVersions, bundles ->
-                val relevantBundles = bundles.map { it.uid }.toSet()
-                buildMap {
-                    bundleVersions.forEach { (bundleUid, versions) ->
-                        if (bundleUid in relevantBundles) {
-                            put(bundleUid, versions[selected.packageName])
-                        }
-                    }
-                }
-            }
-        }
+    val suggestedVersionsByBundle = combine(
+        bundleInfoFlow,
+        selectedAppState.map { it.packageName }.distinctUntilChanged()
+    ) { bundles, packageName ->
+        bundleRepository.suggestedVersionsByBundleFor(bundles).mapValues { (_, versions) -> versions[packageName] }
+    }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
     private val preferredBundleUidFlow =
         savedStateHandle.getStateFlow("preferred_bundle_uid", null as Int?)
@@ -241,7 +234,7 @@ class SelectedAppInfoViewModel(
             }
             PatchBundleType.MORPHE,
             PatchBundleType.RESEAM,
-            PatchBundleType.AMPLE -> suggestedVersionForMorphe(patches, activePackageName)
+            PatchBundleType.AMPLE -> suggestedMorpheVersions(patches, activePackageName)[activePackageName]
             else -> null
         }
     }.distinctUntilChanged()
@@ -1022,10 +1015,16 @@ class SelectedAppInfoViewModel(
         val assessment = bundleRepository.assessVersionSelection(
             local.packageName,
             local.version,
-            local.versionCode
+            local.versionCode,
+            local
         )
         if (!assessment.isAllowed) {
-            if (assessment.canContinueWithUniversalFallback) {
+            val missingBuildMessage = app.noPatchesForBuild(assessment.missingBuild)
+            if (missingBuildMessage != null) {
+                dismissUniversalFallbackDialog()
+                dismissNonSuggestedVersionDialog()
+                app.toast(missingBuildMessage)
+            } else if (assessment.canContinueWithUniversalFallback) {
                 universalFallbackDialogSubject = local
                 universalFallbackDialogSuggestedVersion = assessment.suggestedVersion
                 dismissNonSuggestedVersionDialog()
@@ -1975,47 +1974,8 @@ class SelectedAppInfoViewModel(
 
             PatchBundleType.MORPHE,
             PatchBundleType.RESEAM,
-            PatchBundleType.AMPLE -> suggestedVersionForMorphe(patches, packageName)
+            PatchBundleType.AMPLE -> suggestedMorpheVersions(patches, packageName)[packageName]
         }
-    }
-
-    private fun suggestedVersionForMorphe(
-        patches: Iterable<PatchInfo>,
-        packageName: String
-    ): String? {
-        val versions = linkedMapOf<String, MorpheVersionStats>()
-
-        patches.forEach { patch ->
-            patch.compatiblePackages
-                ?.filter { it.packageName.equals(packageName, ignoreCase = true) }
-                ?.forEach { compatible ->
-                    val supportedVersions = compatible.versions ?: return@forEach
-                    supportedVersions.sorted().forEach { version ->
-                        val stats = versions.getOrPut(version) { MorpheVersionStats() }
-                        if (compatible.experimentalVersions?.contains(version) == true) {
-                            stats.experimentalPatchCount += 1
-                        } else {
-                            stats.stablePatchCount += 1
-                        }
-                    }
-                }
-        }
-
-        val stableVersions = versions.mapValues { (_, stats) -> stats.stablePatchCount }
-            .filterValues { it > 0 }
-        val selectedVersions = stableVersions.ifEmpty {
-            versions.mapValues { (_, stats) -> stats.totalPatchCount }
-        }
-
-        return selectSuggestedPatchVersion(selectedVersions)
-    }
-
-    private data class MorpheVersionStats(
-        var stablePatchCount: Int = 0,
-        var experimentalPatchCount: Int = 0
-    ) {
-        val totalPatchCount: Int
-            get() = stablePatchCount + experimentalPatchCount
     }
 
     private suspend fun resolveVersionFromDownloaderData(
