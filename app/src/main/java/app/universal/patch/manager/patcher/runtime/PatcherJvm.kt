@@ -21,6 +21,7 @@ import app.universal.patch.manager.BuildConfig
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.patcher.host.RuntimeProtocol
+import app.universal.patch.manager.patcher.runtime.jvm.EmbeddedJvmWorker
 import app.universal.patch.manager.patcher.runtime.jvm.JvmInstallation
 import app.universal.patch.manager.patcher.runtime.jvm.JvmLaunch
 import app.universal.patch.manager.util.describe
@@ -141,10 +142,16 @@ class PatcherJvm private constructor(
                 "app.universal.patch.manager.patcher.host.HostMainKt", engine.entry,
                 jvmLibraryDirectory = installed.libraryDirectory,
                 keepForegroundWhilePatching = engine != RuntimeEngine.TOOLS)
+            // HyperOS can reclaim the secondary Android service while the manager's
+            // foreground worker stays alive. Keep OpenJDK isolated in its own process,
+            // but supervise it from the manager on the affected device family.
+            val directWorker = if (launch.keepForegroundWhilePatching &&
+                useManagerJvmSupervisor(Build.MANUFACTURER, Build.BRAND)
+            ) EmbeddedJvmWorker(launch) else null
             errorFile.delete()
             val attemptStartedAt = System.currentTimeMillis()
             val runtime = try {
-                BoundArtRuntimes.get(app).takeJvm(launch)
+                if (directWorker == null) BoundArtRuntimes.get(app).takeJvm(launch) else null
             } catch (error: Throwable) {
                 if (recording) aotBusy.set(false)
                 if (error is CancellationException) throw error
@@ -155,7 +162,11 @@ class PatcherJvm private constructor(
                 }
                 throw JvmUnavailableException("Could not prepare the embedded JVM", error)
             }
-            val cancel: () -> Unit = { runtime.close() }
+            val cancel: () -> Unit = { directWorker?.close() ?: runtime?.close() }
+            suspend fun closeWorker() {
+                cancel()
+                if (directWorker != null) withContext(NonCancellable) { directWorker.awaitExit() }
+            }
             cancelAction.set(cancel)
             var succeeded = false
             var started = false
@@ -165,7 +176,9 @@ class PatcherJvm private constructor(
                 val channel = readEvents(events)
                 try {
                     val pid = try {
-                        sink.use { runtime.run(request.path, it) }
+                        sink.use {
+                            directWorker?.start(request.path, it) ?: checkNotNull(runtime).run(request.path, it)
+                        }
                     } catch (_: android.os.RemoteException) {
                         // A fast JVM failure may close Binder before the reply, with diagnostics
                         // already in the pipe. Read it before deciding whether to fall back.
@@ -180,17 +193,20 @@ class PatcherJvm private constructor(
                     }
                     if (first?.get("type") != "started") {
                         val diagnostic = if (first == null) {
-                            describeWorkerExit(runtime.pid, attemptStartedAt)?.let { ". Patcher service exit: $it" }
+                            runtime?.let { describeWorkerExit(it.pid, attemptStartedAt) }
+                                ?.let { ". Patcher service exit: $it" }
                                 ?: if (pid > 0) describeStartupThreads(pid) else ""
                         } else ""
                         throw StartupFailure((first?.get("error") as? String ?: "The embedded JVM did not start reporting") + diagnostic,
                             usedAot = aotOptions.isNotEmpty())
                     }
                     started = true
+                    val runtimeMode = if (runtime == null) "manager-supervised JVM worker" else "bound JVM worker"
+                    val supervisor = if (runtime == null) "managerPid=${Process.myPid()}" else "servicePid=${runtime.pid}"
                     onMessage("log", mapOf("level" to "INFO", "message" to
-                        "Runtime mode: bound JVM worker (OpenJDK 25); requested memory budget: ${requestedHeapMb}MB"))
+                        "Runtime mode: $runtimeMode (OpenJDK 25); requested memory budget: ${requestedHeapMb}MB"))
                     onMessage("log", mapOf("level" to "INFO", "message" to
-                        "Patcher process: pid=$pid servicePid=${runtime.pid} vm=JVM engine=${engine.name} heap=requested-${requestedHeapMb}MB bits=${if (Process.is64Bit()) 64 else 32} age=0s"))
+                        "Patcher process: pid=$pid $supervisor vm=JVM engine=${engine.name} heap=requested-${requestedHeapMb}MB bits=${if (Process.is64Bit()) 64 else 32} age=0s"))
                     onMessage("log", mapOf("level" to "INFO", "message" to
                         "Patcher JVM options: ${tuning.joinToString(" ")}"))
                     onMessage("started", first)
@@ -208,7 +224,7 @@ class PatcherJvm private constructor(
                                 throw BoundRuntimeFailureException(it, originalStackTrace = it)
                             }
                             succeeded = true
-                            if (recording && launch.keepForegroundWhilePatching) {
+                            if (recording && launch.keepForegroundWhilePatching && runtime != null) {
                                 runCatching { runtime.finishForegroundWork() }
                             }
                             return@withLock
@@ -220,7 +236,7 @@ class PatcherJvm private constructor(
                         onMessage(type, event)
                     }
                     checkCancelled()
-                    val exit = describeWorkerExit(runtime.pid, attemptStartedAt)
+                    val exit = runtime?.let { describeWorkerExit(it.pid, attemptStartedAt) }
                     checkCancelled()
                     val details = exit?.let { "Patcher service exit: $it" }
                         ?: "Android may have stopped its process."
@@ -251,20 +267,20 @@ class PatcherJvm private constructor(
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         runLock.withLock {
                             try {
-                                withTimeout(120_000L) { runtime.awaitExit() }
-                                runtime.close()
+                                withTimeout(120_000L) { directWorker?.awaitExit() ?: runtime?.awaitExit() }
+                                closeWorker()
                                 createAotCache(aot!!, launch)
                             } catch (error: Exception) {
                                 runCatching { aot?.failed(error) }
                             } finally {
-                                runtime.close()
+                                closeWorker()
                                 aot?.discardRecording()
                                 aotBusy.set(false)
                             }
                         }
                     }
                 } else {
-                    runtime.close()
+                    closeWorker()
                     if (recording) {
                         aot?.discardRecording()
                         aotBusy.set(false)

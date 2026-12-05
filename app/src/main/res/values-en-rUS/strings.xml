@@ -2318,6 +2318,7 @@ Details: %2$s</string>
     <string name="patcher_runtime_import_url_hint">https://github.com/...</string>
     <string name="patcher_runtime_import_failed">Failed to import runtime source: %1$s</string>
     <string name="patcher_runtime_update_failed">Failed to update runtime source: %1$s</string>
+    <string name="patcher_morphe_external_labels_update_required">These patches require Morphe Patcher 2.8.0 or newer. Update the Morphe runtime in Settings, then try again.</string>
     <string name="patcher_runtime_plugins_section">Runtime plugins</string>
     <string name="patcher_runtime_managed_sources">Managed sources</string>
     <string name="patcher_runtime_no_managed_sources">No managed runtime sources added</string>

@@ -16,7 +16,6 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import app.universal.patch.manager.patcher.host.RuntimeProtocol
 import app.universal.patch.manager.patcher.worker.PatcherWorker
-import java.util.concurrent.CompletableFuture
 import kotlin.system.exitProcess
 import kotlin.concurrent.thread
 
@@ -41,7 +40,18 @@ open class PatcherService : Service() {
             running = true
             if (launch.keepForegroundWhilePatching && requestFile.isNotEmpty()) enterForeground()
             if (launch.command.isNotEmpty()) {
-                return startJvm(launch, requestFile, events)
+                val worker = EmbeddedJvmWorker(launch, managedByService = true)
+                return try {
+                    worker.start(requestFile, events) { status ->
+                        leaveForeground()
+                        if (status != null) exitProcess(status)
+                    }
+                } catch (error: Exception) {
+                    leaveForeground()
+                    throw error
+                } finally {
+                    events.close()
+                }
             }
             thread(name = "BoundPatcherRuntime") {
                 try {
@@ -115,78 +125,8 @@ open class PatcherService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
 
-    // Adapted from Morphe PR #1474 for UPM's file-based requests and JSON event pipe.
-    private fun startJvm(launch: JvmLaunch, requestFile: String, events: ParcelFileDescriptor): Int {
-        val (output, outputSink) = try {
-            ParcelFileDescriptor.createPipe()
-        } catch (error: Exception) {
-            events.close()
-            throw error
-        }
-        val tail = ArrayDeque<String>()
-        val reader = thread(isDaemon = true, name = "PatcherJvmOutput") {
-            runCatching {
-                ParcelFileDescriptor.AutoCloseInputStream(output).bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
-                        Log.i(JVM_TAG, line.takeLast(MAX_OUTPUT_CHARS))
-                        synchronized(tail) {
-                            if (tail.size == MAX_OUTPUT_LINES) tail.removeFirst()
-                            tail.addLast(line.takeLast(MAX_OUTPUT_CHARS))
-                        }
-                    }
-                }
-            }
-        }
-        val started = CompletableFuture<Int>()
-        thread(name = "PatcherJvm") {
-            val pid = try {
-                outputSink.use { sink ->
-                    val command = launch.command + launch.options +
-                        listOf(launch.mainClass, requestFile, "/proc/self/fd/${events.fd}", launch.entryClass)
-                    EmbeddedJvm.spawn(command, events.fd, sink.fd, requireNotNull(launch.jvmLibraryDirectory))
-                }
-            } catch (error: Throwable) {
-                writeJvmEvent(events, "startup_failed", mapOf("error" to (error.message ?: error.javaClass.simpleName)))
-                started.complete(0)
-                leaveForeground()
-                return@thread
-            }
-            if (pid <= 0) {
-                writeJvmEvent(events, "startup_failed", mapOf("error" to "Could not fork the JVM (errno ${-pid})"))
-                started.complete(0)
-                leaveForeground()
-                return@thread
-            }
-            started.complete(pid)
-
-            // The child dies with this thread, including when cancellation unbinds the service.
-            val status = EmbeddedJvm.waitProcess(pid)
-            try {
-                reader.join(1000)
-                val diagnostics = synchronized(tail) { tail.toList() }
-                writeJvmEvent(events, "jvm_ended", mapOf("status" to status, "output" to diagnostics))
-            } finally {
-                leaveForeground()
-                exitProcess(status)
-            }
-        }
-        return started.get()
-    }
-
-    private fun writeJvmEvent(events: ParcelFileDescriptor, type: String, values: Map<String, Any?>) {
-        // The manager can close its end after cancellation or after reading "finished".
-        runCatching {
-            ParcelFileDescriptor.AutoCloseOutputStream(events).bufferedWriter().use {
-                it.write(RuntimeProtocol.encode(values + ("type" to type)).toString())
-                it.newLine()
-            }
-        }
-    }
-
     private companion object {
         const val JVM_TAG = "EmbeddedJvm"
-        const val MAX_OUTPUT_LINES = 30
-        const val MAX_OUTPUT_CHARS = 4096
     }
 
     override fun onBind(intent: Intent) = binder

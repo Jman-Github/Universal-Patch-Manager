@@ -60,6 +60,7 @@ import app.universal.patch.manager.patcher.revanced.Revanced21BridgeFailureExcep
 import app.universal.patch.manager.patcher.revanced.Revanced22BridgeFailureException
 import app.universal.patch.manager.patcher.runtime.morphe.MorpheJvmRuntime
 import app.universal.patch.manager.patcher.runtime.morphe.MorpheRuntimeAssets
+import app.universal.patch.manager.patcher.runtime.morphe.requiresMorpheExternalLabelsUpdate
 import app.universal.patch.manager.patcher.runtime.revanced.Revanced21RuntimeAssets
 import app.universal.patch.manager.patcher.runCancellableBlockingIo
 import app.universal.patch.manager.patcher.runStep
@@ -1491,8 +1492,21 @@ class PatcherWorker(
                 handleWorkerLogProgress(message, totalPatchCount, args.onEvent)
             }
         }
-        val eventDispatcher: (ProgressEvent) -> Unit = eventDispatcher@{ event ->
+        fun runtimeUpdateHint(trace: String): String? =
+            if (requiresMorpheExternalLabelsUpdate(trace)) {
+                applicationContext.getString(R.string.patcher_morphe_external_labels_update_required)
+            } else null
+
+        val eventDispatcher: (ProgressEvent) -> Unit = eventDispatcher@{ rawEvent ->
             if (shouldSkipForegroundUpdates()) return@eventDispatcher
+            val event = if (rawEvent is ProgressEvent.Failed) {
+                runtimeUpdateHint(rawEvent.error.stackTrace)?.let { hint ->
+                    rawEvent.copy(error = rawEvent.error.copy(
+                        message = hint,
+                        stackTrace = "$hint\n\n${rawEvent.error.stackTrace}"
+                    ))
+                } ?: rawEvent
+            } else rawEvent
             if (activePatchBundleType == PatchBundleType.RESEAM) {
                 if (event is ProgressEvent.Started && event.stepId == StepId.LoadPatches) {
                     patchExecutionOrder = emptyList()
@@ -1997,8 +2011,10 @@ class PatcherWorker(
             // tracker recognizes the terminal wrapper and preserves the actual failed stage.
             val error = e.toRemoteError()
             eventDispatcher(ProgressEvent.Failed(null, error))
+            val detail = runtimeUpdateHint(error.stackTrace)?.let { "$it\n\n${error.stackTrace}" }
+                ?: error.stackTrace
             Result.failure(
-                workDataOf(PROCESS_FAILURE_MESSAGE_KEY to trimForWorkData(error.stackTrace))
+                workDataOf(PROCESS_FAILURE_MESSAGE_KEY to trimForWorkData(detail))
             )
         } catch (e: MorpheBridgeFailureException) {
             Log.e(

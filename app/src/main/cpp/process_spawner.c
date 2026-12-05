@@ -2,10 +2,8 @@
 // Adapted for UPM from https://github.com/MorpheApp/morphe-manager/pull/1474
 // See third-party/NOTICE.txt.
 
-// Starts the JVM that patches as a process of the patcher service and waits for it to end.
-//
-// The child has its own signal handlers and address space, separate from ART.
-// The service hands the child the pipes for the run and waits for it to exit.
+// Starts the patching JVM and waits for it to end.
+// The child runs with its own signal handlers and address space, separate from ART.
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
@@ -58,7 +56,7 @@ static bool contains(const jint *values, jsize count, int value) {
 
 // Starts argv as a process of its own. The process keeps keepFds open under the same numbers,
 // writes its standard output and error to outputFd, and is killed once the thread that called this
-// ends, so it does not outlive the service. Returns its pid, or a negative errno
+// ends, so it does not outlive its supervisor. Returns its pid, or a negative errno.
 JNIEXPORT jint JNICALL
 Java_app_universal_patch_manager_patcher_runtime_jvm_EmbeddedJvm_spawnProcess(
         JNIEnv *env, jobject thiz, jobjectArray argv, jobjectArray envp, jintArray keepFds, jint outputFd) {
@@ -118,15 +116,20 @@ Java_app_universal_patch_manager_patcher_runtime_jvm_EmbeddedJvm_spawnProcess(
     _exit(CHILD_FAILED);
 }
 
-// Waits for the process pid started, returning its exit code, or 128 plus the signal that ended it
+// Returns the exit code or 128 plus the terminating signal.
+// With noHang, -EINPROGRESS means the child is still running.
 JNIEXPORT jint JNICALL
-Java_app_universal_patch_manager_patcher_runtime_jvm_EmbeddedJvm_waitProcess(JNIEnv *env, jobject thiz, jint pid) {
+Java_app_universal_patch_manager_patcher_runtime_jvm_EmbeddedJvm_waitProcess(
+        JNIEnv *env, jobject thiz, jint pid, jboolean noHang) {
     (void) env;
     (void) thiz;
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return -errno;
-    }
+    pid_t result;
+    do {
+        result = waitpid(pid, &status, noHang ? WNOHANG : 0);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) return -errno;
+    if (result == 0) return -EINPROGRESS;
     if (WIFSIGNALED(status)) return SIGNAL_EXIT_BASE + WTERMSIG(status);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -ECHILD;
 }

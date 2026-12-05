@@ -23,7 +23,7 @@ internal object EmbeddedJvm {
     }
 
     /** Returns the exit code, 128 plus the terminating signal, or a negative errno. */
-    external fun waitProcess(pid: Int): Int
+    external fun waitProcess(pid: Int, noHang: Boolean = false): Int
 
     private external fun spawnProcess(command: Array<String>, environment: Array<String>, keepFds: IntArray, outputFd: Int): Int
 }
