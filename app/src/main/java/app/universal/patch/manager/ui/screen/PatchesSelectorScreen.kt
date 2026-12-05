@@ -45,6 +45,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
@@ -2463,7 +2464,8 @@ private fun PatchVersionsDialog(
     searchEngineHost: String,
     onDismiss: () -> Unit
 ) {
-    val scrollState = rememberScrollState()
+    val versionRows = remember(versions) { versions.chunked(2) }
+    val listState = rememberLazyListState()
     AlertDialog(
         onDismissRequest = onDismiss,
         confirmButton = {
@@ -2475,19 +2477,15 @@ private fun PatchVersionsDialog(
             CenteredDialogTitle(stringResource(R.string.patch_versions_dialog_title, patchName))
         },
         text = {
-            Column(
+            LazyColumnWithScrollbar(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                state = listState,
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 320.dp)
-                    .verticalScroll(scrollState)
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                reserveScrollbarSpace = listState.canScrollBackward || listState.canScrollForward
             ) {
                 suggestedVersion?.let { info ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center
-                    ) {
+                    item {
                         PatchVersionSearchChip(
                             label = info.label,
                             packageName = packageName,
@@ -2495,40 +2493,40 @@ private fun PatchVersionsDialog(
                             versionCodes = info.versionCodes,
                             searchEngineHost = searchEngineHost,
                             highlighted = true,
-                            experimental = info.experimental
+                            experimental = info.experimental,
+                            modifier = Modifier.padding(bottom = 8.dp)
                         )
                     }
                 }
-                if (versions.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.other_supported_versions_empty),
+                if (versionRows.isEmpty()) {
+                    item {
+                        Text(
+                            text = stringResource(R.string.other_supported_versions_empty),
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+                items(versionRows) { row ->
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        textAlign = TextAlign.Center
-                    )
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        versions.chunked(2).forEach { row ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                row.forEach { info ->
-                                    PatchVersionSearchChip(
-                                        label = info.label,
-                                        packageName = packageName,
-                                        version = info.version,
-                                        versionCodes = info.versionCodes,
-                                        searchEngineHost = searchEngineHost,
-                                        outlined = true,
-                                        experimental = info.experimental,
-                                        fullWidth = true,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                if (row.size == 1) {
-                                    Spacer(modifier = Modifier.weight(1f))
-                                }
-                            }
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        row.forEach { info ->
+                            PatchVersionSearchChip(
+                                label = info.label,
+                                packageName = packageName,
+                                version = info.version,
+                                versionCodes = info.versionCodes,
+                                searchEngineHost = searchEngineHost,
+                                outlined = true,
+                                experimental = info.experimental,
+                                fullWidth = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (row.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                 }
