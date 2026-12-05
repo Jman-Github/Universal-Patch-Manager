@@ -55,7 +55,7 @@ object MorpheRuntimeAssets {
 "Info.kt": """
 package app.universal.patch.manager.patcher.patch
 data class PatchInfo(val name: String) {
-    companion object { fun fromMorpheMetadata(map: Map<String, Any?>) = PatchInfo(map["name"] as String) }
+    companion object { fun fromMorpheMetadata(map: Map<String, Any?>, preserveDouble: Boolean = false) = PatchInfo(map["name"] as String) }
 }
 """,
 "Progress.kt": """
@@ -63,6 +63,14 @@ package app.universal.patch.manager.patcher
 class ProgressEvent
 class RemoteError
 class StepId
+""",
+"Build.kt": """
+package android.os
+object Build { object VERSION { const val SDK_INT = 36 } }
+""",
+"Log.kt": """
+package android.util
+object Log { fun d(tag: String, message: String, error: Throwable): Int = 0 }
 """,
 "Logger.kt": """
 package app.universal.patch.manager.patcher.logger
@@ -134,6 +142,7 @@ with tempfile.TemporaryDirectory(prefix="morphe-upgrade-", dir=ROOT / "build") a
         path.write_text(source)
         sources.append(path)
     classes = work / "classes"
-    compile_sources(sources, classes)
+    metadata = ROOT / "app/src/main/java/app/universal/patch/manager/patcher/patch"
+    compile_sources(sources + [metadata / "BundleMetadata.kt", metadata / "PatchBundleType.kt"], classes)
     subprocess.run(list(map(str, [JAVA, "-cp", cp([classes] + deps), "MainKt", *jars])),
                    check=True, timeout=30)

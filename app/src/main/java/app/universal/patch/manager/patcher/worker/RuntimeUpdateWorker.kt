@@ -3,6 +3,7 @@ package app.universal.patch.manager.patcher.worker
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import app.universal.patch.manager.domain.manager.PreferencesManager
@@ -21,7 +22,11 @@ class RuntimeUpdateWorker(context: Context, parameters: WorkerParameters) :
         if (prefs.backgroundRuntimeUpdateInterval.get() != SearchForUpdatesBackgroundInterval.NEVER) {
             var failed = false
             for (check in listOf<suspend () -> Unit>(
-                { downloaders.updateCheck() }, { repository.updateCheck() }
+                { downloaders.updateCheck() },
+                {
+                    repository.hasLoadedInitialState.first { it }
+                    repository.updateCheck()
+                }
             )) {
                 try {
                     check()

@@ -72,6 +72,7 @@ import coil3.svg.SvgDecoder
 import com.topjohnwu.superuser.Shell
 import com.topjohnwu.superuser.internal.BuilderImpl
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -151,13 +152,55 @@ class ManagerApplication : Application() {
         PatcherRuntimePluginRegistry.install {
             patcherRuntimePluginRepository.loadedRuntimeSnapshot
         }
-        val runtimePluginsLoaded = runCatching {
-            runBlocking(Dispatchers.IO) {
+        val runtimeScan = scope.async(Dispatchers.IO) {
+            try {
                 patcherRuntimePluginRepository.reload()
+                true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e(tag, "Failed to load patcher runtime plugins", error)
+                false
             }
-        }.onFailure {
-            Log.e(tag, "Failed to load patcher runtime plugins", it)
-        }.isSuccess
+        }
+        val startupLanguage = scope.launch {
+            val storedLanguage = prefs.appLanguage.get().ifBlank { "system" }
+            if (storedLanguage != prefs.appLanguage.get()) {
+                prefs.appLanguage.update(storedLanguage)
+            }
+            applyAppLanguage(storedLanguage)
+        }
+        scope.launch(Dispatchers.IO) {
+            startupLanguage.join()
+            try {
+                patchBundleRepository.loadStartupPreview()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w(tag, "Failed to read startup bundle previews", error)
+            }
+        }
+        scope.launch(Dispatchers.Default) {
+            runtimeScan.await()
+            startupLanguage.join()
+            // The first verified runtime snapshot drives startup's bundle load.
+            var checkForUpdates = true
+            patcherRuntimePluginRepository.loadedRuntimes.distinctUntilChanged().collect {
+                try {
+                    patchBundleRepository.reload()
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w(tag, "Failed to load patch bundles for the current runtimes", error)
+                    return@collect
+                }
+
+                if (checkForUpdates) {
+                    checkForUpdates = false
+                    scope.launch(Dispatchers.Default) { patchBundleRepository.updateCheck() }
+                }
+            }
+        }
 
         SingletonImageLoader.setSafe { context ->
             ImageLoader.Builder(context)
@@ -250,11 +293,6 @@ class ManagerApplication : Application() {
             if (migratedApi != currentApi) {
                 prefs.api.update(migratedApi)
             }
-            val storedLanguage = prefs.appLanguage.get().ifBlank { "system" }
-            if (storedLanguage != prefs.appLanguage.get()) {
-                prefs.appLanguage.update(storedLanguage)
-            }
-            applyAppLanguage(storedLanguage)
             scope.launch(Dispatchers.IO) {
                 val reconciliationExpected = RootMountReconciliationScheduler.isEnabled(this@ManagerApplication)
                 val rootAlreadyAvailable = rootInstaller.peekRootAccess() == true
@@ -284,31 +322,11 @@ class ManagerApplication : Application() {
             scope.launch(Dispatchers.Default) {
                 runCatching {
                     with(patcherRuntimePluginRepository) {
-                        if (!runtimePluginsLoaded) reload()
+                        if (!runtimeScan.await()) reload()
                         updateCheck()
                     }
                 }.onFailure {
                     Log.e(tag, "Failed to initialize patcher runtime plugins", it)
-                }
-            }
-            scope.launch(Dispatchers.Default) {
-                patcherRuntimePluginRepository.hasLoadedInitialState.first { it }
-                // The first runtime snapshot also drives startup's bundle load.
-                var checkForUpdates = true
-                patcherRuntimePluginRepository.loadedRuntimes.distinctUntilChanged().collect {
-                    try {
-                        patchBundleRepository.reload()
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        Log.w(tag, "Failed to load patch bundles for the current runtimes", error)
-                        return@collect
-                    }
-
-                    if (checkForUpdates) {
-                        checkForUpdates = false
-                        scope.launch(Dispatchers.Default) { patchBundleRepository.updateCheck() }
-                    }
                 }
             }
             scope.launch(Dispatchers.Default) {
@@ -344,6 +362,7 @@ class ManagerApplication : Application() {
                 }
                 scope.launch(Dispatchers.Default) {
                     runCatching {
+                        runtimeScan.await()
                         patcherRuntimePluginRepository.reloadIfChanged()
                     }.onFailure {
                         if (it is CancellationException) throw it

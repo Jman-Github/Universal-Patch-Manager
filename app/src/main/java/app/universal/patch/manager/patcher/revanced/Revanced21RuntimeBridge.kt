@@ -7,6 +7,7 @@ import app.universal.patch.manager.patcher.ProgressEvent
 import app.universal.patch.manager.patcher.RemoteError
 import app.universal.patch.manager.patcher.StepId
 import app.universal.patch.manager.patcher.patch.PatchInfo
+import app.universal.patch.manager.patcher.patch.bundleMetadataEntries
 import app.universal.patch.manager.patcher.logger.LogLevel
 import app.universal.patch.manager.patcher.logger.Logger
 import app.universal.patch.manager.patcher.runtime.revanced.Revanced21RuntimeAssets
@@ -66,14 +67,12 @@ object Revanced21RuntimeBridge {
         }
     }
 
-    fun loadMetadata(bundlePath: String): List<PatchInfo> = synchronized(lock) {
+    fun loadMetadata(bundlePath: String): List<PatchInfo> =
+        loadMetadataEntries(bundlePath).map { PatchInfo.fromMorpheMetadata(it) }
+
+    internal fun loadMetadataEntries(bundlePath: String): List<Map<String, Any?>> = synchronized(lock) {
         ensureClassLoader(RevancedLegacyFormat.isLegacyBundle(File(bundlePath)))
-        val method = ensureLoadMetadataForBundleMethod()
-        val raw = method.invoke(null, bundlePath) as? List<*> ?: emptyList<Any?>()
-        raw.mapNotNull { entry ->
-            val map = entry as? Map<*, *> ?: return@mapNotNull null
-            PatchInfo.fromMorpheMetadata(map as Map<String, Any?>)
-        }
+        bundleMetadataEntries(ensureLoadMetadataForBundleMethod().invoke(null, bundlePath))
     }
 
     fun loadMetadata(bundlePaths: List<String>): Map<String, List<PatchInfo>> =

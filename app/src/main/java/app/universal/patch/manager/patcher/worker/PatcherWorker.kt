@@ -1463,6 +1463,8 @@ class PatcherWorker(
         var downloadCleanup: (() -> Unit)? = null
         val signatureMetadataOutput = args.signatureMetadataOutput?.let(::File)
         var retainSignatureMetadata = false
+        // A worker resumed in a new manager process may reach this before startup has loaded bundles.
+        patchBundleRepository.awaitReady()
         val notificationBundleInfo = patchBundleRepository.allBundlesInfoFlow.first()
         patchNotificationSteps = args.selectedPatches.flatMap { (uid, selected) ->
             val titles = notificationBundleInfo[uid]?.patches?.associate { it.name to it.displayName }.orEmpty()
