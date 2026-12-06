@@ -391,7 +391,7 @@ class InstalledAppInfoViewModel(
         val sourceEntryKey = app.currentPackageName
         val sourceInstallType = app.installType
         val selection = appliedPatches ?: resolveAppliedSelection(app)
-        val selectionPayload = app.selectionPayload
+        val selectionPayload = app.selectionPayload?.withPatchTimeIfMissing(app.createdAt)
         val targetPackage = packageNameOverride ?: resolveDevicePackageName(app)
         val installedInfo = pm.getPackageInfo(targetPackage)
         val resolvedVersion = versionName ?: installedInfo?.versionName ?: app.version
@@ -409,7 +409,8 @@ class InstalledAppInfoViewModel(
             .filter { savedEntry ->
                 savedEntry.currentPackageName != targetPackage &&
                     isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) &&
-                    savedVariantIdentity(savedEntry) == newVariantIdentity
+                    savedVariantIdentity(savedEntry) == newVariantIdentity &&
+                    installedAppRepository.savedApkMatchesPackage(savedEntry, targetPackage)
             }
 
         val pendingHistoricalEntry = if (sourceInstallType == InstallType.SAVED) {
@@ -579,7 +580,9 @@ class InstalledAppInfoViewModel(
                     isSavedAppEntryForPackage(savedEntry.currentPackageName, packageName)
             }
             .forEach { savedEntry ->
-                if (savedVariantIdentity(savedEntry) != variantIdentity) return@forEach
+                if (savedVariantIdentity(savedEntry) != variantIdentity ||
+                    !installedAppRepository.savedApkMatchesPackage(savedEntry, packageName)
+                ) return@forEach
                 installedAppRepository.migrateAutoPatchTarget(
                     savedEntry.currentPackageName,
                     cleanupTargetPackageName

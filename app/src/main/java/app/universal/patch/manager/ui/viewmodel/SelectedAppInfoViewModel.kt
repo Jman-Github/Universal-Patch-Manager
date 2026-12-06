@@ -98,6 +98,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -140,6 +141,8 @@ class SelectedAppInfoViewModel(
     private val removeGmsCoreForPrimaryMountEnabled =
         prefs.removeGmsCoreForPrimaryMount.getBlocking()
     private var selectionLoadJob: Job? = null
+    private var profileLoadJob: Job? = null
+    private var savedConfigurationLoadJob: Job? = null
     private var optionsLoadJob: Job? = null
     private var configurationUpdateJob: Job? = null
     // Recommendation mode scopes the active selection to one bundle, so retain each bundle's custom choices here.
@@ -180,6 +183,16 @@ class SelectedAppInfoViewModel(
     private val bundleInfoFlowInternal =
         MutableStateFlow<List<PatchBundleInfo.Scoped>>(emptyList())
     val bundleInfoFlow = bundleInfoFlowInternal.asStateFlow()
+    internal data class ScopedPatchConfiguration(
+        val app: SelectedApp,
+        val bundles: List<PatchBundleInfo.Scoped>,
+        val allowIncompatible: Boolean
+    )
+
+    private val scopedPatchConfiguration = MutableStateFlow<ScopedPatchConfiguration?>(null)
+    internal val patchConfigurationReady = combine(selectedAppState, scopedPatchConfiguration) { app, scoped ->
+        scoped?.app == app
+    }.distinctUntilChanged()
     private val preferredBundleOverrideFlow =
         savedStateHandle.getStateFlow("preferred_bundle_override", null as String?)
     val suggestedVersionsByBundle = combine(
@@ -375,6 +388,7 @@ class SelectedAppInfoViewModel(
     private fun loadOptionsFromRepository() {
         if (optionsLoadJob?.isActive == true) return
         optionsLoadJob = viewModelScope.launch {
+            bundleRepository.awaitReady()
             val target = selectedAppState.value
             val restoredOptions = withContext(Dispatchers.Default) {
                 val bundlePatches = bundleRepository
@@ -407,11 +421,9 @@ class SelectedAppInfoViewModel(
                 if (previous.values.sumOf { it.size } == 0) return@launch
 
                 selectionState = SelectionState.Customized(previous)
+                val scoped = awaitScopedBundles()
                 removeDeletedPatchesFromSavedSelection()
-                pruneSelectionForAvailability(
-                    bundleInfoFlowInternal.value,
-                    prefs.disablePatchVersionCompatCheck.get()
-                )
+                pruneSelectionForAvailability(scoped.bundles, scoped.allowIncompatible)
             }
             loadOptionsFromRepository()
         }
@@ -420,7 +432,7 @@ class SelectedAppInfoViewModel(
     init {
         invalidateSelectedAppInfo()
         profileId?.let(::loadProfileConfiguration)
-        viewModelScope.launch(Dispatchers.Main) {
+        val installedAppLoadJob = viewModelScope.launch(Dispatchers.Main) {
             val packageInfo = async(Dispatchers.IO) { pm.getPackageInfo(packageName) }
             val installedAppDeferred =
                 async(Dispatchers.IO) { installedAppRepository.get(packageName) }
@@ -438,12 +450,13 @@ class SelectedAppInfoViewModel(
                 val payload = inputSelectionPayload
                     ?: installedApp?.takeIf { it.installType == InstallType.SAVED }?.selectionPayload
                 if (payload != null) {
-                    applySavedSelectionPayload(payload)
+                    applySavedSelectionPayload(payload).join()
                 } else {
                     loadOptionsFromRepository()
                 }
             }
         }
+        savedConfigurationLoadJob = installedAppLoadJob.takeIf { profileId == null && input.patches != null }
 
         allowUniversalPatches = prefs.disableUniversalPatchCheck.getBlocking()
 
@@ -454,24 +467,28 @@ class SelectedAppInfoViewModel(
             selectedAppState
                 .flatMapLatest { app ->
                     bundleRepository.scopedBundleInfoFlow(app.packageName, app.version, app.versionCode, app)
+                        .map { app to it }
                 }
-                .combine(allowUniversalFlow.distinctUntilChanged()) { bundles, allowUniversal ->
-                    allowUniversal to bundles
+                .combine(allowUniversalFlow.distinctUntilChanged()) { (app, bundles), allowUniversal ->
+                    Triple(app, bundles, allowUniversal)
                 }
-                .combine(prefs.disablePatchVersionCompatCheck.flow) { (allowUniversal, bundles), allowIncompatible ->
-                    Triple(allowUniversal, bundles, allowIncompatible)
+                .combine(prefs.disablePatchVersionCompatCheck.flow) { scoped, allowIncompatible ->
+                    scoped to allowIncompatible
                 }
-                .collect { (allowUniversal, bundles, allowIncompatible) ->
+                .collect { (scoped, allowIncompatible) ->
+                    val (app, bundles, allowUniversal) = scoped
                     allowUniversalPatches = allowUniversal
                     val visibleBundles = if (allowUniversal) {
                         bundles
                     } else {
                         bundles.map(PatchBundleInfo.Scoped::withoutUniversalPatches)
                     }
+                    scopedPatchConfiguration.value = null
                     bundleInfoFlowInternal.value = visibleBundles
                     validateBundleRecommendation(visibleBundles)
                     removeDeletedPatchesFromSavedSelection()
                     pruneSelectionForAvailability(visibleBundles, allowIncompatible)
+                    scopedPatchConfiguration.value = ScopedPatchConfiguration(app, visibleBundles, allowIncompatible)
                 }
         }
 
@@ -600,7 +617,7 @@ class SelectedAppInfoViewModel(
     }
 
     private fun loadProfileConfiguration(id: Int) {
-        viewModelScope.launch(Dispatchers.Default) {
+        profileLoadJob = viewModelScope.launch(Dispatchers.Default) {
             bundleRepository.awaitReady()
             val profile = patchProfileRepository.getProfile(id) ?: run {
                 withContext(Dispatchers.Main) {
@@ -707,9 +724,9 @@ class SelectedAppInfoViewModel(
         }
     }
 
-    private fun applySavedSelectionPayload(payload: PatchProfilePayload) {
+    private fun applySavedSelectionPayload(payload: PatchProfilePayload): Job {
         val hasPayloadOptions = payload.bundles.any { it.options.isNotEmpty() }
-        viewModelScope.launch(Dispatchers.Default) {
+        return viewModelScope.launch(Dispatchers.Default) {
             bundleRepository.awaitReady()
             val sourcesList = bundleRepository.sources.first()
             val bundleInfoSnapshot = bundleRepository.bundleInfoFlow.first()
@@ -1712,10 +1729,9 @@ class SelectedAppInfoViewModel(
     }
 
     fun getOptionsFiltered(bundles: List<PatchBundleInfo.Scoped>) = options.filtered(bundles)
-    suspend fun hasSetRequiredOptions(patchSelection: PatchSelection) = bundleInfoFlow
-        .first()
-        .requiredOptionsSet(
-            allowIncompatible = prefs.disablePatchVersionCompatCheck.get(),
+    internal fun hasSetRequiredOptions(scoped: ScopedPatchConfiguration, patchSelection: PatchSelection) =
+        scoped.bundles.requiredOptionsSet(
+            allowIncompatible = scoped.allowIncompatible,
             isSelected = { bundle, patch -> patch.name in patchSelection[bundle.uid].orEmpty() },
             optionsForPatch = { bundle, patch -> options[bundle.uid]?.get(patch.name) },
         )
@@ -1746,14 +1762,28 @@ class SelectedAppInfoViewModel(
         temporaryLocalCleanupPaths.clear()
     }
 
-    suspend fun getPatcherParams(): Patcher.ViewModelParams {
+    internal suspend fun awaitPatchConfiguration(): ScopedPatchConfiguration {
+        profileLoadJob?.join()
+        savedConfigurationLoadJob?.join()
         configurationUpdateJob?.join()
         selectionLoadJob?.join()
         optionsLoadJob?.join()
-        val allowIncompatible = prefs.disablePatchVersionCompatCheck.get()
-        val bundles = bundleInfoFlow.first()
+        return awaitScopedBundles()
+    }
+
+    internal fun isCurrentPatchConfiguration(scoped: ScopedPatchConfiguration) =
+        scopedPatchConfiguration.value === scoped && selectedAppState.value == scoped.app
+
+    private suspend fun awaitScopedBundles(): ScopedPatchConfiguration =
+        combine(selectedAppState, scopedPatchConfiguration) { app, scoped ->
+            scoped?.takeIf { it.app == app }
+        }.filterNotNull().first(::isCurrentPatchConfiguration)
+
+    suspend fun getPatcherParams(): Patcher.ViewModelParams {
         val profile = profileId?.let { patchProfileRepository.getProfile(it) }
         val chooseInstallerPerInstall = prefs.chooseInstallerPerInstall.get()
+        val globalSignatureWorkflow = prefs.injectSignatureMetadataAfterPatching.get()
+        val (target, bundles, allowIncompatible) = awaitPatchConfiguration()
         val profileInstallerToken = profile?.installerToken?.takeIf { storedToken ->
             shouldApplyProfileInstallerPreference(
                 chooseInstallerPerInstall = chooseInstallerPerInstall,
@@ -1764,13 +1794,12 @@ class SelectedAppInfoViewModel(
                 )
             )
         }
-        val globalSignatureWorkflow = prefs.injectSignatureMetadataAfterPatching.get()
         val rememberedWorkflow = inputSelectionPayload?.signatureWorkflow?.takeIf { it.remembered }
         val injectSignature = rememberedWorkflow?.enabled
             ?: profile?.payload?.signatureWorkflow?.enabled
             ?: globalSignatureWorkflow
         return Patcher.ViewModelParams(
-            selectedApp = selectedApp,
+            selectedApp = target,
             selectedPatches = getPatches(bundles, allowIncompatible),
             deferredRenameSelection = persistConfiguration && (selectionState as? SelectionState.Customized)
                 ?.let { bundles.selectsPackageRename(it.patchSelection) } == true,
@@ -1830,12 +1859,12 @@ class SelectedAppInfoViewModel(
             selection?.let(::rememberBundleSelections)
             selectionState = selection?.let(SelectionState::Customized) ?: SelectionState.Default
 
-            val filteredOptions = withContext(Dispatchers.Default) {
-                if (filterOptions) {
-                    options.filtered(bundleInfoFlow.first())
-                } else {
-                    options
-                }
+            val scoped = if (filterOptions || (persistConfiguration && persistState)) awaitScopedBundles() else null
+            val filteredOptions = if (filterOptions) {
+                val bundles = requireNotNull(scoped).bundles
+                withContext(Dispatchers.Default) { options.filtered(bundles) }
+            } else {
+                options
             }
             withContext(Dispatchers.Main) {
                 replaceOptions(filteredOptions)
@@ -1843,11 +1872,11 @@ class SelectedAppInfoViewModel(
 
             if (!persistConfiguration || !persistState) return@launch
             withContext(Dispatchers.Default) {
-                val scoped = bundleInfoFlow.first()
+                val bundles = requireNotNull(scoped).bundles
                 // A rename patch chooses its package during execution. Save its configuration once the APK exists.
-                if (selection != null && scoped.selectsPackageRename(selection)) return@withContext
-                val preserve = scoped.associate { it.uid to it.otherBuildPatches }.filterValues { it.isNotEmpty() }
-                val seenPatchesByBundle = scoped.associate { bundle ->
+                if (selection != null && bundles.selectsPackageRename(selection)) return@withContext
+                val preserve = bundles.associate { it.uid to it.otherBuildPatches }.filterValues { it.isNotEmpty() }
+                val seenPatchesByBundle = bundles.associate { bundle ->
                     bundle.uid to bundle.patches.map(PatchInfo::name).toSet()
                 }
                 if (selection != null || preserve.isNotEmpty()) {

@@ -83,6 +83,8 @@ import app.universal.patch.manager.domain.installer.root.requireSuccess
 import app.universal.patch.manager.domain.installer.root.suspendRootMountForPackageInstall
 import app.universal.patch.manager.domain.installer.root.verifiedStockSet
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.patcher.worker.forOutputWithoutRevisionRecord
+import app.universal.patch.manager.patcher.worker.readPatchedSelection
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.manager.SignatureMetadataInjectionMode
 import app.universal.patch.manager.domain.manager.SignatureMetadataInjectorManager
@@ -2656,10 +2658,9 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
 
             val rememberSignatureWorkflow = input.rememberSignatureWorkflow &&
                 (signatureWorkflowCompleted || hasOriginalSignatureMetadata())
-            val selectionPayload = patchBundleRepository.snapshotSelection(
-                sanitizedSelectionFinal,
-                sanitizedOptionsFinal
-            )?.copy(
+            val selectionPayload = (outputFile.readPatchedSelection()
+                ?: patchBundleRepository.snapshotSelection(sanitizedSelectionFinal, sanitizedOptionsFinal)
+                    ?.forOutputWithoutRevisionRecord(outputFile))?.copy(
                 signatureWorkflow = PatchProfilePayload.SignatureWorkflow(
                     enabled = signatureWorkflowCompleted,
                     remembered = rememberSignatureWorkflow,
@@ -2673,12 +2674,19 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 patchSelection = sanitizedSelectionFinal,
                 useMount = usingMountInstall
             )
+            val existingFinalPackageEntry = installedAppRepository.get(finalPackageName)
+            val retainedEntry = if (installType == InstallType.SAVED) {
+                installedAppRepository.retainedCopyAfterUninstall(existingFinalPackageEntry)
+            } else {
+                null
+            }
             val savedEntriesForPackage = installedAppRepository.getByInstallType(InstallType.SAVED)
                 .filter { savedApp ->
                     isSavedAppEntryForPackage(savedApp.currentPackageName, finalPackageName)
-                }
+                } + listOfNotNull(retainedEntry)
             val sourceSavedEntry = installedApp?.takeIf { sourceEntry ->
-                sourceEntry.installType == InstallType.SAVED &&
+                (sourceEntry.installType == InstallType.SAVED ||
+                    sourceEntry.currentPackageName == retainedEntry?.currentPackageName) &&
                     (
                         isSavedAppEntryForPackage(
                             sourceEntry.currentPackageName,
@@ -2688,25 +2696,39 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                             sourceEntry.originalPackageName == finalPackageName
                     )
             }
-            val replacementSourceSavedEntry = sourceSavedEntry
-                ?.takeUnless { disableSavedAppOverwrite }
             val savedEntryIdentities = mutableMapOf<String, String>()
             savedEntriesForPackage.forEach { savedApp ->
                 savedEntryIdentities[savedApp.currentPackageName] = savedEntryIdentity(savedApp)
             }
             val matchingSavedEntries = savedEntriesForPackage.filter { savedApp ->
-                savedEntryIdentities[savedApp.currentPackageName] == newVariantIdentity
+                savedEntryIdentities[savedApp.currentPackageName] == newVariantIdentity &&
+                    installedAppRepository.savedApkMatchesPackage(savedApp, finalPackageName)
             }
-            val matchingSavedEntry = if (disableSavedAppOverwrite) {
-                null
-            } else {
-                replacementSourceSavedEntry ?: matchingSavedEntries.firstOrNull()
+            val sameRunSavedEntry = sourceSavedEntry?.takeIf {
+                savedPatchedApp && it.currentPackageName == currentSourceEntryKey
+            }
+            val matchingSavedEntry = when {
+                sameRunSavedEntry != null -> sameRunSavedEntry
+                disableSavedAppOverwrite -> null
+                else -> {
+                    val configuration = buildSavedAppVariantIdentity(
+                        finalVersion, selectionPayload, sanitizedSelectionFinal, usingMountInstall,
+                        includeVersions = false
+                    )
+                    sourceSavedEntry?.takeIf { currentSourceEntryKey != null }
+                        ?: matchingSavedEntries.maxByOrNull { it.createdAt }
+                        ?: savedEntriesForPackage
+                            .sortedByDescending { it.createdAt }
+                            .firstOrNull {
+                                savedEntryIdentity(it, includeVersions = false) == configuration &&
+                                    installedAppRepository.savedApkMatchesPackage(it, finalPackageName)
+                            }
+                }
             }
             val persistedInstallType = installType
             val shouldArchiveExistingVisibleEntry = persistedInstallType != InstallType.SAVED
-            val existingFinalPackageEntry = installedAppRepository.get(finalPackageName)
             val existingInstalledEntry = existingFinalPackageEntry?.takeIf {
-                it.installType != InstallType.SAVED
+                it.installType != InstallType.SAVED && retainedEntry == null
             }
             val existingSavedEntryAtBaseKey = existingFinalPackageEntry?.takeIf {
                 it.installType == InstallType.SAVED
@@ -2714,20 +2736,28 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             val effectiveShouldSaveForLater = shouldSaveForLater
             val existingInstalledIdentity = existingInstalledEntry?.let { savedEntryIdentity(it) }
             val existingSavedEntryIdentity = existingSavedEntryAtBaseKey?.let { savedEntryIdentity(it) }
+            val savedInCurrentRunAtBaseKey = savedPatchedApp && currentSourceEntryKey == finalPackageName
             val savedVariantAlreadyInstalled =
                 persistedInstallType == InstallType.SAVED &&
-                    !disableSavedAppOverwrite &&
+                    sameRunSavedEntry == null &&
+                    (!disableSavedAppOverwrite || savedInCurrentRunAtBaseKey) &&
                     existingInstalledEntry != null &&
                     existingInstalledIdentity == newVariantIdentity
+            val archiveExistingSavedEntry = if (disableSavedAppOverwrite) {
+                !savedInCurrentRunAtBaseKey
+            } else {
+                existingSavedEntryIdentity != null && existingSavedEntryIdentity != newVariantIdentity &&
+                    (!effectiveShouldSaveForLater || matchingSavedEntry?.currentPackageName != finalPackageName) &&
+                    existingSavedEntryIdentity !in savedEntryIdentities
+                        .filterKeys { it != finalPackageName }.values
+            }
             val pendingHistoricalEntry: PendingHistoricalSavedEntry? = when {
                 disableSavedAppOverwrite &&
                     effectiveShouldSaveForLater &&
-                    persistedInstallType != InstallType.SAVED &&
                     shouldArchiveExistingVisibleEntry &&
+                    !savedInCurrentRunAtBaseKey &&
                     existingInstalledEntry != null &&
-                    existingInstalledIdentity != null &&
-                    existingInstalledIdentity != newVariantIdentity &&
-                    existingInstalledIdentity !in savedEntryIdentities.values ->
+                    existingInstalledIdentity != null ->
                     installedAppRepository.prepareHistoricalSavedEntry(
                         sourceApp = existingInstalledEntry,
                         targetPackageName = buildSavedAppEntryKey(
@@ -2735,16 +2765,8 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                             existingInstalledIdentity
                         )
                     )
-                disableSavedAppOverwrite &&
-                    effectiveShouldSaveForLater &&
-                    persistedInstallType != InstallType.SAVED &&
-                    shouldArchiveExistingVisibleEntry &&
-                    existingSavedEntryAtBaseKey != null &&
-                    existingSavedEntryIdentity != null &&
-                    existingSavedEntryIdentity != newVariantIdentity &&
-                    existingSavedEntryIdentity !in savedEntryIdentities
-                        .filterKeys { it != existingSavedEntryAtBaseKey.currentPackageName }
-                        .values ->
+                shouldArchiveExistingVisibleEntry && archiveExistingSavedEntry &&
+                    existingSavedEntryAtBaseKey != null && existingSavedEntryIdentity != null ->
                     installedAppRepository.prepareHistoricalSavedEntry(
                         sourceApp = existingSavedEntryAtBaseKey,
                         targetPackageName = buildSavedAppEntryKey(
@@ -2765,7 +2787,9 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                     val canUseBaseKey = savedEntriesForPackage.isEmpty() &&
                         (existingFinalPackageEntry == null || existingFinalPackageEntry.installType == InstallType.SAVED)
                     if (canUseBaseKey) finalPackageName
-                    else buildSavedAppEntryKey(finalPackageName, newVariantIdentity)
+                    else installedAppRepository.availableSavedEntryKey(
+                        buildSavedAppEntryKey(finalPackageName, newVariantIdentity)
+                    )
                 }
             } else {
                 finalPackageName
@@ -2878,7 +2902,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 ?.let(::File)
                 ?.isFile == true
             val preservedSavedEntry = if (!persistedEntryHasRetainedRepatchInput) {
-                sequenceOf(sourceSavedEntry)
+                sequenceOf(matchingSavedEntry, sourceSavedEntry)
                     .plus(matchingSavedEntries.asSequence())
                     .filterNotNull()
                     .distinctBy(InstalledApp::currentPackageName)
@@ -2904,8 +2928,8 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             runPostCommitPersistenceStep(
                 "Failed to clean up saved app references after persistence"
             ) {
-                if (persistedInstallType != InstallType.SAVED) {
-                    sourceSavedEntry?.takeIf {
+                if (persistedInstallType != InstallType.SAVED && savedCopyWritten) {
+                    matchingSavedEntry?.takeIf {
                         it.currentPackageName != persistedPackageName &&
                             it.currentPackageName != preservedSavedEntryKey
                     }?.let { sourceEntry ->
@@ -2914,7 +2938,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                             savedEntryCleanupTarget
                         )
                     }
-                    replacementSourceSavedEntry
+                    matchingSavedEntry
                         ?.takeUnless { it.currentPackageName == preservedSavedEntryKey }
                         ?.let { sourceEntry ->
                             if (sourceEntry.currentPackageName != persistedPackageName) {
@@ -2936,12 +2960,14 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                                 }?.delete()
                             }
                         }
-                    collapseMatchingSavedEntriesForInstalledVariant(
-                        packageName = finalPackageName,
-                        installedPackageName = persistedPackageName,
-                        variantIdentity = newVariantIdentity,
-                        preservedEntryKey = preservedSavedEntryKey
-                    )
+                    if (!disableSavedAppOverwrite) {
+                        collapseMatchingSavedEntriesForInstalledVariant(
+                            packageName = finalPackageName,
+                            installedPackageName = persistedPackageName,
+                            variantIdentity = newVariantIdentity,
+                            preservedEntryKey = preservedSavedEntryKey
+                        )
+                    }
                 }
                 if (
                     effectiveShouldSaveForLater &&
@@ -2957,7 +2983,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                             savedEntryCleanupTarget
                         )
                     }
-                    replacementSourceSavedEntry
+                    matchingSavedEntry
                         ?.takeUnless { it.currentPackageName == preservedSavedEntryKey }
                         ?.let { sourceEntry ->
                             if (
@@ -3226,7 +3252,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             ensureExportMetadata()
             val exportSucceeded = runCatching {
                 withContext(Dispatchers.IO) {
-                    app.contentResolver.openOutputStream(targetUri)
+                    app.contentResolver.openOutputStream(targetUri, "wt")
                         ?.use { stream -> Files.copy(outputFile.toPath(), stream) }
                         ?: throw IOException("Could not open output stream for export")
                 }
@@ -6018,13 +6044,14 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         }
     }
 
-    private suspend fun savedEntryIdentity(installedApp: InstalledApp): String {
+    private suspend fun savedEntryIdentity(installedApp: InstalledApp, includeVersions: Boolean = true): String {
         val patchSelection = installedAppRepository.getAppliedPatches(installedApp.currentPackageName)
         return buildSavedAppVariantIdentity(
             appVersion = installedApp.version,
             selectionPayload = installedApp.selectionPayload,
             patchSelection = patchSelection,
-            useMount = installedApp.useMount
+            useMount = installedApp.useMount,
+            includeVersions = includeVersions
         )
     }
 
@@ -6042,7 +6069,9 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                     isSavedAppEntryForPackage(savedEntry.currentPackageName, packageName)
             }
             .forEach { savedEntry ->
-                if (savedEntryIdentity(savedEntry) != variantIdentity) return@forEach
+                if (savedEntryIdentity(savedEntry) != variantIdentity ||
+                    !installedAppRepository.savedApkMatchesPackage(savedEntry, packageName)
+                ) return@forEach
                 installedAppRepository.migrateAutoPatchTarget(
                     savedEntry.currentPackageName,
                     cleanupTargetPackageName

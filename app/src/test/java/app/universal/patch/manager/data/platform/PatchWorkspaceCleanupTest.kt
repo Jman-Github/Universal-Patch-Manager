@@ -48,11 +48,18 @@ class PatchWorkspaceCleanupTest {
         val orphan = batch.resolve("batch_orphan.apk").apply { writeText("orphan") }
         val manual = batch.resolve("batch_manual.apk").apply { writeText("manual") }
         val automatic = batch.resolve("batch_auto.apk").apply { writeText("automatic") }
+        val orphanSelection = orphan.patchedSelectionFile().apply { writeText("selection") }
+        val missingOutputSelection = batch.resolve("batch_missing.apk").patchedSelectionFile()
+            .apply { writeText("selection without an APK") }
+        val manualSelection = manual.patchedSelectionFile().apply { writeText("manual selection") }
         val unrelated = batch.resolve("unknown.apk").apply { writeText("other") }
+        val unrelatedSelection = unrelated.patchedSelectionFile().apply { writeText("other selection") }
+
         val cleanup = PatchWorkspaceCleanup(root.resolve("ephemeral"), batch)
-        assertEquals(1, cleanup.pruneRestoredBatchOutputs(listOf(manual.path, automatic.path)))
-        assertFalse(orphan.exists())
-        listOf(manual, automatic, unrelated).forEach { assertTrue(it.isFile) }
+
+        assertEquals(3, cleanup.pruneRestoredBatchOutputs(listOf(manual.path, automatic.path)))
+        listOf(orphan, orphanSelection, missingOutputSelection).forEach { assertFalse(it.exists()) }
+        listOf(manual, automatic, manualSelection, unrelated, unrelatedSelection).forEach { assertTrue(it.isFile) }
         assertEquals(0, cleanup.pruneRestoredBatchOutputs(emptyList()))
         assertTrue(manual.isFile)
         assertTrue(automatic.isFile)
@@ -66,11 +73,30 @@ class PatchWorkspaceCleanupTest {
             writeText("unpublished")
             assertTrue(setLastModified(1L))
         }
+        val pendingSelection = pending.patchedSelectionFile().apply { writeText("selection") }
         assertEquals(0, cleanup.pruneRestoredBatchOutputs(emptyList()))
         assertTrue(pending.isFile)
-        assertEquals(1, PatchWorkspaceCleanup(root.resolve("ephemeral"), batch)
+        assertTrue(pendingSelection.isFile)
+        assertEquals(2, PatchWorkspaceCleanup(root.resolve("ephemeral"), batch)
             .pruneRestoredBatchOutputs(emptyList()))
         assertFalse(pending.exists())
+        assertFalse(pendingSelection.exists())
+    }
+
+    @Test
+    fun prunesObsoleteBatchSelectionAlongsideResults() = inDirectory { root ->
+        val batch = root.resolve("batch").apply { mkdirs() }
+        val retained = batch.resolve("batch_retained.apk").apply { writeText("retained") }
+        val retainedSelection = retained.patchedSelectionFile().apply { writeText("retained selection") }
+        val obsoleteSelection = batch.resolve("batch_obsolete.apk").patchedSelectionFile().apply {
+            writeText("obsolete selection")
+        }
+        val cleanup = PatchWorkspaceCleanup(root.resolve("ephemeral"), batch)
+
+        assertEquals(1, cleanup.pruneBatchOutputs(listOf(retained.path), null))
+        assertFalse(obsoleteSelection.exists())
+        assertTrue(retained.isFile)
+        assertTrue(retainedSelection.isFile)
     }
 
     @Test

@@ -11,7 +11,8 @@ fun buildSavedAppVariantIdentity(
     appVersion: String,
     selectionPayload: PatchProfilePayload?,
     patchSelection: PatchSelection = emptyMap(),
-    useMount: Boolean?
+    useMount: Boolean?,
+    includeVersions: Boolean = true
 ): String {
     val normalizedVersion = appVersion.ifBlank { UNSPECIFIED_SAVED_APP_VERSION }
     val patchMode = when (useMount) {
@@ -26,8 +27,10 @@ fun buildSavedAppVariantIdentity(
             buildString {
                 append("uid=")
                 append(bundle.bundleUid)
-                append("|version=")
-                append(bundle.version.orEmpty())
+                if (includeVersions) {
+                    append("|version=")
+                    append(bundle.version.orEmpty())
+                }
                 append("|patches=")
                 append(bundle.patches.sorted().joinToString(separator = ","))
                 append("|options=")
@@ -35,10 +38,12 @@ fun buildSavedAppVariantIdentity(
             }
         }
         ?: patchSelection.toSortedMap().entries.joinToString(separator = ";") { (uid, patches) ->
-            "uid=$uid|patches=${patches.sorted().joinToString(separator = ",")}"
+            val patchIds = patches.sorted().joinToString(separator = ",")
+            if (includeVersions) "uid=$uid|patches=$patchIds" else "uid=$uid|patches=$patchIds|options=none"
         }.ifBlank { "none" }
 
-    return "appVersion=$normalizedVersion;patchMode=$patchMode;$canonicalBundles"
+    val configuration = "patchMode=$patchMode;$canonicalBundles"
+    return if (includeVersions) "appVersion=$normalizedVersion;$configuration" else configuration
 }
 
 private fun canonicalizeBundleOptions(

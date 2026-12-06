@@ -894,7 +894,7 @@ class BatchPatcherViewModel(
         val source = patchedFile(key)
         val success = source != null && runCatching {
             withContext(Dispatchers.IO) {
-                app.contentResolver.openOutputStream(target)
+                app.contentResolver.openOutputStream(target, "wt")
                     ?.use { output -> source.inputStream().use { it.copyTo(output) } }
                     ?: throw IOException("Could not open output stream for export")
             }

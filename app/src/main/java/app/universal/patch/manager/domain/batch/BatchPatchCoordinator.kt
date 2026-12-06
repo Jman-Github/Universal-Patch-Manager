@@ -18,7 +18,10 @@ import androidx.compose.runtime.toMutableStateList
 import androidx.work.WorkInfo
 import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
+import app.universal.patch.manager.data.platform.patchedSelectionFile
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.patcher.worker.forOutputWithoutRevisionRecord
+import app.universal.patch.manager.patcher.worker.readPatchedSelection
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import app.universal.patch.manager.data.room.apps.installed.InstalledApp
 import app.universal.patch.manager.domain.installer.InstallResult
@@ -549,6 +552,8 @@ class BatchPatchCoordinator(
                             var resolvedItem = item.copy(
                                 version = patchResult.inputVersionName ?: item.version,
                                 versionCode = patchResult.inputVersionCode ?: item.versionCode,
+                                selectionPayload = output.readPatchedSelection()
+                                    ?: item.selectionPayload?.forOutputWithoutRevisionRecord(output),
                                 repatchSourcePath = patchResult.repatchSourcePath,
                                 hadPatchFailures = patchResult.hadPatchFailures
                             )
@@ -602,6 +607,7 @@ class BatchPatchCoordinator(
                                     state = BatchItemState.SUCCEEDED,
                                     version = resolvedItem.version,
                                     versionCode = resolvedItem.versionCode,
+                                    selectionPayload = resolvedItem.selectionPayload,
                                     repatchSourcePath = persistedItem.repatchSourcePath,
                                     sourceEntryKey = persistedItem.sourceEntryKey,
                                     patchedFile = persistedItem.file,
@@ -622,6 +628,7 @@ class BatchPatchCoordinator(
                         }
                     } finally {
                         signatureMetadataSource?.delete()
+                        output.patchedSelectionFile().delete()
                         if (!keepOutput) output.delete()
                         if (!keepRepatchSource) {
                             fs.deleteRepatchInputStagingFile(repatchSourcePath)
@@ -1081,11 +1088,7 @@ class BatchPatchCoordinator(
             ?: item.version
             ?: "unknown"
         val finalPackageName = info?.packageName ?: item.packageName
-        val selectionPayload = (item.selectionPayload
-            ?: patchBundleRepository.snapshotSelection(
-                item.selection,
-                item.options
-            ))?.copy(signatureWorkflow = item.signatureWorkflow)
+        val selectionPayload = persistedSelectionPayload(item, output)
         val identity = buildSavedAppVariantIdentity(
             version,
             selectionPayload,
@@ -1096,6 +1099,9 @@ class BatchPatchCoordinator(
         val overwriteDisabled = mutableState.value?.scheduled != true &&
             prefs.enableSavedApps.get() && prefs.disableSavedAppOverwrite.get()
         val sourceEntry = item.sourceEntryKey?.let { installedAppRepository.get(it) }
+        val retainedEntry = if (overwriteDisabled) null else {
+            installedAppRepository.retainedCopyAfterUninstall(installedAppRepository.get(finalPackageName))
+        }
         val automaticSourceIdentity = sourceEntry
             ?.takeIf { mutableState.value?.scheduled == true }
             ?.let { savedVariantIdentity(it) }
@@ -1104,7 +1110,8 @@ class BatchPatchCoordinator(
             // then keeps its own saved entry instead of replacing that source in turn.
             ?.takeUnless { sharesBatchSourceEntry(mutableState.value?.items.orEmpty(), item) }
             ?.takeIf { sourceEntry ->
-                sourceEntry.installType == InstallType.SAVED &&
+                (sourceEntry.installType == InstallType.SAVED ||
+                    sourceEntry.currentPackageName == retainedEntry?.currentPackageName) &&
                     (
                         isSavedAppEntryForPackage(
                             sourceEntry.currentPackageName,
@@ -1119,24 +1126,31 @@ class BatchPatchCoordinator(
         val matchingEntryKey = if (overwriteDisabled) {
             null
         } else {
+            val candidates = (installedAppRepository.getByInstallType(InstallType.SAVED)
+                .filter { isSavedAppEntryForPackage(it.currentPackageName, finalPackageName) } + listOfNotNull(retainedEntry))
+                .sortedByDescending { it.createdAt }
+            val configuration = buildSavedAppVariantIdentity(
+                version, selectionPayload, item.selection, item.useMount, includeVersions = false
+            )
             replacementSourceSavedEntry?.currentPackageName
-                ?: installedAppRepository.getByInstallType(InstallType.SAVED)
-                    .firstOrNull { savedEntry ->
-                        isSavedAppEntryForPackage(
-                            savedEntry.currentPackageName,
-                            finalPackageName
-                        ) && savedVariantIdentity(savedEntry) in
-                            setOfNotNull(identity, automaticSourceIdentity)
-                    }
+                ?: candidates.firstOrNull {
+                    savedVariantIdentity(it) in setOfNotNull(identity, automaticSourceIdentity) &&
+                        installedAppRepository.savedApkMatchesPackage(it, finalPackageName)
+                }?.currentPackageName
+                ?: findSavedEntryWithMatchingConfiguration(item, candidates, finalPackageName, configuration)
                     ?.currentPackageName
         }
-        val savedEntryKey = selectBatchSavedEntryKey(
+        val candidateEntryKey = selectBatchSavedEntryKey(
             packageName = finalPackageName,
             variantIdentity = identity,
             overwriteDisabled = overwriteDisabled,
             matchingEntryKey = matchingEntryKey,
             uniqueSuffix = UUID.randomUUID().toString().replace("-", "").take(8)
         )
+        val savedEntryKey = matchingEntryKey
+            ?: installedAppRepository.availableSavedEntryKey(candidateEntryKey)
+        val replacedSavedEntry = replacementSourceSavedEntry
+            ?: matchingEntryKey?.let { installedAppRepository.get(it) }
         val savedOutput = fs.getPatchedAppFile(savedEntryKey, version)
         val savedOutputDirectory = requireNotNull(savedOutput.parentFile)
         val copiedOutput = output.absolutePath != savedOutput.absolutePath
@@ -1240,8 +1254,8 @@ class BatchPatchCoordinator(
                     )
                 }
             }
-        replacementSourceSavedEntry
-            ?.takeUnless { preserveSourceSavedEntry }
+        replacedSavedEntry
+            ?.takeUnless { preserveSourceSavedEntry && it == sourceSavedEntry }
             ?.takeIf { canDeleteReplacedSavedEntry(sourceMigrationSucceeded) }
             ?.let { sourceEntry ->
                 runPostCommitStep(
@@ -1279,9 +1293,7 @@ class BatchPatchCoordinator(
             ?: persistedSavedEntry
         if (copiedOutput) {
             runPostCommitStep("Failed to remove the temporary batch patched APK") {
-                check(output.delete() || !output.exists()) {
-                    "The temporary batch patched APK could not be removed"
-                }
+                fs.deleteTemporaryBatchPatchOutput(output)
             }
         }
         return PersistedBatchPatchedItem(
@@ -2754,6 +2766,13 @@ class BatchPatchCoordinator(
         return pm.getPackageInfo(packageName) == null
     }
 
+    private suspend fun persistedSelectionPayload(item: BatchPatchItem, output: File?): PatchProfilePayload? {
+        val payload = item.selectionPayload ?: patchBundleRepository.snapshotSelection(item.selection, item.options)
+            ?.let { if (output == null) it else it.forOutputWithoutRevisionRecord(output) }
+        return payload?.withPatchTimeIfMissing(output?.lastModified() ?: 0L)
+            ?.copy(signatureWorkflow = item.signatureWorkflow)
+    }
+
     private suspend fun persistInstalledPatchedItem(
         item: BatchPatchItem,
         sourceFile: File,
@@ -2765,11 +2784,7 @@ class BatchPatchCoordinator(
         val version = info?.versionName?.takeIf(String::isNotBlank)
             ?: item.version
             ?: "unknown"
-        val selectionPayload = (item.selectionPayload
-            ?: patchBundleRepository.snapshotSelection(
-                item.selection,
-                item.options
-            ))?.copy(signatureWorkflow = item.signatureWorkflow)
+        val selectionPayload = persistedSelectionPayload(item, sourceFile)
         val variantIdentity = buildSavedAppVariantIdentity(
             version,
             selectionPayload,
@@ -2788,30 +2803,57 @@ class BatchPatchCoordinator(
                         ) || sourceEntry.originalPackageName == item.packageName
                     )
             }
-        val matchingSavedEntries = (
-            findMatchingSavedEntriesForInstalledVariant(
-                targetPackage = targetPackage,
-                originalPackageName = item.packageName,
-                variantIdentity = variantIdentity
-            ) + listOfNotNull(sourceSavedEntry)
-        ).distinctBy(InstalledApp::currentPackageName)
+        val overwriteDisabled = mutableState.value?.scheduled != true &&
+            prefs.enableSavedApps.get() && prefs.disableSavedAppOverwrite.get()
+        val matchingSavedEntries = if (overwriteDisabled) {
+            listOfNotNull(sourceSavedEntry?.takeIf { savedEntry ->
+                item.savedForLater && fs.getPatchedAppFile(
+                    savedEntry.currentPackageName, savedEntry.version
+                ).absolutePath == sourceFile.absolutePath
+            })
+        } else {
+            val candidates = installedAppRepository.getByInstallType(InstallType.SAVED)
+                .filter { savedEntry ->
+                    isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) ||
+                        savedEntry.originalPackageName == item.packageName ||
+                        savedEntry.originalPackageName == targetPackage
+                }
+            val exactMatches = candidates.filter {
+                savedVariantIdentity(it) == variantIdentity &&
+                    installedAppRepository.savedApkMatchesPackage(it, targetPackage)
+            }
+            val matches = (exactMatches + listOfNotNull(sourceSavedEntry))
+                .distinctBy(InstalledApp::currentPackageName)
+            matches.ifEmpty {
+                val configuration = buildSavedAppVariantIdentity(
+                    version, selectionPayload, item.selection, item.useMount, includeVersions = false
+                )
+                val candidatesForPackage = candidates
+                    .filter { isSavedAppEntryForPackage(it.currentPackageName, targetPackage) }
+                    .sortedByDescending { it.createdAt }
+                listOfNotNull(
+                    findSavedEntryWithMatchingConfiguration(item, candidatesForPackage, targetPackage, configuration)
+                )
+            }
+        }
         val existingTargetEntry = installedAppRepository.get(targetPackage)
         val replacementSortOrder = existingTargetEntry?.sortOrder
             ?: matchingSavedEntries.minByOrNull(InstalledApp::sortOrder)?.sortOrder
-
-        val pendingHistoricalEntry = if (mutableState.value?.scheduled == true) null else {
-            prepareReplacedInstalledVariant(
-                targetPackage = targetPackage,
-                originalPackageName = item.packageName,
-                newVariantIdentity = variantIdentity
-            )
-        }
 
         val installedCopy = fs.getPatchedAppFile(targetPackage, version)
         val copiedInstalledOutput = !sourceFile.absolutePath.equals(
             installedCopy.absolutePath,
             ignoreCase = true
         )
+        val pendingHistoricalEntry = if (
+            existingTargetEntry != null && mutableState.value?.scheduled != true &&
+            (copiedInstalledOutput || existingTargetEntry.version != version) &&
+            matchingSavedEntries.none { it.currentPackageName == targetPackage }
+        ) {
+            prepareReplacedInstalledVariant(existingTargetEntry, item.packageName, variantIdentity, overwriteDisabled)
+        } else {
+            null
+        }
         val installedCopyDirectory = requireNotNull(installedCopy.parentFile)
         val stagingInstalledCopy = installedCopyDirectory.resolve(
             ".${installedCopy.name}.${UUID.randomUUID()}.tmp"
@@ -2946,14 +2988,13 @@ class BatchPatchCoordinator(
                     savedEntryCleanupTarget
                 )
             }
-            if (
-                migrationSucceeded &&
-                savedEntry.currentPackageName != targetPackage
-            ) {
+            if (migrationSucceeded) {
                 runPostCommitStep(
                     "Failed to clean up installed saved entry ${savedEntry.currentPackageName}"
                 ) {
-                    installedAppRepository.delete(savedEntry)
+                    if (savedEntry.currentPackageName != targetPackage) {
+                        installedAppRepository.delete(savedEntry)
+                    }
                     fs.getPatchedAppFile(
                         savedEntry.currentPackageName,
                         savedEntry.version
@@ -2972,19 +3013,9 @@ class BatchPatchCoordinator(
             }
         }
 
-        val preservedSavedFile = preservedSavedEntry?.let { savedEntry ->
-            fs.getPatchedAppFile(savedEntry.currentPackageName, savedEntry.version)
-        }
-        val sourceFileBelongsToPreservedEntry = preservedSavedFile?.absolutePath
-            ?.equals(sourceFile.absolutePath, ignoreCase = true) == true
-        if (
-            !sourceFileBelongsToPreservedEntry &&
-            !sourceFile.absolutePath.equals(installedCopy.absolutePath, ignoreCase = true)
-        ) {
+        if (copiedInstalledOutput) {
             runPostCommitStep("Failed to remove the temporary installed batch APK") {
-                check(sourceFile.delete() || !sourceFile.exists()) {
-                    "The temporary installed batch APK could not be removed"
-                }
+                fs.deleteTemporaryBatchPatchOutput(sourceFile)
             }
         }
         runPostCommitStep("Failed to prune retained original APKs") {
@@ -2998,93 +3029,63 @@ class BatchPatchCoordinator(
     }
 
     private suspend fun prepareReplacedInstalledVariant(
-        targetPackage: String,
+        existingTargetEntry: InstalledApp,
         originalPackageName: String,
-        newVariantIdentity: String
+        newVariantIdentity: String,
+        keepPreviousCopy: Boolean
     ): PendingHistoricalSavedEntry? {
-        val savedEntriesForPackage = installedAppRepository
-            .getByInstallType(InstallType.SAVED)
-            .filter { savedEntry ->
-                isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) ||
-                    savedEntry.originalPackageName == originalPackageName ||
-                    savedEntry.originalPackageName == targetPackage
-            }
-        val savedEntryIdentities = mutableMapOf<String, String>()
-        savedEntriesForPackage.forEach { savedEntry ->
-            savedEntryIdentities[savedEntry.currentPackageName] = savedVariantIdentity(savedEntry)
+        val targetPackage = existingTargetEntry.currentPackageName
+        val previousIdentity = savedVariantIdentity(existingTargetEntry)
+        if (!keepPreviousCopy) {
+            if (previousIdentity == newVariantIdentity &&
+                installedAppRepository.savedApkMatchesPackage(existingTargetEntry, targetPackage)
+            ) return null
+            val previousVariantIsSaved = installedAppRepository.getByInstallType(InstallType.SAVED)
+                .any { savedEntry ->
+                    savedEntry.currentPackageName != targetPackage &&
+                        (isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) ||
+                            savedEntry.originalPackageName == originalPackageName ||
+                            savedEntry.originalPackageName == targetPackage) &&
+                        savedVariantIdentity(savedEntry) == previousIdentity &&
+                        installedAppRepository.savedApkMatchesPackage(savedEntry, targetPackage)
+                }
+            if (previousVariantIsSaved) return null
         }
+        return installedAppRepository.prepareHistoricalSavedEntry(
+            sourceApp = existingTargetEntry,
+            targetPackageName = buildSavedAppEntryKey(targetPackage, previousIdentity)
+        )
+    }
 
-        val existingTargetEntry = installedAppRepository.get(targetPackage) ?: return null
-        val existingInstalledEntry = existingTargetEntry.takeIf {
-            it.installType != InstallType.SAVED
-        }
-        val existingInstalledIdentity = existingInstalledEntry?.let {
-            savedVariantIdentity(it)
-        }
-        if (
-            existingInstalledEntry != null &&
-            existingInstalledIdentity != null &&
-            existingInstalledIdentity != newVariantIdentity &&
-            existingInstalledIdentity !in savedEntryIdentities.values
-        ) {
-            return installedAppRepository.prepareHistoricalSavedEntry(
-                sourceApp = existingInstalledEntry,
-                targetPackageName = buildSavedAppEntryKey(
-                    targetPackage,
-                    existingInstalledIdentity
-                )
-            )
-        }
-
-        val existingSavedEntryAtBaseKey = existingTargetEntry.takeIf {
-            it.installType == InstallType.SAVED
-        }
-        val existingSavedEntryIdentity = existingSavedEntryAtBaseKey?.let {
-            savedVariantIdentity(it)
-        }
-        return if (
-            existingSavedEntryAtBaseKey != null &&
-            existingSavedEntryIdentity != null &&
-            existingSavedEntryIdentity != newVariantIdentity &&
-            existingSavedEntryIdentity !in savedEntryIdentities
-                .filterKeys { it != existingSavedEntryAtBaseKey.currentPackageName }
-                .values
-        ) {
-            installedAppRepository.prepareHistoricalSavedEntry(
-                sourceApp = existingSavedEntryAtBaseKey,
-                targetPackageName = buildSavedAppEntryKey(
-                    targetPackage,
-                    existingSavedEntryIdentity
-                )
-            )
-        } else {
-            null
+    private suspend fun findSavedEntryWithMatchingConfiguration(
+        item: BatchPatchItem,
+        candidates: List<InstalledApp>,
+        packageName: String,
+        configuration: String
+    ): InstalledApp? {
+        // Another item can still refer to this APK even when its patch configuration matches.
+        val otherOutputPaths = mutableState.value?.items.orEmpty()
+            .asSequence()
+            .filter { it.key != item.key && it.hasAvailablePatchedFile }
+            .mapNotNull { it.patchedFile?.absolutePath }
+            .toSet()
+        return candidates.firstOrNull { entry ->
+            fs.getPatchedAppFile(entry.currentPackageName, entry.version).absolutePath !in otherOutputPaths &&
+                savedVariantIdentity(entry, includeVersions = false) == configuration &&
+                installedAppRepository.savedApkMatchesPackage(entry, packageName)
         }
     }
 
-    private suspend fun savedVariantIdentity(savedApp: InstalledApp): String =
+    private suspend fun savedVariantIdentity(savedApp: InstalledApp, includeVersions: Boolean = true): String =
         buildSavedAppVariantIdentity(
             appVersion = savedApp.version,
             selectionPayload = savedApp.selectionPayload,
             patchSelection = installedAppRepository.getAppliedPatches(
                 savedApp.currentPackageName
             ),
-            useMount = savedApp.useMount
+            useMount = savedApp.useMount,
+            includeVersions = includeVersions
         )
-
-    private suspend fun findMatchingSavedEntriesForInstalledVariant(
-        targetPackage: String,
-        originalPackageName: String,
-        variantIdentity: String
-    ): List<InstalledApp> = installedAppRepository
-        .getByInstallType(InstallType.SAVED)
-        .filter { savedEntry ->
-            val belongsToInstalledApp =
-                isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) ||
-                    savedEntry.originalPackageName == originalPackageName ||
-                    savedEntry.originalPackageName == targetPackage
-            belongsToInstalledApp && savedVariantIdentity(savedEntry) == variantIdentity
-        }
 
     private suspend fun runPostCommitStep(
         description: String,
@@ -3321,15 +3322,14 @@ class BatchPatchCoordinator(
                     appName = item.appName,
                     version = item.version,
                     versionCode = item.versionCode,
-                    selectionPayload = (item.selectionPayload
-                        ?: item.selection.takeIf { it.isNotEmpty() }?.let {
-                            runCatching {
-                                patchBundleRepository.snapshotSelection(
-                                    item.selection,
-                                    item.options
-                                )
-                            }.getOrNull()
-                        })?.copy(signatureWorkflow = item.signatureWorkflow),
+                    selectionPayload = try {
+                        persistedSelectionPayload(item, item.patchedFile)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Failed to retain the applied batch selection for ${item.key}", error)
+                        null
+                    },
                     bundles = item.bundles,
                     state = item.state.name,
                     message = item.message?.take(MAX_RESULT_MESSAGE_LENGTH),

@@ -282,27 +282,15 @@ class Filesystem(private val app: Application) {
         return batchPatchOutputsDir.resolve("batch_${safePackage}_${UUID.randomUUID()}.apk")
     }
 
+    internal fun deleteTemporaryBatchPatchOutput(file: File) {
+        if (!file.isFile || !file.isWithinDirectory(batchPatchOutputsDir)) return
+        check(file.delete() || !file.exists()) { "The temporary batch APK could not be removed" }
+    }
+
     fun pruneBatchPatchOutputFiles(
         retainedPaths: Collection<String>,
         olderThanTimestampMillis: Long? = null
-    ): Int {
-        val retainedCanonicalPaths = retainedPaths
-            .asSequence()
-            .filter(String::isNotBlank)
-            .map(::File)
-            .mapTo(mutableSetOf()) { it.safeCanonicalPath() }
-        return batchPatchOutputsDir.listFiles { file ->
-            file.isFile &&
-                file.name.startsWith("batch_") &&
-                file.name.endsWith(".apk", ignoreCase = true)
-        }.orEmpty().count { file ->
-            val oldEnough = olderThanTimestampMillis == null ||
-                file.lastModified() < olderThanTimestampMillis
-            oldEnough &&
-                file.safeCanonicalPath() !in retainedCanonicalPaths &&
-                file.delete()
-        }
-    }
+    ): Int = patchWorkspaceCleanup.pruneBatchOutputs(retainedPaths, olderThanTimestampMillis)
 
     // Code adapted from Morphe, see third-party/NOTICE for more information
     // https://github.com/MorpheApp/morphe-manager/pull/795

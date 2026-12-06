@@ -26,6 +26,7 @@ import androidx.work.workDataOf
 import app.universal.patch.manager.MainActivity
 import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
+import app.universal.patch.manager.data.platform.patchedSelectionFile
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import app.universal.patch.manager.domain.installer.root.RootMountOperation
 import app.universal.patch.manager.domain.installer.root.RootMountRequest
@@ -1531,6 +1532,8 @@ class PatcherWorker(
         val startTime = SystemClock.elapsedRealtime()
         return try {
             signatureMetadataOutput?.delete()
+            val output = File(args.output)
+            output.patchedSelectionFile().delete()
             workerLogger.info("Patching session started elapsedRealtime=${startTime}ms")
             val autoSaveDownloads = prefs.autoSaveDownloaderApks.get()
 
@@ -1942,9 +1945,22 @@ class PatcherWorker(
 
             }
 
+            val appliedSelection = try {
+                patchBundleRepository.snapshotAppliedSelection(
+                    args.selectedPatches.filterValues { it.isNotEmpty() },
+                    args.options,
+                    patchedAt = System.currentTimeMillis()
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(tag, "Failed to capture the applied bundle revisions", error)
+                null
+            }
             // Code adapted from Morphe, see third-party/NOTICE for more information
             // https://github.com/MorpheApp/morphe-manager/blob/a2c3d31bd7ab42e6bc4b9dd528ed856fc72fb948/app/src/main/java/app/morphe/manager/patcher/runtime/ProcessRuntime.kt
             executeSelectedRuntime(workerLogger)
+            val appliedPayload = appliedSelection?.confirmedPayload()
 
             if (args.skipApkSigning) {
                 workerLogger.warn("APK signing skipped; saving unsigned output")
@@ -1977,6 +1993,11 @@ class PatcherWorker(
                         "elapsed=${elapsed}ms memory=${usedMem}MB/${totalMem}MB"
             )
 
+            if (appliedPayload != null) {
+                runCatching { output.writePatchedSelection(appliedPayload) }.onFailure {
+                    Log.w(tag, "Failed to retain the applied bundle revisions", it)
+                }
+            }
             Log.i(tag, "Patching succeeded".logFmt())
             val repatchSourcePath = runCatching {
                 fs.stageRepatchInputFile(inputFile).absolutePath

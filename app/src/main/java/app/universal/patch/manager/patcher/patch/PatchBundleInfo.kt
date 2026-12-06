@@ -48,7 +48,9 @@ sealed class PatchBundleInfo {
         override val uid: Int,
         override val bundleType: PatchBundleType,
         override val enabled: Boolean,
-        override val patches: List<PatchInfo>
+        override val patches: List<PatchInfo>,
+        val archiveSha256: String? = null,
+        val archiveUpdatedAt: Long? = null
     ) : PatchBundleInfo() {
         // Adapted from Morphe, see third-party/NOTICE.
         // https://github.com/MorpheApp/morphe-manager/commit/dee6b79f5e249a01082e261eb3fe9512122d274e

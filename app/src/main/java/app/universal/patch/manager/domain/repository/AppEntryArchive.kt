@@ -395,7 +395,7 @@ internal class AppEntryArchive(
                     }
                 } else value
             }?.let { value ->
-                value.copy(bundles = value.bundles.map { bundle ->
+                value.copy(patchedAt = null, bundles = value.bundles.map { bundle ->
                     bundle.copy(bundleUid = 0, patches = bundle.patches.sorted(),
                         displayName = null, sourceName = bundle.sourceName.takeIf { bundle.sourceEndpoint == null },
                         optionDisplayInfo = null, patchDisplayInfo = null)

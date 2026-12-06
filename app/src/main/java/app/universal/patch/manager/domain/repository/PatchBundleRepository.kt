@@ -5,6 +5,7 @@ import app.universal.patch.manager.patcher.patch.suggestedMorpheVersions
 import android.app.Application
 import android.content.Context
 import android.os.Build
+import android.system.Os
 import android.util.Log
 import androidx.annotation.StringRes
 import app.universal.patch.manager.patcher.patch.mostCommonCompatibleVersions as revancedMostCommonCompatibleVersions
@@ -21,6 +22,7 @@ import app.universal.patch.manager.data.room.AppDatabase.Companion.generateUid
 import app.universal.patch.manager.data.room.bundles.PatchBundleEntity
 import app.universal.patch.manager.data.room.bundles.PatchBundleProperties
 import app.universal.patch.manager.data.room.bundles.Source
+import app.universal.patch.manager.data.room.profile.PatchProfilePayload
 import app.universal.patch.manager.domain.bundles.ExternalBundleMetadata
 import app.universal.patch.manager.domain.bundles.ExternalBundleMetadataStore
 import app.universal.patch.manager.domain.bundles.ExternalGraphqlPatchBundle
@@ -155,7 +157,7 @@ class PatchBundleRepository(
 
     private val scope = CoroutineScope(Dispatchers.Default)
     private val store = Store(scope, State(metadataLoaded = false))
-    private val bundleDigestHashCache = ConcurrentHashMap<Int, String>()
+    private val bundleDigestCache = ConcurrentHashMap<Int, CheckedBundleDigest>()
 
     val sources = store.state.map { it.sources.values.toList() }
     val hasSources = store.state.map { it.sources.isNotEmpty() }.distinctUntilChanged()
@@ -781,11 +783,45 @@ class PatchBundleRepository(
         return bundle.name
     }
 
-    suspend fun snapshotSelection(selection: PatchSelection) =
-        selection.toPayload(sources.first(), bundleInfoFlow.first())
+    suspend fun snapshotSelection(selection: PatchSelection) = store.state.first().let { state ->
+        selection.toPayload(state.sources.values.toList(), state.info)
+    }
 
-    suspend fun snapshotSelection(selection: PatchSelection, options: Options) =
-        selection.toPayload(sources.first(), bundleInfoFlow.first(), options)
+    suspend fun snapshotSelection(selection: PatchSelection, options: Options) = store.state.first().let { state ->
+        selection.toPayload(state.sources.values.toList(), state.info, options)
+    }
+
+    internal class AppliedSelectionSnapshot(
+        private val payload: PatchProfilePayload,
+        private val archives: Map<Int, Pair<File, BundleArchiveIdentity>>
+    ) {
+        fun confirmedPayload(): PatchProfilePayload = payload.copy(bundles = payload.bundles.map { bundle ->
+            val unchanged = archives[bundle.bundleUid]?.let { (archive, identity) ->
+                BundleArchiveIdentity.read(archive) == identity
+            } == true
+            if (unchanged) bundle else bundle.withoutRevision()
+        })
+    }
+
+    internal suspend fun snapshotAppliedSelection(
+        selection: PatchSelection,
+        options: Options,
+        patchedAt: Long
+    ): AppliedSelectionSnapshot? = withContext(Dispatchers.IO) {
+        val state = store.state.value
+        val payload = selection.toPayload(
+            state.sources.values.toList(), state.info, options, includeRevision = true
+        )?.withPatchTimeIfMissing(patchedAt) ?: return@withContext null
+        val archives = payload.bundles.mapNotNull { bundle ->
+            val uid = bundle.bundleUid
+            val archive = state.sources[uid]?.patchesJarFile ?: return@mapNotNull null
+            val digest = bundleDigestCache[uid]?.takeIf { it.info.hash == bundle.archiveSha256 }
+            val identity = digest?.archiveIdentity ?: return@mapNotNull null
+            if (BundleArchiveIdentity.read(archive) != identity) return@mapNotNull null
+            uid to (archive to identity)
+        }.toMap()
+        AppliedSelectionSnapshot(payload, archives)
+    }
 
     private suspend inline fun dispatchAction(
         name: String,
@@ -1002,12 +1038,29 @@ class PatchBundleRepository(
         }
     }
 
+    internal data class BundleArchiveIdentity(
+        val device: Long,
+        val inode: Long,
+        val size: Long,
+        val modifiedAt: Long,
+        val changedAt: Long
+    ) {
+        companion object {
+            fun read(file: File): BundleArchiveIdentity? = runCatching {
+                val stat = Os.stat(file.path)
+                BundleArchiveIdentity(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime, stat.st_ctime)
+            }.getOrNull()
+        }
+    }
+
     private data class BundleDigestInfo(
         val hash: String,
         val size: Long,
         val lastModified: Long,
+        val archiveUpdatedAt: Long? = null
     ) {
         val stamp get() = BundleFileStamp(size, lastModified)
+        val knownArchiveUpdateTime get() = archiveUpdatedAt ?: lastModified.takeIf { it > 0L }
     }
 
     private fun bundleDigestFile(uid: Int) = bundlesDir.resolve(uid.toString()).resolve("patches.sha256")
@@ -1020,15 +1073,21 @@ class PatchBundleRepository(
         val hash = parts[0].trim().takeIf { it.isNotEmpty() } ?: return null
         val size = parts[1].toLongOrNull() ?: return null
         val lastModified = parts[2].toLongOrNull() ?: return null
-        return BundleDigestInfo(hash, size, lastModified)
+        return BundleDigestInfo(hash, size, lastModified, parts.getOrNull(3)?.toLongOrNull())
     }
 
-    fun installedBundleSha256(uid: Int): String? = bundleDigestHashCache[uid]
+    fun installedBundleSha256(uid: Int): String? = bundleDigestCache[uid]?.info?.hash
 
     private fun writeBundleDigestInfo(uid: Int, info: BundleDigestInfo) {
         val file = bundleDigestFile(uid)
         file.parentFile?.mkdirs()
-        runCatching { file.writeText("${info.hash}|${info.size}|${info.lastModified}") }
+        runCatching {
+            writeBundleCacheFile(
+                file,
+                "${info.hash}|${info.size}|${info.lastModified}|${info.archiveUpdatedAt ?: ""}",
+                maxBytes = 256
+            )
+        }
     }
 
     private fun computeBundleHash(file: File): String? {
@@ -1087,34 +1146,55 @@ class PatchBundleRepository(
         }
     }
 
-    private data class CheckedBundleDigest(val info: BundleDigestInfo, val verifiedContents: Boolean)
+    private data class CheckedBundleDigest(
+        val info: BundleDigestInfo,
+        val verifiedContents: Boolean,
+        // A cached hash can be attributed to a patch run only for the file that was verified.
+        val archiveIdentity: BundleArchiveIdentity?
+    )
 
-    private fun ensureBundleCacheValid(uid: Int, file: File, verifyContents: Boolean): CheckedBundleDigest? {
+    private fun ensureBundleCacheValid(
+        uid: Int,
+        file: File,
+        verifyContents: Boolean,
+        sourceUpdatedAt: Long?
+    ): CheckedBundleDigest? {
+        val archiveIdentity = BundleArchiveIdentity.read(file)
         val stamp = BundleFileStamp.read(file)
         if (stamp == null) {
-            bundleDigestHashCache.remove(uid)
+            bundleDigestCache.remove(uid)
             return null
         }
 
         val existing = readBundleDigestInfo(uid)
         if (!verifyContents && existing != null && existing.stamp == stamp) {
-            bundleDigestHashCache[uid] = existing.hash
-            return CheckedBundleDigest(existing, verifiedContents = false)
+            val verifiedIdentity = bundleDigestCache[uid]
+                ?.takeIf { it.info == existing && it.archiveIdentity == archiveIdentity }
+                ?.archiveIdentity
+            return CheckedBundleDigest(existing, verifiedContents = false, archiveIdentity = verifiedIdentity)
+                .also { bundleDigestCache[uid] = it }
         }
 
         // Reuse a previously trusted inspection only after verifying the current archive bytes,
         // even if its size and modification time match the existing DEX cache.
         val hash = computeBundleHash(file)
-        if (hash == null || BundleFileStamp.read(file) != stamp) {
-            bundleDigestHashCache.remove(uid)
+        if (hash == null || BundleFileStamp.read(file) != stamp ||
+            (archiveIdentity != null && BundleArchiveIdentity.read(file) != archiveIdentity)
+        ) {
+            bundleDigestCache.remove(uid)
             return null
         }
         if (existing?.hash != hash) clearBundleOdex(uid)
 
-        val digest = BundleDigestInfo(hash, stamp.size, stamp.lastModified)
+        val archiveUpdatedAt = when {
+            existing == null -> sourceUpdatedAt ?: stamp.lastModified.takeIf { it > 0L }
+            existing.hash == hash -> existing.knownArchiveUpdateTime ?: sourceUpdatedAt
+            else -> System.currentTimeMillis()
+        }
+        val digest = BundleDigestInfo(hash, stamp.size, stamp.lastModified, archiveUpdatedAt)
         if (existing != digest) writeBundleDigestInfo(uid, digest)
-        bundleDigestHashCache[uid] = hash
-        return CheckedBundleDigest(digest, verifiedContents = true)
+        return CheckedBundleDigest(digest, verifiedContents = true, archiveIdentity = archiveIdentity)
+            .also { bundleDigestCache[uid] = it }
     }
 
     private fun loadBundleMetadataInternal(
@@ -1371,7 +1451,8 @@ class PatchBundleRepository(
             val declaredType = detectDeclaredBundleType(bundle, source)
             val checkedDigest = ensureBundleCacheValid(
                 uid, archive,
-                verifyContents = useMetadataCache || uid in replacedBundles || !BundleMetadataCache.hasSnapshot(directory)
+                verifyContents = useMetadataCache || uid in replacedBundles || !BundleMetadataCache.hasSnapshot(directory),
+                sourceUpdatedAt = source.updatedAt
             )
             val digest = checkedDigest?.info
             val relevantRuntimes = runtimes.values.filter { runtime ->
@@ -1429,7 +1510,9 @@ class PatchBundleRepository(
                 source.copy(name = catalogName).also { sources[uid] = it }
             } else source
             val info = PatchBundleInfo.Global(
-                currentSource.displayTitle, currentSource.version, uid, loaded.type, currentSource.enabled, loaded.patches
+                currentSource.displayTitle, currentSource.version, uid, loaded.type, currentSource.enabled,
+                loaded.patches, archiveSha256 = digest?.hash,
+                archiveUpdatedAt = digest?.knownArchiveUpdateTime
             )
             metadata[uid] = info
             if (digest != null) {

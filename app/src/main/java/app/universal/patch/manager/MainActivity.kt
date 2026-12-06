@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -423,7 +424,7 @@ private fun ReVancedManager(
         }
     }
 
-    val patchSubmissions = remember { mutableSetOf<NavBackStackEntry>() }
+    val patchSubmissions = remember { mutableStateMapOf<NavBackStackEntry, Unit>() }
     fun submitPatch(
         entry: NavBackStackEntry,
         viewModel: SelectedAppInfoViewModel,
@@ -431,9 +432,8 @@ private fun ReVancedManager(
         updateConfiguration: () -> Unit = {}
     ) {
         entry.lifecycleScope.launch {
-            if (navController.currentBackStackEntry !== entry || !patchSubmissions.add(entry)) {
-                return@launch
-            }
+            if (navController.currentBackStackEntry !== entry || entry in patchSubmissions) return@launch
+            patchSubmissions[entry] = Unit
 
             val submission = coroutineContext.job
             var preparing = true
@@ -1073,6 +1073,7 @@ private fun ReVancedManager(
                 SelectedAppInfoScreen(
                     onBackClick = { navController.popCurrentEntry(it) },
                     onPatchClick = { submitPatch(it, viewModel, data.batchQueue) },
+                    submittingPatch = it in patchSubmissions,
                     onPatchSelectorClick = select@{ app, patches, options ->
                         if (navController.currentBackStackEntry !== it) return@select
                         val versionHint = viewModel.selectedAppInfo?.versionName?.takeUnless { it.isNullOrBlank() }
