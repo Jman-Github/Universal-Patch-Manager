@@ -3,6 +3,8 @@ package app.universal.patch.manager.domain.installer
 import android.app.Application
 import android.os.SystemClock
 import app.universal.patch.manager.util.PM
+import app.universal.patch.manager.domain.installer.root.LibsuRootShellGateway
+import app.universal.patch.manager.domain.installer.root.RootNoMount
 import app.universal.patch.manager.domain.installer.root.rootInstallWriteCommand
 import app.universal.patch.manager.util.PLAY_STORE_INSTALLER_PACKAGE
 import com.topjohnwu.superuser.Shell
@@ -30,6 +32,9 @@ class RootInstaller(
     @Volatile private var boundedShell: Shell? = null
     private val boundedShellGuard = Any()
     private val boundedShellMutex = Mutex()
+    // Code adapted from Morphe, see third-party/NOTICE for more information.
+    // https://github.com/MorpheApp/morphe-manager/pull/1271
+    private val noMount by lazy { RootNoMount(LibsuRootShellGateway(this)) }
 
     private suspend fun getShell(): Shell {
         Shell.getCachedShell()?.takeIf(Shell::isAlive)?.let { return it }
@@ -172,6 +177,11 @@ class RootInstaller(
 
     suspend fun isAppMounted(packageName: String): Boolean = withContext(Dispatchers.IO) {
         pm.getPackageInfo(packageName)?.applicationInfo?.sourceDir?.let { target ->
+            when (noMount.ruleState(target, "$modulesPath/$packageName-revanced/$packageName.apk")) {
+                RootNoMount.RuleState.OWNED -> return@let true
+                RootNoMount.RuleState.CONFLICT -> return@let false
+                RootNoMount.RuleState.CLEAR -> Unit
+            }
             val sources = listOf(
                 "$modulesPath/$packageName-revanced/$packageName.apk",
                 "$revancedPath/$packageName/$packageName.apk",

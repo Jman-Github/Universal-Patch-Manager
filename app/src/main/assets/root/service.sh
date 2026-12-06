@@ -14,6 +14,70 @@ log_status() {
   echo "$(date +%s 2>/dev/null || echo 0) [service] $*"
 }
 
+# Code adapted from Morphe, see third-party/NOTICE for more information.
+# https://github.com/MorpheApp/morphe-manager/pull/1271
+# NoMount redirects the stock APK to the patched one in the kernel for every UID
+# but system_server, so the mount table stays clean and PackageManager keeps
+# scanning the stock APK. UID scopes need protocol 22 from the loaded driver.
+nomount_scope="--uid-range all --uid-excluded 1000-1000"
+using_nomount=0
+nm_bin=""
+
+find_nomount() {
+  # Once selected, a missing CLI is an inspection failure, not proof of no rules.
+  [ -z "$nm_bin" ] || return 0
+  for nm in /data/adb/modules/nomount/bin/nm /data/adb/ksu/bin/nm /data/adb/ap/bin/nm; do
+    [ -x "$nm" ] || continue
+    protocol="$(timeout 10 "$nm" version 2>/dev/null)" || continue
+    case "${protocol%% *}" in ''|*[!0-9]*) continue ;; esac
+    if [ "${protocol%% *}" -ge 22 ]; then
+      nm_bin="$nm"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Refuse mixed or foreign rules. A failed listing is not an empty listing.
+nomount_state() {
+  rules="$(timeout 15 "$nm_bin" rule list)" || return 1
+  printf '%s\n' "$rules" | awk -v path="$URV_STOCK_PATH" -v payload="$URV_PATCHED_PATH" '
+    index($0, path " ") == 1 {
+      count++
+      if ($0 == path " -> " payload " [UID: 0-4294967295 excl 1000]") owned++
+    }
+    END { print (!count ? "clear" : count == 1 && owned ? "owned" : "conflict") }
+  '
+}
+
+remove_nomount_rule() {
+  find_nomount || return 0
+  case "$(nomount_state)" in
+    clear) return 0 ;;
+    owned) timeout 30 "$nm_bin" rule del $nomount_scope "$URV_STOCK_PATH" || : ;;
+    *) return 1 ;;
+  esac
+  [ "$(nomount_state)" = clear ]
+}
+
+redirect_patched() {
+  find_nomount || return 1
+  [ "$(nomount_state)" = clear ] || return 2
+  add_status=0
+  timeout 30 "$nm_bin" rule add $nomount_scope "$URV_STOCK_PATH" "$URV_PATCHED_PATH" 2>>"$log" || add_status=$?
+  # The driver may install the rule before the CLI times out. The live rule
+  # table decides whether to verify the redirect or allow a bind fallback.
+  case "$(nomount_state)" in
+    owned) return 0 ;;
+    clear)
+      # A timeout or signal leaves completion uncertain. Only an ordinary CLI
+      # rejection permits falling back to a bind mount.
+      [ "$add_status" -gt 0 ] && [ "$add_status" -lt 124 ] && return 1
+      ;;
+  esac
+  return 2
+}
+
 run_boot_recovery_attempt() {
   /system/bin/sh "$MODDIR/service.sh" --urv-recovery-attempt "$recovery_deadline"
 }
@@ -173,6 +237,14 @@ target_payload_layer_counts() {
 }
 
 root_mount_layout_valid() {
+  if [ "${using_nomount:-0}" = 1 ]; then
+    [ "$(nomount_state)" = owned ] && [ "$(target_mount_counts)" = 0:0 ]
+    return $?
+  fi
+  # A redirect can appear while the package lock is released at boot.
+  if find_nomount; then
+    [ "$(nomount_state)" = clear ] || return 1
+  fi
   ownership="$(target_mount_counts)" || return 1
   total_mounts="${ownership%%:*}"
   urv_mounts="${ownership##*:}"
@@ -192,6 +264,7 @@ root_mount_layout_valid() {
 }
 
 remove_target_mounts() {
+  remove_nomount_rule || return 1
   remove_zygote_payload_mounts || return 1
   attempts=0
   while target_is_mounted; do
@@ -218,6 +291,7 @@ remove_target_mounts() {
 }
 
 remove_failed_urv_mounts() {
+  remove_nomount_rule || return 1
   remove_zygote_payload_mounts || return 1
   ownership="$(target_mount_counts)" || return 1
   total_mounts="${ownership%%:*}"
@@ -892,7 +966,7 @@ finish_verified_mount() {
   fi
   # An unchanged Zygote already launches the patched app. Stop processes only
   # when namespace drift requires repair, so a healthy early launch stays open.
-  if ! zygote_mounts_verified; then
+  if [ "${using_nomount:-0}" != 1 ] && ! zygote_mounts_verified; then
     stop_and_wait && mount_and_verify_zygotes && stop_and_wait &&
       root_mount_layout_valid && split_set_matches refresh || return 1
   fi
@@ -989,6 +1063,16 @@ clear_competing_mounts() (
     [ "$detached" -eq 0 ] || log_status "Removed $detached competing ReVanced APK bind(s) from pid $pid"
   done
 )
+# Always verify the installed stock file, never a saved hash or a redirected view.
+if find_nomount; then
+  case "$(nomount_state)" in
+    clear) ;;
+    owned) stop_and_wait && remove_nomount_rule || { write_boot_status REPAIR_REQUIRED; exit 0; } ;;
+    *) log_status "NoMount rules unreadable or foreign; leaving target unchanged"
+       write_boot_status REPAIR_REQUIRED; exit 0 ;;
+  esac
+fi
+
 if [ "$current_path" = "$URV_STOCK_PATH" ]; then
   clear_competing_mounts
 fi
@@ -1125,6 +1209,51 @@ if [ "$URV_PRESERVE_STOCK" = 1 ]; then
     log_status "Failed to set payload or stock shadow context; leaving real stock active"
     exit 0
   }
+else
+  chcon u:object_r:apk_data_file:s0 "$URV_PATCHED_PATH" || {
+    log_status "Failed to set payload context; leaving stock active"
+    exit 0
+  }
+fi
+
+if redirect_patched; then
+  using_nomount=1
+  mounted_hash="$(sha256sum "$URV_STOCK_PATH" 2>/dev/null | awk '{print $1}')"
+  post_mount_shadow_hash=""
+  [ "$URV_PRESERVE_STOCK" = 0 ] ||
+    post_mount_shadow_hash="$(sha256sum "$URV_STOCK_SHADOW_PATH" 2>/dev/null | awk '{print $1}')"
+  if target_is_mounted || [ "$(nomount_state)" != owned ] ||
+     { [ "$URV_PRESERVE_STOCK" = 1 ] && [ "$post_mount_shadow_hash" != "$URV_STOCK_SHADOW_SHA256" ]; } ||
+     ! split_set_matches refresh ||
+     [ "$mounted_hash" != "$URV_PATCHED_SHA256" ]; then
+    log_status "Late NoMount redirect verification failed; restoring stock"
+    if remove_failed_urv_mounts && ! target_is_mounted; then
+      write_boot_status VERIFY_FAILED
+    else
+      log_status "Unable to remove the failed NoMount redirect; repair is required"
+      write_boot_status REPAIR_REQUIRED
+    fi
+    disable_module || log_status "Unable to persist module disable marker"
+    exit 0
+  fi
+  stop_and_wait || {
+    log_status "NoMount redirect verified but package restarted; leaving redirect for Manager recovery"
+    write_boot_status REPAIR_REQUIRED
+    exit 0
+  }
+  log_status "Late NoMount redirect verified; app remains stopped"
+  complete_verified_mount
+  exit 0
+else
+  redirect_status=$?
+  if [ "$redirect_status" != 1 ]; then
+    log_status "NoMount target not clear; refusing bind fallback"
+    write_boot_status REPAIR_REQUIRED
+    exit 0
+  fi
+fi
+
+if [ "$URV_PRESERVE_STOCK" = 1 ]; then
   mount -o bind "$URV_STOCK_SHADOW_PATH" "$URV_STOCK_PATH" || {
     log_status "Stock shadow bind mount failed; leaving real stock active"
     exit 0
@@ -1136,11 +1265,6 @@ if [ "$URV_PRESERVE_STOCK" = 1 ]; then
     remove_failed_urv_mounts || log_status "Unable to remove the partial stock-shadow mount"
     write_boot_status VERIFY_FAILED
     disable_module || log_status "Unable to persist module disable marker"
-    exit 0
-  }
-else
-  chcon u:object_r:apk_data_file:s0 "$URV_PATCHED_PATH" || {
-    log_status "Failed to set payload context; leaving stock active"
     exit 0
   }
 fi

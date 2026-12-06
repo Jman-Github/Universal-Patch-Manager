@@ -1905,8 +1905,9 @@ Details: %2$s</string>
     <string name="root_mount_recovery_in_progress">UPM found an unfinished root-mount rollback but could not resume it: %1$s</string>
     <!-- Text adapted from Morphe, see third-party/NOTICE for more information -->
     <!-- https://github.com/MorpheApp/morphe-manager/pull/779 -->
+    <!-- NoMount guidance adapted from https://github.com/MorpheApp/morphe-manager/pull/1271 -->
     <string name="root_mount_update_guidance_title">Mounted app updates</string>
-    <string name="root_mount_safe_update_notice">For fully safe updates, update mounted apps through UP Manager and disable external automatic updates. If KernelSU has Unmount modules by default enabled, open KernelSU &gt; Superuser &gt; the mounted app &gt; Profile &gt; Custom and disable Unmount modules. Otherwise the mounted patched APK may not take effect.</string>
+    <string name="root_mount_safe_update_notice">For fully safe updates, update mounted apps through UP Manager and disable external automatic updates. If KernelSU or APatch has Unmount modules enabled by default, open its Superuser settings for the mounted app and disable Unmount modules, or install NoMount 2.2.0 or newer so UPM redirects the patched APK in the kernel instead. With NoMount, remove the app from NoMount\'s own exclusion list.</string>
     <string name="root_mount_renamed_package_not_supported">Root mount cannot be used because the patched APK has a different package name from the original app.</string>
     <string name="root_mount_incompatible_output">Root mount is unavailable because this APK or its stock app does not meet the safety requirements.</string>
     <string name="root_mount_requires_installed_stock">Safe root mount requires a separately installed compatible stock app. One APK cannot be used as both stock and patched payload.</string>
