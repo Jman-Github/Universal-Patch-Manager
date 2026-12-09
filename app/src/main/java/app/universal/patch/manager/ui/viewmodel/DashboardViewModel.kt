@@ -63,7 +63,7 @@ import app.universal.patch.manager.util.announcementTagKey
 import app.universal.patch.manager.util.SplitMergeNotification
 import app.universal.patch.manager.service.SplitMergeTaskMonitorService
 import app.universal.patch.manager.util.toast
-import app.universal.patch.manager.util.toastHandle
+import app.universal.patch.manager.util.showInstallProgressToast
 import app.universal.patch.manager.util.uiSafe
 import app.universal.patch.manager.util.withRepeatingToast
 import app.universal.patch.manager.plugin.downloader.GetScope
@@ -1237,7 +1237,7 @@ class DashboardViewModel(
                     try {
                         while (isActive) {
                             progressToast?.cancel()
-                            progressToast = app.toastHandle(installingMessage)
+                            progressToast = app.showInstallProgressToast(installingMessage)
                             delay(SPLIT_MERGE_INSTALL_TOAST_INTERVAL_MS)
                         }
                     } finally {

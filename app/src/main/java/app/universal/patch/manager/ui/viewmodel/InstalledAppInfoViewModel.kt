@@ -74,9 +74,9 @@ import app.universal.patch.manager.util.awaitUserConfirmation
 import app.universal.patch.manager.domain.installer.root.RootRestoreDowngradeTarget
 import app.universal.patch.manager.domain.storage.CacheCleanupGuard
 import app.universal.patch.manager.util.toast
-import app.universal.patch.manager.util.toastHandle
+import app.universal.patch.manager.util.showInstallProgressToast
 import app.universal.patch.manager.util.versionCodeFor
-import app.universal.patch.manager.util.withRepeatingToast
+import app.universal.patch.manager.util.withRepeatingInstallToast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -631,7 +631,7 @@ class InstalledAppInfoViewModel(
         installProgressToastJob = viewModelScope.launch {
             while (isActive) {
                 installProgressToast?.cancel()
-                installProgressToast = context.toastHandle(context.getString(messageRes))
+                installProgressToast = context.showInstallProgressToast(context.getString(messageRes))
                 delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
             }
         }
@@ -661,7 +661,7 @@ class InstalledAppInfoViewModel(
         uninstallProgressToastJob = viewModelScope.launch {
             while (isActive) {
                 uninstallProgressToast?.cancel()
-                uninstallProgressToast = context.toastHandle(context.getString(R.string.uninstalling_ellipsis))
+                uninstallProgressToast = context.showInstallProgressToast(context.getString(R.string.uninstalling_ellipsis))
                 delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
             }
         }
@@ -1502,7 +1502,7 @@ class InstalledAppInfoViewModel(
         mountOperation = MountOperation.MOUNTING
         isMounted = false
         try {
-            val mounted = context.withRepeatingToast(R.string.mounting_ellipsis) {
+            val mounted = context.withRepeatingInstallToast(R.string.mounting_ellipsis) {
                 mountSavedPayload(pkgName, app)
             }
             if (!mounted) {
@@ -1661,12 +1661,12 @@ class InstalledAppInfoViewModel(
         mountOperation = MountOperation.REPAIRING
         try {
             val progressMessage = context.getString(R.string.root_mount_repair_progress)
-            var progressToast = context.toastHandle(progressMessage)
+            var progressToast = context.showInstallProgressToast(progressMessage)
             val progressToastJob = launch {
                 while (isActive) {
                     delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
-                    progressToast.cancel()
-                    progressToast = context.toastHandle(progressMessage)
+                    progressToast?.cancel()
+                    progressToast = context.showInstallProgressToast(progressMessage)
                 }
             }
             try {
@@ -1706,7 +1706,7 @@ class InstalledAppInfoViewModel(
                 check(isMounted) { "Root mount could not be verified" }
             } finally {
                 progressToastJob.cancel()
-                progressToast.cancel()
+                progressToast?.cancel()
             }
             context.toast(context.getString(R.string.root_mount_repair_success))
         } catch (cancelled: CancellationException) {
@@ -1829,7 +1829,7 @@ class InstalledAppInfoViewModel(
                 context.toast(context.getString(R.string.unmounted))
             } else {
                 mountOperation = MountOperation.MOUNTING
-                val mounted = context.withRepeatingToast(R.string.mounting_ellipsis) {
+                val mounted = context.withRepeatingInstallToast(R.string.mounting_ellipsis) {
                     mountSavedPayload(pkgName, app)
                 }
                 if (!mounted) {

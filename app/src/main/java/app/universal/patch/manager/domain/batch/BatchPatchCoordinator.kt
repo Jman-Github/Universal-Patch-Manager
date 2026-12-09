@@ -85,7 +85,7 @@ import app.universal.patch.manager.util.buildSavedAppEntryKey
 import app.universal.patch.manager.util.buildSavedAppVariantIdentity
 import app.universal.patch.manager.util.isSavedAppEntryForPackage
 import app.universal.patch.manager.util.simpleMessage
-import app.universal.patch.manager.util.toastHandle
+import app.universal.patch.manager.util.showInstallProgressToast
 import app.universal.patch.manager.util.versionCodeFor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -1660,7 +1660,7 @@ class BatchPatchCoordinator(
             val messageRes = if (mounting) R.string.mounting_ellipsis else R.string.installing_ellipsis
             while (true) {
                 installProgressToast?.cancel()
-                installProgressToast = app.toastHandle(app.getString(messageRes))
+                installProgressToast = app.showInstallProgressToast(app.getString(messageRes))
                 delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
             }
         }

@@ -155,7 +155,7 @@ import app.universal.patch.manager.util.simpleMessage
 import app.universal.patch.manager.util.tag
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.awaitUserConfirmation
-import app.universal.patch.manager.util.toastHandle
+import app.universal.patch.manager.util.showInstallProgressToast
 import app.universal.patch.manager.util.uiSafe
 import app.universal.patch.manager.util.versionCodeFor
 import kotlinx.coroutines.CancellationException
@@ -1974,7 +1974,7 @@ class PatcherViewModel(
                     if (activeInstallType == InstallType.MOUNT) R.string.mounting_ellipsis
                     else R.string.installing_patched_app
                 installProgressToast?.cancel()
-                installProgressToast = app.toastHandle(app.getString(messageRes))
+                installProgressToast = app.showInstallProgressToast(app.getString(messageRes))
                 delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
             }
         }
@@ -2001,7 +2001,7 @@ class PatcherViewModel(
         uninstallProgressToastJob = viewModelScope.launch {
             while (isActive) {
                 uninstallProgressToast?.cancel()
-                uninstallProgressToast = app.toastHandle(app.getString(R.string.uninstalling_ellipsis))
+                uninstallProgressToast = app.showInstallProgressToast(app.getString(R.string.uninstalling_ellipsis))
                 delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
             }
         }
