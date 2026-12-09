@@ -176,6 +176,24 @@ class RootMountVerifierTest {
     }
 
     @Test
+    fun `opt out does not reuse or bind over an existing redirect`() = runBlocking {
+        val expected = committedState().copy(preferNoMount = false)
+        val failure = kotlin.test.assertFailsWith<IllegalStateException> {
+            verifier(NoMountShell()).mountEverywhere(expected)
+        }
+        assertTrue(failure.message.orEmpty().contains("Cannot bind mount"))
+    }
+
+    @Test
+    fun `a bind-only install cannot verify through an owned redirect`() = runBlocking {
+        val expected = committedState().copy(preferNoMount = false)
+        val verifier = verifier(NoMountShell(), MatchingPackageReader(expected))
+        kotlin.test.assertFailsWith<IllegalStateException> { verifier.verifyMounted(expected) }
+        kotlin.test.assertFailsWith<IllegalStateException> { verifier.verifyRootMounted(expected) }
+        Unit
+    }
+
+    @Test
     fun `a redirect alone does not verify a surviving process`() = runBlocking {
         val expected = committedState()
         val verifier = verifier(NoMountShell(), MatchingPackageReader(expected))

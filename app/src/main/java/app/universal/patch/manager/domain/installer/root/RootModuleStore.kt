@@ -193,6 +193,11 @@ class RootModuleStore(
             patchedSha256 = patchedSha256,
             stockShadowPath = storedStockShadowPath.takeIf(String::isNotBlank),
             stockShadowSha256 = stockShadowSha256,
+            preferNoMount = when (values["URV_PREFER_NOMOUNT"]) {
+                null, "1" -> true // Legacy modules predate the toggle.
+                "0" -> false
+                else -> return null
+            },
             preserveStockAcrossBoot = preserveStock,
             topology = values["URV_TOPOLOGY"].orEmpty(),
             stockSplits = runCatching { decodeSplitIdentity(values["URV_STOCK_SPLITS"].orEmpty()) }
@@ -260,7 +265,8 @@ class RootModuleStore(
         label: String,
         patchedApk: File,
         compatible: RootPackageState,
-        patchedHash: String
+        patchedHash: String,
+        preferNoMount: Boolean
     ): String {
         val local = File(app.cacheDir, "root-module-$transactionId").apply {
             deleteRecursively()
@@ -270,7 +276,7 @@ class RootModuleStore(
             writeAsset("root/post-fs-data.sh", local.resolve("post-fs-data.sh"), packageName, label, compatible)
             writeAsset("root/service.sh", local.resolve("service.sh"), packageName, label, compatible)
             writeAsset("root/module.prop", local.resolve("module.prop"), packageName, label, compatible)
-            local.resolve("state.env").writeText(buildStateEnv(transactionId, packageName, compatible, patchedHash))
+            local.resolve("state.env").writeText(buildStateEnv(transactionId, packageName, compatible, patchedHash, preferNoMount))
 
             val stage = RootPaths.stagingModule(packageName, transactionId)
             val active = RootPaths.module(packageName)
@@ -578,7 +584,8 @@ class RootModuleStore(
         transactionId: String,
         packageName: String,
         compatible: RootPackageState,
-        patchedHash: String
+        patchedHash: String,
+        preferNoMount: Boolean
     ): String = buildStateEnv(
         transactionId = transactionId,
         packageName = packageName,
@@ -592,6 +599,7 @@ class RootModuleStore(
         patchedSha256 = patchedHash,
         stockShadowPath = RootPaths.moduleStockApk(packageName),
         stockShadowSha256 = requireNotNull(compatible.baseSha256),
+        preferNoMount = preferNoMount,
         preserveStockAcrossBoot = true,
         topology = compatible.topology,
         stockSplits = compatible.verifiedSplits(),
@@ -612,6 +620,7 @@ class RootModuleStore(
         patchedSha256 = state.patchedSha256,
         stockShadowPath = state.stockShadowPath.orEmpty(),
         stockShadowSha256 = state.stockShadowSha256.orEmpty(),
+        preferNoMount = state.preferNoMount,
         preserveStockAcrossBoot = state.preserveStockAcrossBoot,
         topology = state.topology,
         stockSplits = state.stockSplits,
@@ -632,6 +641,7 @@ class RootModuleStore(
         patchedSha256: String,
         stockShadowPath: String,
         stockShadowSha256: String,
+        preferNoMount: Boolean,
         preserveStockAcrossBoot: Boolean,
         topology: String,
         stockSplits: Map<String, String>,
@@ -651,6 +661,7 @@ class RootModuleStore(
         appendLine("URV_PATCHED_SHA256=${envQuote(patchedSha256)}")
         appendLine("URV_STOCK_SHADOW_PATH=${envQuote(stockShadowPath)}")
         appendLine("URV_STOCK_SHADOW_SHA256=${envQuote(stockShadowSha256)}")
+        appendLine("URV_PREFER_NOMOUNT=${envQuote(if (preferNoMount) "1" else "0")}")
         appendLine("URV_PRESERVE_STOCK=${envQuote(if (preserveStockAcrossBoot) "1" else "0")}")
         appendLine("URV_TOPOLOGY=${envQuote(topology)}")
         appendLine("URV_STOCK_SPLITS=${envQuote(encodeSplitIdentity(stockSplits))}")

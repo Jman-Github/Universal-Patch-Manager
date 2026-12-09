@@ -4,6 +4,29 @@ set -eu
 for function in installed_user_ids split_set_matches read_package_state wait_for_package_manager acquire_ready_package_lock write_boot_status wait_for_feedback_user notify_boot_result finish_boot_service; do
   eval "$(sed -n "/^$function() {/,/^}/p" app/src/main/assets/root/service.sh)"
 done
+# Exercise persisted opt-out, legacy state, and rejection of an invalid value.
+(
+  eval "$(sed -n '/^load_state() {/,/^}/p' app/src/main/assets/root/service.sh)"
+  state_dir="$(mktemp -d)"
+  trap 'rm -rf "$state_dir"' EXIT
+  state_file="$state_dir/state.env"
+  stat() {
+    case "$2" in
+      %a) echo 600 ;;
+      %u:%g) echo 0:0 ;;
+      *) return 1 ;;
+    esac
+  }
+  log_status() { :; }
+  printf '%s\n' URV_STATE_VERSION=1 URV_PREFER_NOMOUNT=0 >"$state_file"
+  load_state
+  [ "$URV_PREFER_NOMOUNT" = 0 ]
+  printf '%s\n' URV_STATE_VERSION=1 >"$state_file"
+  load_state
+  [ "$URV_PREFER_NOMOUNT" = 1 ]
+  printf '%s\n' URV_STATE_VERSION=1 URV_PREFER_NOMOUNT=invalid >"$state_file"
+  if load_state; then exit 1; fi
+)
 # Exercise the real rule classifier with representative NoMount CLI output.
 (
   eval "$(sed -n '/^nomount_state() {/,/^}/p' app/src/main/assets/root/service.sh)"
@@ -28,6 +51,14 @@ done
   nomount_scope=scope
   nomount_state() { printf '%s\n' "$state"; }
   mock_nm() { state=$after_add; return "$add_code"; }
+  URV_PREFER_NOMOUNT=0
+  state=clear; after_add=owned; add_code=0; status=0
+  redirect_patched || status=$?
+  [ "$status:$state" = "1:clear" ]
+  state=conflict; status=0
+  redirect_patched || status=$?
+  [ "$status" = 2 ]
+  unset URV_PREFER_NOMOUNT
   state=clear; after_add=owned; add_code=124
   redirect_patched
   for add_code in 0 124 137 143; do

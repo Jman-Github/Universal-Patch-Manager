@@ -80,7 +80,8 @@ class RootMountTransactionCoordinator(
     private val moduleStore: RootModuleStorage,
     private val packageInstaller: RootPackageInstallation,
     private val packageLock: RootPackageLocking,
-    private val reconciliationScheduler: RootReconciliationScheduling
+    private val reconciliationScheduler: RootReconciliationScheduling,
+    private val preferNoMountSetting: suspend () -> Boolean = { true }
 ) {
     suspend fun hasActiveMountState(packageName: String): Boolean =
         withContext(Dispatchers.IO) {
@@ -963,6 +964,10 @@ class RootMountTransactionCoordinator(
             val legacyMigration = preparation.legacyMigration
             val journalPatchedArtifact = preparation.journalPatchedArtifact
             val reusableModuleState = preparation.reusableModuleState
+            val writesMountPreference = request.operation in MOUNTING_OPERATIONS ||
+                (request.operation == RootMountOperation.UNMOUNT &&
+                    !request.removeModuleAfterUnmount && legacyPayload != null)
+            val preferNoMount = if (writesMountPreference) preferNoMountSetting() else true
             reconciliationScheduler.ensureScheduled(request.userId, request.packageName)
 
             journal = createJournal(
@@ -1074,7 +1079,8 @@ class RootMountTransactionCoordinator(
                         label = request.label.ifBlank { request.packageName },
                         patchedApk = File(legacyPayload.path),
                         compatible = rawStock,
-                        patchedHash = legacyPayload.sha256
+                        patchedHash = legacyPayload.sha256,
+                        preferNoMount = preferNoMount
                     )
                     migratedLegacyState = RootCommittedState(
                         transactionId = transactionId,
@@ -1090,6 +1096,7 @@ class RootMountTransactionCoordinator(
                         stockShadowPath = RootPaths.moduleStockApk(request.packageName),
                         stockShadowSha256 = requireNotNull(rawStock.baseSha256),
                         preserveStockAcrossBoot = true,
+                        preferNoMount = preferNoMount,
                         topology = rawStock.topology,
                         stockSplits = rawStock.verifiedSplits(),
                         enabled = rawStock.enabled,
@@ -1315,68 +1322,35 @@ class RootMountTransactionCoordinator(
 
             verifyStableStock(request, stableStock, effectivePatchedArtifact)
             val compatible = stableStock.copy(baseSha256 = stableStock.baseSha256)
-            val mountOnlyCommitted = if (
-                request.operation == RootMountOperation.MOUNT_ONLY &&
-                !rebuildMountOnlyModule
-            ) {
-                val previous = requireNotNull(previousCommitted) { "No committed payload is available to mount" }
-                checkCommittedIdentity(previous, compatible)
-                val currentStockPath = requireNotNull(compatible.basePath) {
-                    "Installed stock base path is unavailable"
-                }
-                check(currentStockPath.isSafeAbsoluteApkPath()) { "Installed stock base path is unsafe" }
-                val pathChanged = currentStockPath != previous.stockPath
-                val retargeted = previous.copy(
-                    transactionId = if (pathChanged) transactionId else previous.transactionId,
-                    stockPath = currentStockPath,
-                    active = true,
-                    status = "MOUNTED",
-                    committedAtEpochMs = System.currentTimeMillis()
-                )
-                if (pathChanged) {
+            val committed = prepareCommittedMount(
+                request = request,
+                transactionId = transactionId,
+                compatible = compatible,
+                previousCommitted = previousCommitted,
+                rebuildMountOnlyModule = rebuildMountOnlyModule,
+                patchedArtifact = effectivePatchedArtifact,
+                preferNoMount = preferNoMount,
+                onRetargetState = {
                     persist {
                         it.copy(
                             expectedPackageState = compatible,
                             moduleMutationStarted = true,
                             moduleRestoreRequired = false,
-                            status = "MODULE_STATE_RETARGET_PENDING"
+                            status = MODULE_STATE_RETARGET_PENDING
                         )
                     }
-                    moduleStore.updateState(retargeted)
+                },
+                onStagePayload = {
+                    progress(RootMountPhase.STAGING_PATCHED_PAYLOAD)
+                    persist {
+                        it.copy(
+                            expectedPackageState = compatible,
+                            moduleMutationStarted = true,
+                            moduleRestoreRequired = true
+                        )
+                    }
+                    moduleChanged = true
                 }
-                moduleStore.enable(request.packageName)
-                retargeted
-            } else {
-                null
-            }
-            val activePatchedPath = mountOnlyCommitted?.patchedPath ?: run {
-                progress(RootMountPhase.STAGING_PATCHED_PAYLOAD)
-                persist {
-                    it.copy(
-                        expectedPackageState = compatible,
-                        moduleMutationStarted = true,
-                        moduleRestoreRequired = true
-                    )
-                }
-                moduleChanged = true
-                moduleStore.stageAndActivate(
-                    transactionId = transactionId,
-                    packageName = request.packageName,
-                    label = request.label,
-                    patchedApk = requireNotNull(request.patchedApk),
-                    compatible = compatible,
-                    patchedHash = requireNotNull(patchedArtifact).sha256
-                )
-            }
-
-            val patchedHash = effectivePatchedArtifact?.sha256
-                ?: requireNotNull(previousCommitted).patchedSha256
-            val committed = mountOnlyCommitted ?: createCommittedState(
-                transactionId,
-                request,
-                compatible,
-                activePatchedPath,
-                patchedHash
             )
 
             progress(RootMountPhase.MOUNTING)
@@ -1943,11 +1917,68 @@ class RootMountTransactionCoordinator(
         status = if (legacyMigration) "LEGACY_MIGRATION" else null
     )
 
+    private suspend fun prepareCommittedMount(
+        request: RootMountRequest,
+        transactionId: String,
+        compatible: RootPackageState,
+        previousCommitted: RootCommittedState?,
+        rebuildMountOnlyModule: Boolean,
+        patchedArtifact: RootArtifactState?,
+        preferNoMount: Boolean,
+        onRetargetState: suspend () -> Unit,
+        onStagePayload: suspend () -> Unit
+    ): RootCommittedState {
+        if (request.operation == RootMountOperation.MOUNT_ONLY && !rebuildMountOnlyModule) {
+            val previous = requireNotNull(previousCommitted) { "No committed payload is available to mount" }
+            checkCommittedIdentity(previous, compatible)
+            val currentStockPath = requireNotNull(compatible.basePath) {
+                "Installed stock base path is unavailable"
+            }
+            check(currentStockPath.isSafeAbsoluteApkPath()) { "Installed stock base path is unsafe" }
+            val stateChanged = currentStockPath != previous.stockPath || preferNoMount != previous.preferNoMount
+            val retargeted = previous.copy(
+                transactionId = if (stateChanged) transactionId else previous.transactionId,
+                stockPath = currentStockPath,
+                preferNoMount = preferNoMount,
+                active = true,
+                status = "MOUNTED",
+                committedAtEpochMs = System.currentTimeMillis()
+            )
+            if (stateChanged) {
+                onRetargetState()
+                moduleStore.updateState(retargeted)
+            }
+            moduleStore.enable(request.packageName)
+            return retargeted
+        }
+
+        onStagePayload()
+        val patchedHash = requireNotNull(patchedArtifact).sha256
+        val activePatchedPath = moduleStore.stageAndActivate(
+            transactionId = transactionId,
+            packageName = request.packageName,
+            label = request.label,
+            patchedApk = requireNotNull(request.patchedApk),
+            compatible = compatible,
+            patchedHash = patchedHash,
+            preferNoMount = preferNoMount
+        )
+        return createCommittedState(
+            transactionId,
+            request,
+            compatible,
+            activePatchedPath,
+            preferNoMount,
+            patchedHash
+        )
+    }
+
     private fun createCommittedState(
         transactionId: String,
         request: RootMountRequest,
         compatible: RootPackageState,
         patchedPath: String,
+        preferNoMount: Boolean,
         patchedSha256: String
     ) = RootCommittedState(
         transactionId = transactionId,
@@ -1963,6 +1994,7 @@ class RootMountTransactionCoordinator(
         stockShadowPath = RootPaths.moduleStockApk(request.packageName),
         stockShadowSha256 = requireNotNull(compatible.baseSha256),
         preserveStockAcrossBoot = true,
+        preferNoMount = preferNoMount,
         topology = compatible.topology,
         stockSplits = compatible.verifiedSplits(),
         enabled = compatible.enabled,
@@ -2394,7 +2426,7 @@ class RootMountTransactionCoordinator(
             moduleMutationStarted = journal.moduleMutationStarted == true || stockPathChanged,
             moduleRestoreRequired = false,
             mountMutationStarted = true,
-            status = if (stockPathChanged) "MODULE_STATE_RETARGET_PENDING" else journal.status
+            status = if (stockPathChanged) MODULE_STATE_RETARGET_PENDING else journal.status
         )
         transactionStore.writeActive(mountingJournal)
         if (stockPathChanged) moduleStore.updateState(reconciledState)
@@ -2456,6 +2488,11 @@ class RootMountTransactionCoordinator(
         reason: String
     ): RootMountResult {
         val packageName = journal.packageName
+        // The status can change to REPAIR_REQUIRED between recovery attempts.
+        val restoreModuleState = !moduleChanged && (
+            (journal.moduleMutationStarted == true && journal.moduleRestoreRequired == false) ||
+                journal.status == MODULE_STATE_RETARGET_PENDING
+            )
         val rollbackFromPhase = journal.rollbackFromPhase
             ?: journal.phase.takeUnless { it == RootMountPhase.ROLLING_BACK }
         return try {
@@ -2565,7 +2602,7 @@ class RootMountTransactionCoordinator(
                     stockPath = requireNotNull(restoredState.basePath),
                     committedAtEpochMs = System.currentTimeMillis()
                 )
-                if (restoredPrevious.stockPath != previous.stockPath) {
+                if (restoreModuleState || restoredPrevious.stockPath != previous.stockPath) {
                     moduleStore.updateState(restoredPrevious)
                 }
                 try {
@@ -2591,7 +2628,8 @@ class RootMountTransactionCoordinator(
                     val stockState = inactiveCommittedForVerifiedStock(
                         previous,
                         restoredState,
-                        repatchRequired = externalStockUpdate
+                        repatchRequired = externalStockUpdate,
+                        restoreModuleState = restoreModuleState
                     )
                     if (stockState == null) transactionStore.clearCommitted(packageName)
                     completeTransaction(journal, stockState)
@@ -2700,7 +2738,8 @@ class RootMountTransactionCoordinator(
                 val inactive = inactiveCommittedForVerifiedStock(
                     journal.previousCommitted,
                     stock,
-                    repatchRequired = externalStockUpdate
+                    repatchRequired = externalStockUpdate,
+                    restoreModuleState = restoreModuleState
                 )
                 if (inactive == null) transactionStore.clearCommitted(packageName)
                 completeTransaction(journal, inactive)
@@ -3049,6 +3088,7 @@ class RootMountTransactionCoordinator(
             module.patchedSha256 == committed.patchedSha256 &&
             module.stockShadowPath == committed.stockShadowPath &&
             module.stockShadowSha256 == committed.stockShadowSha256 &&
+            module.preferNoMount == committed.preferNoMount &&
             module.preserveStockAcrossBoot == committed.preserveStockAcrossBoot &&
             module.topology == committed.topology &&
             module.stockSplits == committed.stockSplits &&
@@ -3099,7 +3139,8 @@ class RootMountTransactionCoordinator(
     private suspend fun inactiveCommittedForVerifiedStock(
         previous: RootCommittedState?,
         restored: RootPackageState,
-        repatchRequired: Boolean = false
+        repatchRequired: Boolean = false,
+        restoreModuleState: Boolean = false
     ): RootCommittedState? {
         previous ?: return null
         val inactive = if (repatchRequired) {
@@ -3124,7 +3165,7 @@ class RootMountTransactionCoordinator(
                 committedAtEpochMs = System.currentTimeMillis()
             )
         }
-        if (!repatchRequired && inactive.stockPath != previous.stockPath) {
+        if (restoreModuleState || (!repatchRequired && inactive.stockPath != previous.stockPath)) {
             moduleStore.updateState(inactive)
         }
         return inactive
@@ -3236,6 +3277,7 @@ class RootMountTransactionCoordinator(
             actual.patchedSha256 == expected.patchedSha256 &&
             actual.stockShadowPath == expected.stockShadowPath &&
             actual.stockShadowSha256 == expected.stockShadowSha256 &&
+            actual.preferNoMount == expected.preferNoMount &&
             actual.preserveStockAcrossBoot == expected.preserveStockAcrossBoot &&
             actual.topology == expected.topology &&
             actual.stockSplits == expected.stockSplits &&
@@ -3384,6 +3426,7 @@ class RootMountTransactionCoordinator(
     }
 
     private companion object {
+        const val MODULE_STATE_RETARGET_PENDING = "MODULE_STATE_RETARGET_PENDING"
         val mutexes = ConcurrentHashMap<String, Mutex>()
         val MOUNTING_OPERATIONS = setOf(
             RootMountOperation.MOUNT_ONLY,

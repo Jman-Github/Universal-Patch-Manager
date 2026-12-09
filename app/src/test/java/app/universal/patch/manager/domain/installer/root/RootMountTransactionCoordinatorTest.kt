@@ -173,6 +173,88 @@ class RootMountTransactionCoordinatorTest {
     }
 
     @Test
+    fun `mount only applies a changed NoMount preference without restaging the APK`() = runBlocking {
+        val fixture = Fixture(preferNoMountSetting = { false })
+        val previous = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = previous
+        fixture.module.committedState = previous
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertIs<RootMountResult.Success>(result)
+        val updated = fixture.module.updatedStates.single()
+        assertEquals(false, updated.preferNoMount)
+        assertEquals(updated.transactionId, fixture.store.committed?.transactionId)
+        assertEquals(false, fixture.store.committed?.preferNoMount)
+        assertEquals(0, fixture.module.stageCalls)
+    }
+
+    @Test
+    fun `failed remount restores the previous NoMount preference in module state`() = runBlocking {
+        val fixture = Fixture(preferNoMountSetting = { false })
+        val previous = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = previous
+        fixture.module.committedState = previous
+        fixture.verifier.verifyFailure = IllegalStateException("mount verification failed")
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertEquals(RootRecoveryState.STOCK, assertIs<RootMountResult.Failure>(result).recoveryState)
+        assertEquals(listOf(false, true), fixture.module.updatedStates.map { it.preferNoMount })
+        assertEquals(previous.transactionId, fixture.module.updatedStates.last().transactionId)
+        assertEquals(previous.preferNoMount, fixture.store.committed?.preferNoMount)
+        assertEquals(0, fixture.module.restoreCalls)
+    }
+
+    @Test
+    fun `stock fallback retries restoring the previous NoMount preference`() = runBlocking {
+        val fixture = Fixture(preferNoMountSetting = { false })
+        val previous = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = previous
+        fixture.module.committedState = previous
+        fixture.verifier.verifyFailure = IllegalStateException("mount verification failed")
+        fixture.module.updateStateFailureOnceWhen = { it.preferNoMount }
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        val failure = assertIs<RootMountResult.Failure>(result)
+        assertEquals(RootRecoveryState.STOCK, failure.recoveryState)
+        assertTrue(fixture.store.diagnostics.any { it.contains("module state write failed") })
+        assertEquals(listOf(false, true), fixture.module.updatedStates.map { it.preferNoMount })
+        assertEquals(previous.preferNoMount, fixture.store.committed?.preferNoMount)
+        assertEquals(0, fixture.module.restoreCalls)
+    }
+
+    @Test
+    fun `repair retry restores the previous NoMount preference after stock verification failed`() = runBlocking {
+        val fixture = Fixture(preferNoMountSetting = { false })
+        val previous = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = previous
+        fixture.module.committedState = previous
+        fixture.verifier.verifyFailure = IllegalStateException("mount verification failed")
+        fixture.verifier.onRemove = {
+            if (fixture.verifier.removeCalls == 2) {
+                fixture.reader.state = fixture.initial.copy(baseSha256 = testSha256("unexpected-stock"))
+            }
+        }
+
+        val failed = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertEquals(RootRecoveryState.NONE, assertIs<RootMountResult.Failure>(failed).recoveryState)
+        assertEquals("REPAIR_REQUIRED", fixture.store.active?.status)
+        assertEquals(listOf(false), fixture.module.updatedStates.map { it.preferNoMount })
+
+        fixture.reader.state = fixture.initial
+        val recovered = fixture.coordinator.execute(fixture.request(RootMountOperation.RECOVER))
+
+        assertIs<RootMountResult.RecoveredToStock>(recovered)
+        assertEquals(listOf(false, true), fixture.module.updatedStates.map { it.preferNoMount })
+        assertEquals(previous.preferNoMount, fixture.store.committed?.preferNoMount)
+        assertEquals(0, fixture.module.restoreCalls)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+    }
+
+    @Test
     fun `mount only reuses a verified module before inspecting recovery payloads`() = runBlocking {
         val fixture = Fixture()
         val previous = committed(fixture.initial).copy(
@@ -3785,7 +3867,10 @@ class RootMountTransactionCoordinatorTest {
         Unit
     }
 
-    private class Fixture(val initial: RootPackageState = defaultState()) {
+    private class Fixture(
+        val initial: RootPackageState = defaultState(),
+        preferNoMountSetting: suspend () -> Boolean = { true }
+    ) {
         val shell = FakeShell()
         val reader = FakePackageReader(initial)
         val verifier = FakeVerifier(reader)
@@ -3802,7 +3887,8 @@ class RootMountTransactionCoordinatorTest {
             module,
             installer,
             lock,
-            scheduler
+            scheduler,
+            preferNoMountSetting
         )
 
         fun artifact(name: String, version: Long, hash: String): Pair<File, RootArtifactState> {
@@ -3999,6 +4085,7 @@ class RootMountTransactionCoordinatorTest {
         var enableCalls = 0
         val enableRepairPayloads = mutableListOf<Boolean>()
         var enableFailure: Throwable? = null
+        var updateStateFailureOnceWhen: ((RootCommittedState) -> Boolean)? = null
         val updatedStates = mutableListOf<RootCommittedState>()
         override suspend fun ensureRollbackSpace(packageName: String, stockPaths: List<String>, incomingBytes: Long) {
             ensureSpaceCalls++
@@ -4059,12 +4146,17 @@ class RootMountTransactionCoordinatorTest {
             label: String,
             patchedApk: File,
             compatible: RootPackageState,
-            patchedHash: String
+            patchedHash: String,
+            preferNoMount: Boolean
         ): String {
             stageCalls++
             return RootPaths.moduleApk(packageName)
         }
         override suspend fun updateState(state: RootCommittedState) {
+            if (updateStateFailureOnceWhen?.invoke(state) == true) {
+                updateStateFailureOnceWhen = null
+                throw IllegalStateException("module state write failed")
+            }
             updatedStates += state
         }
         override suspend fun restorePrevious(packageName: String): Boolean {

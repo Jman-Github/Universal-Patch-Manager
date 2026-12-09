@@ -1810,6 +1810,10 @@ Enable them again (or pick alternatives) and then try patching once more.</strin
     <string name="installer_configure_title">Configure %1$s</string>
     <string name="installer_shizuku_configure_description">Configure installation behavior for Shizuku and Shevery</string>
     <string name="installer_shizuku_launch_failed">Unable to open Shizuku or Shevery. Launch it manually and try again.</string>
+    <string name="installer_prefer_nomount">Use NoMount</string>
+    <string name="installer_prefer_nomount_description">Prefer a kernel redirect for new root mounts. Turn off to use bind mounts.</string>
+    <string name="installer_prefer_nomount_save_failed">Could not save the NoMount setting. Try again.</string>
+    <string name="installer_prefer_nomount_unavailable">Requires an active NoMount driver with protocol 22 or newer. Your preference is kept while unavailable.</string>
     <string name="installer_play_store_mode">Install as Play Store</string>
     <string name="installer_play_store_mode_description">Record Google Play Store as the installation source</string>
     <string name="installer_play_store_warning_title">Install as Play Store?</string>

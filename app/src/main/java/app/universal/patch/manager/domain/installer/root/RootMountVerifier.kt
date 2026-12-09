@@ -10,7 +10,10 @@ class RootMountVerifier(
     override suspend fun mountEverywhere(expected: RootCommittedState) {
         // NoMount redirects in the kernel and leaves the mount table clean. Fall back
         // to UPM's bind-mount path when the driver or its scoped-rule protocol is absent.
-        if (noMount.redirect(expected.stockPath, expected.patchedPath)) return
+        if (expected.preferNoMount && noMount.redirect(expected.stockPath, expected.patchedPath)) return
+        if (!expected.preferNoMount) check(!noMount.anyRule(setOf(expected.stockPath))) {
+            "Cannot bind mount over an existing NoMount redirect"
+        }
         namespaces.mount(expected)
     }
     override suspend fun verifyTargetsClear(targets: Set<String>) {
@@ -249,6 +252,9 @@ class RootMountVerifier(
         redirected: Boolean
     ): RootPackageState {
         val allAtTarget = mountTableReader.mountsAt(setOf(expected.stockPath))
+        check(expected.preferNoMount || !redirected) {
+            "NoMount redirect is active for a bind-only install"
+        }
         if (redirected) {
             // NoMount keeps the target out of the mount table, so a bind layer here
             // would defeat the redirect and must not be reported as healthy.

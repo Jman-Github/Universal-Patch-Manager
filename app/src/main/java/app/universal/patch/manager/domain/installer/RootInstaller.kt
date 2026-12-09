@@ -175,6 +175,10 @@ class RootInstaller(
         ).isSuccess
     }
 
+    suspend fun isNoMountAvailable(): Boolean = withContext(Dispatchers.IO) {
+        hasRootAccess() && noMount.isAvailable()
+    }
+
     suspend fun isAppMounted(packageName: String): Boolean = withContext(Dispatchers.IO) {
         pm.getPackageInfo(packageName)?.applicationInfo?.sourceDir?.let { target ->
             when (noMount.ruleState(target, "$modulesPath/$packageName-revanced/$packageName.apk")) {
