@@ -4,6 +4,8 @@ import app.universal.patch.manager.ui.component.design.ListItem
 import app.universal.patch.manager.ui.component.design.TextButton
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -13,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.universal.patch.manager.R
@@ -26,32 +29,39 @@ fun PlayStoreSourceConfigurationDialog(
     installerName: String,
     installAsPlayStore: Boolean,
     onInstallAsPlayStoreChange: (Boolean) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    canDismiss: Boolean = true,
+    playStoreEnabled: Boolean = true,
+    additionalOptions: @Composable () -> Unit = {}
 ) {
     var showPlayStoreWarning by remember { mutableStateOf(false) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (canDismiss) onDismiss() },
         title = {
             CenteredDialogTitle(
                 stringResource(R.string.installer_configure_title, installerName)
             )
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = canDismiss) {
                 Text(stringResource(R.string.done))
             }
         },
         text = {
-            ConfigurationToggle(
-                title = stringResource(R.string.installer_play_store_mode),
-                description = stringResource(R.string.installer_play_store_mode_description),
-                checked = installAsPlayStore,
-                onCheckedChange = { enabled ->
-                    if (enabled) showPlayStoreWarning = true
-                    else onInstallAsPlayStoreChange(false)
-                }
-            )
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                ConfigurationToggle(
+                    title = stringResource(R.string.installer_play_store_mode),
+                    description = stringResource(R.string.installer_play_store_mode_description),
+                    enabled = playStoreEnabled,
+                    checked = installAsPlayStore,
+                    onCheckedChange = { enabled ->
+                        if (enabled) showPlayStoreWarning = true
+                        else onInstallAsPlayStoreChange(false)
+                    }
+                )
+                additionalOptions()
+            }
         }
     )
 
@@ -212,18 +222,21 @@ fun PlayStoreInstallerWarningDialog(
 }
 
 @Composable
-private fun ConfigurationToggle(
+internal fun ConfigurationToggle(
     title: String,
     description: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     ListItem(
+        enabled = enabled,
         colors = transparentListItemColors,
         headlineContent = { Text(title) },
         supportingContent = { Text(description) },
         trailingContent = {
             Switch(
+                enabled = enabled,
                 checked = checked,
                 onCheckedChange = onCheckedChange
             )

@@ -4,6 +4,88 @@ set -eu
 for function in installed_user_ids split_set_matches read_package_state wait_for_package_manager acquire_ready_package_lock write_boot_status wait_for_feedback_user notify_boot_result finish_boot_service; do
   eval "$(sed -n "/^$function() {/,/^}/p" app/src/main/assets/root/service.sh)"
 done
+# Exercise persisted opt-out, legacy state, and rejection of an invalid value.
+(
+  eval "$(sed -n '/^load_state() {/,/^}/p' app/src/main/assets/root/service.sh)"
+  state_dir="$(mktemp -d)"
+  trap 'rm -rf "$state_dir"' EXIT
+  state_file="$state_dir/state.env"
+  stat() {
+    case "$2" in
+      %a) echo 600 ;;
+      %u:%g) echo 0:0 ;;
+      *) return 1 ;;
+    esac
+  }
+  log_status() { :; }
+  printf '%s\n' URV_STATE_VERSION=1 URV_PREFER_NOMOUNT=0 >"$state_file"
+  load_state
+  [ "$URV_PREFER_NOMOUNT" = 0 ]
+  printf '%s\n' URV_STATE_VERSION=1 >"$state_file"
+  load_state
+  [ "$URV_PREFER_NOMOUNT" = 1 ]
+  printf '%s\n' URV_STATE_VERSION=1 URV_PREFER_NOMOUNT=invalid >"$state_file"
+  if load_state; then exit 1; fi
+)
+# Exercise the real rule classifier with representative NoMount CLI output.
+(
+  eval "$(sed -n '/^nomount_state() {/,/^}/p' app/src/main/assets/root/service.sh)"
+  URV_STOCK_PATH=/stock.apk
+  URV_PATCHED_PATH=/patched.apk
+  timeout() { shift; "$@"; }
+  nm_bin=mock_nm
+  mock_nm() { [ "$sample" != error ] && printf '%s\n' "$sample"; }
+  sample='/stock.apk -> /patched.apk [UID: 0-4294967295 excl 1000]'
+  [ "$(nomount_state)" = owned ]
+  sample='/stock.apk -> /patched.apk'
+  [ "$(nomount_state)" = conflict ]
+  sample='/other.apk -> /stock.apk'
+  [ "$(nomount_state)" = clear ]
+  sample=error
+  if nomount_state; then exit 1; fi
+  for function in redirect_patched remove_nomount_rule root_mount_layout_valid; do
+    eval "$(sed -n "/^$function() {/,/^}/p" app/src/main/assets/root/service.sh)"
+  done
+  find_nomount() { return 0; }
+  log=/dev/null
+  nomount_scope=scope
+  nomount_state() { printf '%s\n' "$state"; }
+  mock_nm() { state=$after_add; return "$add_code"; }
+  URV_PREFER_NOMOUNT=0
+  state=clear; after_add=owned; add_code=0; status=0
+  redirect_patched || status=$?
+  [ "$status:$state" = "1:clear" ]
+  state=conflict; status=0
+  redirect_patched || status=$?
+  [ "$status" = 2 ]
+  unset URV_PREFER_NOMOUNT
+  state=clear; after_add=owned; add_code=124
+  redirect_patched
+  for add_code in 0 124 137 143; do
+    state=clear; after_add=clear; status=0
+    redirect_patched || status=$?
+    [ "$status" = 2 ]
+  done
+  state=clear; after_add=clear; add_code=1; status=0
+  redirect_patched || status=$?
+  [ "$status" = 1 ]
+  state=clear; after_add=conflict; add_code=0; status=0
+  redirect_patched || status=$?
+  [ "$status" = 2 ]
+  state=owned; after_add=clear; add_code=124
+  remove_nomount_rule
+  state=owned; after_add=owned
+  if remove_nomount_rule; then exit 1; fi
+  state=conflict
+  using_nomount=0
+  target_mount_counts() { echo 1:1; }
+  target_payload_layer_counts() { echo 1:0; }
+  target_matches_patched_inode() { return 0; }
+  URV_PRESERVE_STOCK=0
+  if root_mount_layout_valid; then exit 1; fi
+  state=clear
+  root_mount_layout_valid
+)
 URV_PACKAGE=com.example.app
 URV_USER_ID=0
 URV_TOPOLOGY=SINGLE

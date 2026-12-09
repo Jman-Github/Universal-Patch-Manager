@@ -166,6 +166,44 @@ class RootMountVerifierTest {
     }
 
     @Test
+    fun `noMount redirect verifies without a bind mount`() = runBlocking {
+        val expected = committedState()
+        val verifier = verifier(NoMountShell(), MatchingPackageReader(expected))
+
+        val verified = verifier.verifyMounted(expected)
+
+        assertEquals(expected.patchedSha256, verified.baseSha256)
+    }
+
+    @Test
+    fun `opt out does not reuse or bind over an existing redirect`() = runBlocking {
+        val expected = committedState().copy(preferNoMount = false)
+        val failure = kotlin.test.assertFailsWith<IllegalStateException> {
+            verifier(NoMountShell()).mountEverywhere(expected)
+        }
+        assertTrue(failure.message.orEmpty().contains("Cannot bind mount"))
+    }
+
+    @Test
+    fun `a bind-only install cannot verify through an owned redirect`() = runBlocking {
+        val expected = committedState().copy(preferNoMount = false)
+        val verifier = verifier(NoMountShell(), MatchingPackageReader(expected))
+        kotlin.test.assertFailsWith<IllegalStateException> { verifier.verifyMounted(expected) }
+        kotlin.test.assertFailsWith<IllegalStateException> { verifier.verifyRootMounted(expected) }
+        Unit
+    }
+
+    @Test
+    fun `a redirect alone does not verify a surviving process`() = runBlocking {
+        val expected = committedState()
+        val verifier = verifier(NoMountShell(), MatchingPackageReader(expected))
+        kotlin.test.assertFailsWith<IllegalStateException> {
+            verifier.verifyProcessMounted(expected, listOf(123))
+        }
+        Unit
+    }
+
+    @Test
     fun `full verification hashes the stock shadow after namespace verification`() = runBlocking {
         val target = "/data/app/com.example.app/base.apk"
         val shell = MountShell(
@@ -469,7 +507,7 @@ class RootMountVerifierTest {
     )
 
     private fun verifier(
-        shell: MountShell,
+        shell: RootShellGateway,
         packageReader: PackageStateReader = StaticPackageReader()
     ) = RootMountVerifier(
         shell,
@@ -477,6 +515,27 @@ class RootMountVerifierTest {
         packageReader,
         RootMountNamespaces(shell)
     )
+
+    private class NoMountShell : RootShellGateway {
+        override suspend fun run(command: String): RootCommandResult = when {
+            command == "cat /proc/self/mountinfo" ->
+                RootCommandResult(0, emptyList(), emptyList())
+            command.startsWith("for nm in") ->
+                RootCommandResult(
+                    0,
+                    listOf("/data/adb/modules/nomount/bin/nm 22 (605)"),
+                    emptyList()
+                )
+            command.endsWith(" rule list") ->
+                RootCommandResult(
+                    0,
+                    listOf("$TARGET -> ${RootPaths.moduleApk(PACKAGE)} [UID: 0-4294967295 excl 1000]"),
+                    emptyList()
+                )
+            command.startsWith("sha256sum") -> RootCommandResult(0, listOf(STOCK_HASH), emptyList())
+            else -> RootCommandResult(0, emptyList(), emptyList())
+        }
+    }
 
     private class MountShell(
         private val target: String,

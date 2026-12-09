@@ -3,4 +3,4 @@ name=__LABEL__ UPM
 version=__VERSION__
 versionCode=__VERSION_CODE__
 author=ReVanced
-description=Mounts the patched APK on top of the original one
+description=Mounts or redirects the patched APK over the original one

@@ -32,5 +32,10 @@ val rootModule = module {
     single<RootPackageInstallation> { RootPackageInstaller(get()) }
     single<RootPackageLocking> { RootPackageLock(get()) }
     single<RootMountVerification> { RootMountVerifier(get(), get(), get(), get()) }
-    singleOf(::RootMountTransactionCoordinator)
+    single {
+        val prefs = get<app.universal.patch.manager.domain.manager.PreferencesManager>()
+        RootMountTransactionCoordinator(get(), get(), get(), get(), get(), get(), get(), get()) {
+            prefs.preferNoMount.get()
+        }
+    }
 }

@@ -187,6 +187,7 @@ data class RootCommittedState(
     val active: Boolean = true,
     val status: String = "MOUNTED",
     val committedAtEpochMs: Long,
+    val preferNoMount: Boolean = true,
     val stockSplits: Map<String, String> = emptyMap()
 )
 

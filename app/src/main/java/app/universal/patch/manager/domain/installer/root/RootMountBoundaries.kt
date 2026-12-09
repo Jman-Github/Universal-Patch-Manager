@@ -42,7 +42,8 @@ interface RootModuleStorage {
         label: String,
         patchedApk: File,
         compatible: RootPackageState,
-        patchedHash: String
+        patchedHash: String,
+        preferNoMount: Boolean = true
     ): String
     suspend fun updateState(state: RootCommittedState)
     suspend fun restorePrevious(packageName: String): Boolean
