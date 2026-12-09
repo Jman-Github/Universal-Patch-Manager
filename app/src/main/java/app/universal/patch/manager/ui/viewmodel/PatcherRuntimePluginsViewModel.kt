@@ -15,8 +15,9 @@ import app.universal.patch.manager.util.toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.map
-import app.universal.patch.manager.network.runtime.isInternalSupport
 import app.universal.patch.manager.network.runtime.isInternalRuntimePlugin
+import app.universal.patch.manager.network.runtime.isInternalSupport
+import app.universal.patch.manager.network.runtime.preferredSharedSupportSource
 import kotlinx.coroutines.withContext
 import ru.solrudev.ackpine.session.Session
 import ru.solrudev.ackpine.uninstaller.UninstallFailure
@@ -159,7 +160,8 @@ class PatcherRuntimePluginsViewModel(
         states.filter { (packageName, state) -> !isInternalRuntimePlugin(packageName, state) }
     }
     val runtimePluginSourceStates = runtimePluginRepository.sourceStates.map { states ->
-        states.filterValues { !it.isInternalSupport }
+        val support = states.values.preferredSharedSupportSource()
+        states.filterValues { !it.isInternalSupport || it == support }
     }
     fun sourceIconFile(entry: app.universal.patch.manager.network.runtime.PatcherRuntimePluginSourceEntry) =
         runtimePluginRepository.sourceIconFile(entry)

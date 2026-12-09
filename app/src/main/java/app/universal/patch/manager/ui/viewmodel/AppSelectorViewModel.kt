@@ -25,13 +25,19 @@ import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.APK_FILE_EXTENSIONS
 import app.universal.patch.manager.util.resolveSupportedApkExtension
 import app.universal.patch.manager.util.resolveAppDisplayLabel
+import app.universal.patch.manager.patcher.morphe.MorpheRuntimeBridge
+import app.universal.patch.manager.util.noPatchesForBuild
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.saveableVar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -51,20 +57,46 @@ class AppSelectorViewModel(
         File(fs.uiTempDir, "input.apk").also(File::delete)
     }
     private val splitWorkspace = fs.tempDir
-    val appList = pm.appList
+    val appList = pm.appList.shareIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), replay = 1)
 
     private val storageSelectionChannel = Channel<SelectedApp.Local>(Channel.BUFFERED)
     val storageSelectionFlow = storageSelectionChannel.receiveAsFlow()
     var storageSelectionInProgress by mutableStateOf(false)
         private set
 
-    val suggestedAppVersions = patchBundleRepository.appListSuggestedVersions.flowOn(Dispatchers.Default)
+    private val installedSplitBuilds = combine(
+        patchBundleRepository.appListBundleInfoFlow
+            .map { bundles -> bundles.values.flatMapTo(mutableSetOf()) { it.splitBuildPackages } }
+            .distinctUntilChanged(),
+        appList.map { apps ->
+            buildMap {
+                for (entry in apps) {
+                    val info = entry.packageInfo ?: continue
+                    val apk = info.applicationInfo?.sourceDir ?: continue
+                    put(entry.packageName, apk to info.lastUpdateTime)
+                }
+            }
+        }.distinctUntilChanged()
+    ) { splitPackages, installedApks ->
+        if (splitPackages.isEmpty()) return@combine emptyMap()
+        withContext(Dispatchers.IO) {
+            buildMap {
+                for (name in splitPackages) {
+                    val apk = installedApks[name]?.first ?: continue
+                    val build = MorpheRuntimeBridge.apkFormFactor(File(apk)) ?: continue
+                    put(name, build)
+                }
+            }
+        }
+    }
+
     val bundleSuggestionsByApp =
         combine(
             patchBundleRepository.appListBundleInfoFlow,
             patchBundleRepository.appListSuggestedVersionsByBundle,
-            patchBundleRepository.sources
-        ) { bundleInfo, bundleVersions, sources ->
+            patchBundleRepository.sources,
+            installedSplitBuilds
+        ) { bundleInfo, bundleVersions, sources, installedBuilds ->
             val result = mutableMapOf<String, MutableList<BundleVersionSuggestion>>()
             val displayNames = sources.associate { source ->
                 source.uid to source.displayTitle
@@ -74,7 +106,11 @@ class AppSelectorViewModel(
                 val packageSupport = mutableMapOf<String, BundleSupportAccumulator>()
 
                 info.patches.forEach { patch ->
-                    patch.compatiblePackages?.forEach { compatible ->
+                    patch.compatiblePackages?.forEach target@{ compatible ->
+                        val build = installedBuilds[compatible.packageName]
+                        if (build != null && info.splitsBuildsOf(compatible.packageName) &&
+                            compatible.formFactor != null && compatible.formFactor != build
+                        ) return@target
                         val accumulator =
                             packageSupport.getOrPut(compatible.packageName) {
                                 BundleSupportAccumulator(
@@ -103,7 +139,14 @@ class AppSelectorViewModel(
                 }
 
                 packageSupport.forEach { (packageName, support) ->
-                    val recommended = bundleVersions[bundleUid]?.get(packageName)
+                    val build = installedBuilds[packageName]?.takeIf { info.splitsBuildsOf(packageName) }
+                    val recommended = if (build == null) {
+                        bundleVersions[bundleUid]?.get(packageName)
+                    } else {
+                        patchBundleRepository.suggestedVersionsForBundle(
+                            info.forPackage(packageName, version = null, apkFormFactor = build)
+                        )[packageName]
+                    }
                     if (
                         recommended == null &&
                         support.versions.isEmpty() &&
@@ -262,7 +305,8 @@ class AppSelectorViewModel(
             patchBundleRepository.assessVersionSelection(
                 selectedApp.packageName,
                 selectedApp.version,
-                selectedApp.versionCode
+                selectedApp.versionCode,
+                selectedApp
             )
         if (assessment.isAllowed) {
             dismissUniversalFallbackDialog()
@@ -271,6 +315,13 @@ class AppSelectorViewModel(
             return
         }
 
+        app.noPatchesForBuild(assessment.missingBuild)?.let { message ->
+            storageSelectionInProgress = false
+            dismissUniversalFallbackDialog()
+            dismissNonSuggestedVersionDialog()
+            app.toast(message)
+            return
+        }
         if (assessment.canContinueWithUniversalFallback) {
             storageSelectionInProgress = false
             universalFallbackDialogSubject = selectedApp

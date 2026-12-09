@@ -11,6 +11,9 @@ object PatcherRuntimePluginRegistry {
         this.provider = provider
     }
 
+    internal fun trustedSnapshot(): Map<PatcherRuntimeKind, LoadedPatcherRuntimePlugin> =
+        provider?.invoke().orEmpty()
+
     // Class loaders and queued workers may keep using a selected APK after an update.
     // Retain these paths for this process; the next app process can reclaim old versions.
     private val retainedFiles = mutableSetOf<java.io.File>()

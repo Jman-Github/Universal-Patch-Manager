@@ -6,6 +6,7 @@ import android.os.Build
 import android.util.Log
 import android.widget.Toast
 import app.revanced.library.ApkSigner as RevancedApkSigner
+import app.universal.patch.manager.R
 import com.android.apksig.ApkSigner as AndroidApkSigner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -21,6 +22,7 @@ import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import app.universal.patch.manager.patcher.split.SplitApkFiles
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
+import app.universal.patch.manager.util.toast
 import java.io.File
 import java.io.InputStream
 import java.io.IOException
@@ -42,6 +44,8 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import javax.crypto.EncryptedPrivateKeyInfo
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
+import org.bouncycastle.asn1.x9.X9ObjectIdentifiers
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 
 class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
@@ -171,20 +175,20 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
     private suspend fun resolveCredentials(): KeystoreCredentials {
         val fileCreds = readCredentials()
         val alias = fileCreds?.alias?.takeIf { it.isNotBlank() } ?: prefs.keystoreAlias.get()
-        val storePass = fileCreds?.storePass?.takeIf { it.isNotBlank() } ?: prefs.keystorePass.get()
+        val storePass = fileCreds?.storePass?.takeIf { it.isNotEmpty() } ?: prefs.keystorePass.get()
         val prefKeyPass = prefs.keystoreKeyPass.get()
-        val keyPass = fileCreds?.keyPass?.takeIf { it.isNotBlank() }
-            ?: prefKeyPass.takeIf { it.isNotBlank() }
+        val keyPass = fileCreds?.keyPass?.takeIf { it.isNotEmpty() }
+            ?: prefKeyPass.takeIf { it.isNotEmpty() }
         val defaultKeyPassValues = setOf(DEFAULT_KEY_PASSWORD, LEGACY_DEFAULT_ALIAS)
         val resolvedKeyPass = when {
             fileCreds == null &&
                 prefKeyPass in defaultKeyPassValues &&
-                storePass.isNotBlank() &&
+                storePass.isNotEmpty() &&
                 storePass !in defaultKeyPassValues -> storePass
-            keyPass.isNullOrBlank() -> storePass
+            keyPass.isNullOrEmpty() -> storePass
             else -> keyPass
         }
-        val resolvedStorePass = storePass.takeIf { it.isNotBlank() } ?: resolvedKeyPass
+        val resolvedStorePass = storePass.takeIf { it.isNotEmpty() } ?: resolvedKeyPass
         return KeystoreCredentials(
             alias,
             resolvedStorePass,
@@ -199,14 +203,12 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
         val props = Properties()
         credentialsPath.inputStream().use { props.load(it) }
         val alias = props.getProperty("alias")?.trim().orEmpty()
-        val storePass = props.getProperty("storePassword")?.trim()
-            ?: props.getProperty("password")?.trim()
-            ?: ""
-        val keyPass = props.getProperty("keyPassword")?.trim().orEmpty()
+        val storePass = props.getProperty("storePassword") ?: props.getProperty("password").orEmpty()
+        val keyPass = props.getProperty("keyPassword").orEmpty()
         val type = props.getProperty("type")?.trim()?.takeIf { it.isNotEmpty() }
         val fingerprint = props.getProperty("fingerprint")?.trim()?.takeIf { it.isNotEmpty() }
         if (alias.isEmpty() || (storePass.isEmpty() && keyPass.isEmpty())) return@withContext null
-        val resolvedKeyPass = if (keyPass.isBlank()) storePass else keyPass
+        val resolvedKeyPass = if (keyPass.isEmpty()) storePass else keyPass
         KeystoreCredentials(alias, storePass, resolvedKeyPass, type, fingerprint)
     }
 
@@ -338,20 +340,19 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
         keystoreMutex.withLock {
             val normalizedAlias = alias.trim()
             require(normalizedAlias.isNotBlank()) { "Alias is required." }
-            val normalizedStorePass = storePass.takeIf { it.isNotBlank() }
+            val normalizedStorePass = storePass.takeIf { it.isNotEmpty() }
                 ?: throw IllegalArgumentException("Keystore password is required.")
-            val normalizedKeyPass = keyPass.takeIf { it.isNotBlank() } ?: normalizedStorePass
+            val normalizedKeyPass = keyPass.takeIf { it.isNotEmpty() } ?: normalizedStorePass
 
             val (privateKey, certificate) = generateSigningKey(normalizedAlias, maxCertificateNotAfter, algorithm)
-            val converted = buildKeystoreBytes(
+            buildKeystore(
                 alias = normalizedAlias,
                 keyPass = normalizedKeyPass,
                 storePass = normalizedStorePass,
                 privateKey = privateKey,
                 certificates = listOf(certificate),
-                storeType = format.keyStoreType
+                format = format
             )
-            KeystoreBinary(converted, normalizedAlias, format)
         }
     }
 
@@ -361,13 +362,14 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
         storePass: String,
         keyPass: String,
         format: KeystoreFormat,
-        algorithm: SigningKeyAlgorithm? = null
+        algorithm: SigningKeyAlgorithm? = null,
+        outputPassword: String = ""
     ): KeystoreBinary = withContext(Dispatchers.Default) {
         keystoreMutex.withLock {
             val keystoreData = withContext(Dispatchers.IO) { keystore.readBytes() }
-            val normalizedStorePass = storePass.takeIf { it.isNotBlank() }
+            val normalizedStorePass = storePass.takeIf { it.isNotEmpty() }
                 ?: throw IllegalArgumentException("Keystore password is required.")
-            val normalizedKeyPass = keyPass.takeIf { it.isNotBlank() } ?: normalizedStorePass
+            val normalizedKeyPass = keyPass.takeIf { it.isNotEmpty() } ?: normalizedStorePass
             val requestedAlias = alias.trim()
 
             val loaded = tryLoadKeyMaterial(
@@ -381,15 +383,19 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
                 loaded.keyMaterial.privateKey, loaded.keyMaterial.certificates,
                 loaded.keyMaterial.alias, algorithm, maxCertificateNotAfter
             )
-            val converted = buildKeystoreBytes(
+            val outputStorePass = if (format == KeystoreFormat.PKCS12) {
+                outputPassword.ifEmpty { normalizedStorePass }
+            } else {
+                normalizedStorePass
+            }
+            buildKeystore(
                 alias = loaded.keyMaterial.alias,
                 keyPass = normalizedKeyPass,
-                storePass = normalizedStorePass,
+                storePass = outputStorePass,
                 privateKey = convertedKey,
                 certificates = convertedCertificates,
-                storeType = format.keyStoreType
+                format = format
             )
-            KeystoreBinary(converted, loaded.keyMaterial.alias, format)
         }
     }
 
@@ -435,7 +441,7 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
     ): Boolean = withContext(Dispatchers.Default) {
         keystoreMutex.withLock {
             val keystoreData = withContext(Dispatchers.IO) { keystore.readBytes() }
-            val resolvedKeyPass = keyPass.takeIf { it.isNotBlank() } ?: storePass
+            val resolvedKeyPass = keyPass.takeIf { it.isNotEmpty() } ?: storePass
 
             val loaded = tryLoadKeyMaterial(keystoreData, alias, storePass, resolvedKeyPass)
                 ?: run {
@@ -446,17 +452,17 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
             val usedStorePass = loaded.storePass
             val usedKeyPass = loaded.keyPass
             val normalizedStorePass =
-                if (keyMaterial.storeType == "JKS") usedStorePass.ifBlank { usedKeyPass } else usedStorePass
-            val normalizedKeyPass = usedKeyPass.ifBlank { normalizedStorePass }
-
-            val persistedType = if (keyMaterial.storeType == "JKS") "PKCS12" else keyMaterial.storeType
-            val persistedBytes = if (keyMaterial.storeType == "JKS") {
+                if (keyMaterial.storeType == "JKS") usedStorePass.ifEmpty { usedKeyPass } else usedStorePass
+            val convertingJks = keyMaterial.storeType == "JKS"
+            val persistedKeyPass = if (convertingJks) normalizedStorePass else usedKeyPass.ifEmpty { normalizedStorePass }
+            val persistedType = if (convertingJks) "PKCS12" else keyMaterial.storeType
+            val persistedBytes = if (convertingJks) {
                 buildPkcs12Keystore(
                     keyMaterial.alias,
-                    normalizedKeyPass,
                     normalizedStorePass,
                     keyMaterial.privateKey,
-                    keyMaterial.certificates
+                    keyMaterial.certificates,
+                    bcProvider
                 )
             } else {
                 keystoreData
@@ -469,7 +475,7 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
                 deleteLegacyKeystoreCopies()
             }
 
-            updatePrefs(keyMaterial.alias, normalizedStorePass, normalizedKeyPass, persistedType, fingerprint)
+            updatePrefs(keyMaterial.alias, normalizedStorePass, persistedKeyPass, persistedType, fingerprint)
             Log.i(LOG_TAG, "Keystore imported (alias=${keyMaterial.alias}, type=$persistedType)")
             true
         }
@@ -569,7 +575,11 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
         preferBc: Boolean
     ): KeyStore? {
         val isBks = type.equals("BKS", ignoreCase = true) || type.equals("BKS-V1", ignoreCase = true)
-        val providers = if (preferBc && isBks) listOf<Provider?>(bcProvider, null) else listOf(null)
+        val providers = when {
+            preferBc && isBks -> listOf<Provider?>(bcProvider, null)
+            type.equals("PKCS12", ignoreCase = true) -> listOf(null, bcProvider)
+            else -> listOf(null)
+        }
         for (provider in providers) {
             val ks = runCatching {
                 if (provider == null) KeyStore.getInstance(type) else KeyStore.getInstance(type, provider)
@@ -591,14 +601,14 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
         preferredType: String? = null
     ): LoadedKeyMaterial? {
         val keyCandidates = buildList<CharArray?> {
-            if (keyPass.isNotBlank()) add(keyPass.toCharArray())
-            if (storePass.isNotBlank()) add(storePass.toCharArray())
+            if (keyPass.isNotEmpty()) add(keyPass.toCharArray())
+            if (storePass.isNotEmpty()) add(storePass.toCharArray())
             add(null)
         }.distinctBy { it?.concatToString() }
         if (keyCandidates.isEmpty()) return null
         val storeCandidates = buildList<CharArray?> {
-            if (storePass.isNotBlank()) add(storePass.toCharArray())
-            if (keyPass.isNotBlank()) add(keyPass.toCharArray())
+            if (storePass.isNotEmpty()) add(storePass.toCharArray())
+            if (keyPass.isNotEmpty()) add(keyPass.toCharArray())
             add(null)
         }.distinctBy { it?.concatToString() }
         for (type in keyStoreTypes(preferredType)) {
@@ -661,7 +671,7 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
         fun loadStrict(creds: KeystoreCredentials): StrictLoadResult? {
             val signingType = resolveSigningType(creds) ?: return null
             val allowNullStorePassFallback =
-                creds.fingerprint.isNullOrBlank() || creds.storePass.isBlank()
+                creds.fingerprint.isNullOrBlank() || creds.storePass.isEmpty()
             val typeCandidates = when {
                 signingType.equals("BKS", ignoreCase = true) ->
                     listOf("BKS", "BKS-V1")
@@ -831,11 +841,10 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
 
     private suspend fun notifyInvalidKeystoreCredentials() {
         withContext(Dispatchers.Main) {
-            Toast.makeText(
-                appContext,
+            appContext.toast(
                 "Keystore credentials are not correct. Re-import or regenerate the keystore.",
                 Toast.LENGTH_LONG
-            ).show()
+            )
         }
     }
 
@@ -939,7 +948,7 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
             DEFAULT_PASSWORD,
             LEGACY_DEFAULT_ALIAS,
             LEGACY_DEFAULT_PASSWORD
-        ).filter { it.isNotBlank() }.distinct()
+        ).filter { it.isNotEmpty() }.distinct()
         val fingerprint = keystoreFingerprint(keystoreData)
         val aliasSearch = (aliasCandidates + "").distinct()
 
@@ -952,15 +961,14 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
                         storePass,
                         keyPass
                     ) ?: continue
-                    val resolvedStorePass = loaded.storePass.ifBlank { loaded.keyPass }.trim()
-                    val resolvedKeyPass = loaded.keyPass.ifBlank { loaded.storePass }.trim()
-                    if (resolvedStorePass.isBlank() || resolvedKeyPass.isBlank()) continue
+                    val resolvedStorePass = loaded.storePass.ifEmpty { loaded.keyPass }
+                    val resolvedKeyPass = loaded.keyPass.ifEmpty { loaded.storePass }
+                    if (resolvedStorePass.isEmpty() || resolvedKeyPass.isEmpty()) continue
                     val material = loaded.keyMaterial
-                    val persistedType = if (material.storeType == "JKS") "PKCS12" else material.storeType
-                    updatePrefs(material.alias, resolvedStorePass, resolvedKeyPass, persistedType, fingerprint)
+                    updatePrefs(material.alias, resolvedStorePass, resolvedKeyPass, material.storeType, fingerprint)
                     Log.i(
                         LOG_TAG,
-                        "Rehydrated keystore credentials (alias=${material.alias}, type=$persistedType)"
+                        "Rehydrated keystore credentials (alias=${material.alias}, type=${material.storeType})"
                     )
                     return true
                 }
@@ -983,8 +991,8 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
             val ks = loadKeyStoreFromBytes(keystoreData, type, storePassChars, preferBc = true)
                 ?: return null
             val keyCandidates = buildList<CharArray?> {
-                if (keyPass.isNotBlank()) add(keyPass.toCharArray())
-                if (storePass.isNotBlank() && storePass != keyPass) add(storePass.toCharArray())
+                if (keyPass.isNotEmpty()) add(keyPass.toCharArray())
+                if (storePass.isNotEmpty() && storePass != keyPass) add(storePass.toCharArray())
                 add(null)
             }.distinctBy { it?.concatToString() }
             val privateKey = keyCandidates.firstNotNullOfOrNull { candidate ->
@@ -998,10 +1006,10 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
         }
 
         val primary = runCatching {
-            loadWithStorePass(storePass.takeIf { it.isNotBlank() }?.toCharArray())
+            loadWithStorePass(storePass.takeIf { it.isNotEmpty() }?.toCharArray())
         }.getOrNull()
         if (primary != null) return StrictLoadResult(primary, null)
-        if (!allowNullStorePassFallback || storePass.isBlank()) return null
+        if (!allowNullStorePassFallback || storePass.isEmpty()) return null
         val fallback = runCatching { loadWithStorePass(null) }.getOrNull()
         return fallback?.let { StrictLoadResult(it, "") }
     }
@@ -1021,8 +1029,8 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
         }
 
         val keyCandidates = buildList<CharArray?> {
-            if (keyPass.isNotBlank()) add(keyPass.toCharArray())
-            if (storePass.isNotBlank()) add(storePass.toCharArray())
+            if (keyPass.isNotEmpty()) add(keyPass.toCharArray())
+            if (storePass.isNotEmpty()) add(storePass.toCharArray())
             add(null)
         }.distinctBy { it?.concatToString() }
 
@@ -1039,7 +1047,7 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
             val algorithm = entry.certificates.firstOrNull()?.publicKey?.algorithm ?: continue
             val privateKey = KeyFactory.getInstance(algorithm)
                 .generatePrivate(PKCS8EncodedKeySpec(keyBytes))
-            val storePassUsed = storePass.ifBlank { usedKeyPass }
+            val storePassUsed = storePass.ifEmpty { usedKeyPass }
             return LoadedKeyMaterial(
                 KeyMaterial(entry.alias, privateKey, entry.certificates, "JKS"),
                 storePassUsed,
@@ -1169,36 +1177,25 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
         }.getOrNull()
     }
 
-    private fun buildPkcs12Keystore(
-        alias: String,
-        keyPass: String,
-        storePass: String,
-        privateKey: PrivateKey,
-        certificates: List<X509Certificate>
-    ): ByteArray {
-        val pkcs12 = KeyStore.getInstance("PKCS12").apply {
-            load(null, null)
-            setKeyEntry(
-                alias,
-                privateKey,
-                keyPass.toCharArray(),
-                certificates.toTypedArray()
-            )
-        }
-        val output = ByteArrayOutputStream()
-        pkcs12.store(output, storePass.toCharArray())
-        return output.toByteArray()
-    }
-
-    private fun buildKeystoreBytes(
+    private fun buildKeystore(
         alias: String,
         keyPass: String,
         storePass: String,
         privateKey: PrivateKey,
         certificates: List<X509Certificate>,
-        storeType: String
-    ): ByteArray {
-        val outputStoreType = resolveWritableStoreType(storeType)
+        format: KeystoreFormat
+    ): KeystoreBinary {
+        val outputStoreType = resolveWritableStoreType(format.keyStoreType)
+        if (outputStoreType == "PKCS12") {
+            if (storePass.any(Char::isSurrogate) &&
+                SubjectPublicKeyInfo.getInstance(certificates.first().publicKey.encoded).algorithm.parameters ==
+                X9ObjectIdentifiers.prime256v1
+            ) {
+                throw IllegalArgumentException(appContext.getString(R.string.tools_keystore_pkcs12_password_unsupported))
+            }
+            val bytes = buildPkcs12Keystore(alias, storePass, privateKey, certificates, bcProvider)
+            return KeystoreBinary(bytes, alias, KeystoreFormat.PKCS12)
+        }
         val ks = keyStoreInstance(outputStoreType, preferBc = true).apply {
             load(null, null)
             setKeyEntry(
@@ -1210,7 +1207,7 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
         }
         return ByteArrayOutputStream().use { output ->
             ks.store(output, storePass.toCharArray())
-            output.toByteArray()
+            KeystoreBinary(output.toByteArray(), alias, format)
         }
     }
 
@@ -1224,7 +1221,7 @@ class KeystoreManager(app: Application, private val prefs: PreferencesManager) {
         }.distinct()
 
         return candidates.firstOrNull { candidate ->
-            runCatching { keyStoreInstance(candidate, preferBc = true) }.isSuccess
+            candidate == "PKCS12" || runCatching { keyStoreInstance(candidate, preferBc = true) }.isSuccess
         } ?: "PKCS12"
     }
 }

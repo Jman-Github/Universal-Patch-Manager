@@ -116,6 +116,7 @@ object PatchBundleInfo {
 '''
 cache=r'''
 package regression
+import app.universal.patch.manager.domain.repository.BundleFileStamp
 import app.universal.patch.manager.domain.repository.PatchableAppCache
 import app.universal.patch.manager.patcher.patch.*
 import kotlinx.collections.immutable.*
@@ -123,28 +124,29 @@ import java.nio.file.Files
 object CacheProbe {
  @JvmStatic fun main(args:Array<String>) {
   val dir=Files.createTempDirectory("upm-preview-").toFile()
+   val stamp=BundleFileStamp(123L,456L)
   try {
-   check(PatchableAppCache.read(dir,1,"Bundle","v1",true)==null)
+   check(PatchableAppCache.read(dir,stamp,1,"Bundle",true)==null)
    for (type in PatchBundleType.entries) {
     val pkg=CompatiblePackage("example.app",persistentSetOf("v1","v2"),persistentSetOf("v2"),
        persistentMapOf("v1" to persistentSetOf(123L)))
     val info=PatchBundleInfo.Global("Bundle","v1",1,type,true,
        listOf(PatchInfo("Patch",null,false,persistentListOf(pkg),null),PatchInfo("Universal",null,false,null,null)))
-    PatchableAppCache.write(dir,info)
-    val loaded=checkNotNull(PatchableAppCache.read(dir,1,"Renamed","v2",false))
+    PatchableAppCache.write(dir,stamp,info)
+    val loaded=checkNotNull(PatchableAppCache.read(dir,stamp,1,"Renamed",false))
     check(loaded.patches==info.patches)
-    check(loaded.name=="Renamed" && loaded.version=="v2" && !loaded.enabled)
+    check(loaded.name=="Renamed" && loaded.version=="v1" && !loaded.enabled)
     check(loaded.bundleType==type)
-    PatchableAppCache.write(dir,info.copy(patches=emptyList()))
-    check(PatchableAppCache.read(dir,1,"Bundle","v3",true)?.patches?.isEmpty()==true)
+    PatchableAppCache.write(dir,stamp,info.copy(patches=emptyList()))
+    check(PatchableAppCache.read(dir,stamp,1,"Bundle",true)?.patches?.isEmpty()==true)
    }
    val file=dir.resolve("patchable-apps.json")
    file.writeText("corrupt")
-   check(PatchableAppCache.read(dir,1,"Bundle",null,true)==null)
+   check(PatchableAppCache.read(dir,stamp,1,"Bundle",true)==null)
    file.writeText("""{"schema":999,"type":"RESEAM","patches":[]}""")
-   check(PatchableAppCache.read(dir,1,"Bundle",null,true)==null)
+   check(PatchableAppCache.read(dir,stamp,1,"Bundle",true)==null)
    file.writeBytes(ByteArray(8*1024*1024+1))
-   check(PatchableAppCache.read(dir,1,"Bundle",null,true)==null)
+   check(PatchableAppCache.read(dir,stamp,1,"Bundle",true)==null)
    println("App-preview restart, refresh, schema, corruption and size-bound regressions passed")
   } finally { dir.deleteRecursively() }
  }
@@ -212,7 +214,7 @@ class ProbeInstrumentation : android.app.Instrumentation() {
  }
 }
 """,encoding="utf-8")
- sources=[instrumentation,work/"SharedProbe.kt",work/"CacheProbe.kt",work/"Models.kt",BASE/"data/platform/SharedApkFiles.kt",BASE/"domain/repository/PatchableAppCache.kt",BASE/"domain/storage/CacheCleanupGuard.kt",work/"GuardProbe.kt"]
+ sources=[instrumentation,work/"SharedProbe.kt",work/"CacheProbe.kt",work/"Models.kt",BASE/"data/platform/SharedApkFiles.kt",BASE/"domain/repository/PatchableAppCache.kt",BASE/"domain/repository/BundleCacheFiles.kt",BASE/"domain/storage/CacheCleanupGuard.kt",work/"GuardProbe.kt"]
  run(java,"-cp",cp(compiler),"org.jetbrains.kotlin.cli.jvm.K2JVMCompiler","-no-stdlib","-no-reflect","-jvm-target","17","-classpath",cp(deps),"-Xplugin="+str(a("org.jetbrains.kotlin","kotlin-serialization-compiler-plugin-embeddable",k)),"-d",classes,*sources)
  run(java,"-cp",cp([classes]+deps),"regression.SharedProbe",work)
  run(java,"-cp",cp([classes]+deps),"regression.CacheProbe")
@@ -252,7 +254,7 @@ class ProbeInstrumentation : android.app.Instrumentation() {
   assert "Android private-storage sharing tests passed" in result
  finally:run(adb,"-s","emulator-5554","uninstall",package)
 repo=(BASE/"domain/repository/PatchBundleRepository.kt").read_text(encoding="utf-8")
-assert "(if (state.metadataLoaded) state.info else cached)" in repo
+assert "(loaded ?: cached).filterValues { it.enabled }" in repo
 assert "Store(scope, State(metadataLoaded = false))" in repo
 assert "val allBundlesInfoFlow = store.state.map { it.info }" in repo
 print("Preview cache is isolated from execution metadata; removed/disabled bundles use live state.")

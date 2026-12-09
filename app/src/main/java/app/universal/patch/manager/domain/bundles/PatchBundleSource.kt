@@ -24,7 +24,7 @@ sealed class PatchBundleSource(
     val enabled: Boolean
 ) {
     internal val bundleDirectory: File get() = directory
-    protected val patchesFile = directory.resolve("patches.jar")
+    protected val patchesFile = directory.resolve(ARCHIVE_FILE_NAME)
     internal val patchesJarFile: File get() = patchesFile
 
     val state = runCatching {
@@ -126,6 +126,7 @@ sealed class PatchBundleSource(
     }
 
     companion object Extensions {
+        internal const val ARCHIVE_FILE_NAME = "patches.jar"
         private val publishLock = Any()
         private const val SIGNING_PIN_FILE = "morphe-signing.key"
         private const val STAGING_PREFIX = "bundle-"

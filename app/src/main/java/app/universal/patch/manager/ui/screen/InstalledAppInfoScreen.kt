@@ -118,7 +118,7 @@ import app.universal.patch.manager.ui.component.settings.SettingsListItem
 import app.universal.patch.manager.ui.model.InstalledAppAction
 import app.universal.patch.manager.ui.viewmodel.InstalledAppInfoViewModel
 import app.universal.patch.manager.ui.viewmodel.InstalledAppInfoViewModel.ReplaceSavedBundleResult
-import app.universal.patch.manager.ui.viewmodel.isBundleUpdateAvailable
+import app.universal.patch.manager.domain.bundles.isBundleUpdateAvailable
 import app.universal.patch.manager.ui.viewmodel.InstallResult
 import app.universal.patch.manager.ui.viewmodel.MountWarningAction
 import app.universal.patch.manager.ui.viewmodel.MountWarningReason
@@ -361,7 +361,8 @@ fun InstalledAppInfoScreen(
     var missingBundleSaving by remember { mutableStateOf(false) }
     var missingBundleIncompatibleTarget by remember { mutableStateOf<SavedBundleOverrideTarget?>(null) }
 
-    val appliedBundles = remember(appliedSelection, bundleInfo, bundleSources, context, savedBundlesByUid) {
+    val appPatchedAt = selectionPayload?.patchedAt ?: installedAppState?.createdAt
+    val appliedBundles = remember(appliedSelection, bundleInfo, bundleSources, context, savedBundlesByUid, appPatchedAt) {
         if (appliedSelection.isNullOrEmpty()) return@remember emptyList<AppliedPatchBundleUi>()
 
         runCatching {
@@ -410,9 +411,10 @@ fun InstalledAppInfoScreen(
                     fallbackNames = missingNames,
                     fallbackDetails = savedBundle?.patchDisplayInfo.orEmpty(),
                     bundleAvailable = info != null,
-                    hasUpdate = savedVersion != null &&
-                        currentVersion != null &&
-                        isBundleUpdateAvailable(currentVersion, savedVersion)
+                    hasUpdate = isBundleUpdateAvailable(
+                        currentVersion, savedVersion, info?.archiveSha256, savedBundle?.archiveSha256,
+                        info?.archiveUpdatedAt ?: source?.updatedAt, appPatchedAt
+                    )
                 )
             }.sortedBy { it.title }
         }.getOrElse { error ->

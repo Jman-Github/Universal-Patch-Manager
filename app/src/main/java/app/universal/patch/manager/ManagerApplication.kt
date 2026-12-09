@@ -21,6 +21,7 @@ import app.universal.patch.manager.di.*
 import app.universal.patch.manager.domain.batch.batchOriginalPackageName
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.manager.normalizeLegacyManagerApi
+import app.universal.patch.manager.domain.installer.InstallerFileProvider
 import app.universal.patch.manager.domain.installer.RootInstaller
 import app.universal.patch.manager.domain.installer.root.RootMountFeedback
 import app.universal.patch.manager.domain.installer.root.RootMountResult
@@ -71,6 +72,7 @@ import coil3.svg.SvgDecoder
 import com.topjohnwu.superuser.Shell
 import com.topjohnwu.superuser.internal.BuilderImpl
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -150,12 +152,54 @@ class ManagerApplication : Application() {
         PatcherRuntimePluginRegistry.install {
             patcherRuntimePluginRepository.loadedRuntimeSnapshot
         }
-        runCatching {
-            runBlocking(Dispatchers.IO) {
+        val runtimeScan = scope.async(Dispatchers.IO) {
+            try {
                 patcherRuntimePluginRepository.reload()
+                true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e(tag, "Failed to load patcher runtime plugins", error)
+                false
             }
-        }.onFailure {
-            Log.e(tag, "Failed to load patcher runtime plugins", it)
+        }
+        val startupLanguage = scope.launch {
+            val storedLanguage = prefs.appLanguage.get().ifBlank { "system" }
+            if (storedLanguage != prefs.appLanguage.get()) {
+                prefs.appLanguage.update(storedLanguage)
+            }
+            applyAppLanguage(storedLanguage)
+        }
+        scope.launch(Dispatchers.IO) {
+            startupLanguage.join()
+            try {
+                patchBundleRepository.loadStartupPreview()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w(tag, "Failed to read startup bundle previews", error)
+            }
+        }
+        scope.launch(Dispatchers.Default) {
+            runtimeScan.await()
+            startupLanguage.join()
+            // The first verified runtime snapshot drives startup's bundle load.
+            var checkForUpdates = true
+            patcherRuntimePluginRepository.loadedRuntimes.distinctUntilChanged().collect {
+                try {
+                    patchBundleRepository.reload()
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w(tag, "Failed to load patch bundles for the current runtimes", error)
+                    return@collect
+                }
+
+                if (checkForUpdates) {
+                    checkForUpdates = false
+                    scope.launch(Dispatchers.Default) { patchBundleRepository.updateCheck() }
+                }
+            }
         }
 
         SingletonImageLoader.setSafe { context ->
@@ -186,6 +230,9 @@ class ManagerApplication : Application() {
 
         bundleUpdateWebSocketCoordinator.start()
         observeLauncherShortcuts()
+        scope.launch(Dispatchers.IO) {
+            InstallerFileProvider.pruneAbandonedShares(this@ManagerApplication)
+        }
         scope.launch {
             try {
                 repatchSourceCleanup.observe()
@@ -246,11 +293,6 @@ class ManagerApplication : Application() {
             if (migratedApi != currentApi) {
                 prefs.api.update(migratedApi)
             }
-            val storedLanguage = prefs.appLanguage.get().ifBlank { "system" }
-            if (storedLanguage != prefs.appLanguage.get()) {
-                prefs.appLanguage.update(storedLanguage)
-            }
-            applyAppLanguage(storedLanguage)
             scope.launch(Dispatchers.IO) {
                 val reconciliationExpected = RootMountReconciliationScheduler.isEnabled(this@ManagerApplication)
                 val rootAlreadyAvailable = rootInstaller.peekRootAccess() == true
@@ -280,7 +322,7 @@ class ManagerApplication : Application() {
             scope.launch(Dispatchers.Default) {
                 runCatching {
                     with(patcherRuntimePluginRepository) {
-                        reload()
+                        if (!runtimeScan.await()) reload()
                         updateCheck()
                     }
                 }.onFailure {
@@ -288,27 +330,7 @@ class ManagerApplication : Application() {
                 }
             }
             scope.launch(Dispatchers.Default) {
-                patcherRuntimePluginRepository.hasLoadedInitialState.first { it }
-                // Include the first emission: an auto-update may finish before this
-                // collector starts, after the initial bundle load used the older runtime.
-                patcherRuntimePluginRepository.loadedRuntimes.distinctUntilChanged().collect {
-                    Log.d(tag, "Loaded patcher runtimes changed, reloading patch bundles")
-                    runCatching {
-                        patchBundleRepository.reload()
-                    }.onFailure {
-                        if (it is CancellationException) throw it
-                        Log.w(tag, "Failed to reload patch bundles after runtime change", it)
-                    }
-                }
-            }
-            scope.launch(Dispatchers.Default) {
                 PatchListCatalog.refreshIfNeeded(httpService)
-            }
-            scope.launch(Dispatchers.Default) {
-                with(patchBundleRepository) {
-                    reload()
-                    updateCheck()
-                }
             }
         }
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
@@ -340,6 +362,7 @@ class ManagerApplication : Application() {
                 }
                 scope.launch(Dispatchers.Default) {
                     runCatching {
+                        runtimeScan.await()
                         patcherRuntimePluginRepository.reloadIfChanged()
                     }.onFailure {
                         if (it is CancellationException) throw it

@@ -10,7 +10,6 @@ import app.universal.patch.manager.domain.bundles.BundleDiscoveryState
 import app.universal.patch.manager.domain.manager.base.BasePreferencesManager
 import app.universal.patch.manager.domain.manager.base.EditorContext
 import app.universal.patch.manager.patcher.logger.PatcherLogMode
-import app.universal.patch.manager.patcher.runtime.morphe.MorpheBytecodeMode
 import app.universal.patch.manager.ui.theme.Theme
 import app.universal.patch.manager.util.ExportNameFormatter
 import app.universal.patch.manager.util.isDebuggable
@@ -97,6 +96,7 @@ class PreferencesManager(
     val showBundlesTabUpdateCount = booleanPreference("show_bundles_tab_update_count", true)
     val appsTabLayout = enumPreference("apps_tab_layout", DashboardListLayout.CARDS)
     val bundlesTabLayout = enumPreference("bundles_tab_layout", DashboardListLayout.CARDS)
+    val profilesTabLayout = enumPreference("profiles_tab_layout", DashboardListLayout.CARDS)
     val disableMainTabSwipe = booleanPreference("disable_main_tab_swipe", false)
     val disablePatchSelectionTabSwipe = booleanPreference("disable_patch_selection_tab_swipe", false)
     val preventAccidentalTouching = booleanPreference("prevent_accidental_touching", true)
@@ -124,7 +124,6 @@ class PreferencesManager(
     val injectSignatureMetadataAfterPatching = booleanPreference("inject_signature_metadata_after_patching", false)
     val artMemoryLimit = intPreference("patcher_art_memory_mb", 1024)
     val useJvmRuntime = booleanPreference("patcher_jvm", true)
-    val morpheBytecodeMode = enumPreference("morphe_bytecode_mode", MorpheBytecodeMode.FAST)
     val patcherLogMode = enumPreference("patcher_log_mode", PatcherLogMode.DEFAULT)
     val patchAvailabilityEnabled = booleanPreference("patch_availability_enabled", true)
     val removeGmsCoreForPrimaryMount =
@@ -683,6 +682,7 @@ class PreferencesManager(
         // Saved by name, so a backup naming a layout this version lacks still imports the rest.
         val appsTabLayout: String? = null,
         val bundlesTabLayout: String? = null,
+        val profilesTabLayout: String? = null,
         val disableMainTabSwipe: Boolean? = null,
         val disablePatchSelectionTabSwipe: Boolean? = null,
         val preventAccidentalTouching: Boolean? = null,
@@ -703,7 +703,6 @@ class PreferencesManager(
         val injectSignatureMetadataAfterPatching: Boolean? = null,
         val artMemoryLimit: Int? = null,
         val useJvmRuntime: Boolean? = null,
-        val morpheBytecodeMode: String? = null,
         val patcherLogMode: PatcherLogMode? = null,
         val patchAvailabilityEnabled: Boolean? = null,
         val removeGmsCoreForPrimaryMount: Boolean? = null,
@@ -986,6 +985,7 @@ class PreferencesManager(
             showBundlesTabUpdateCount = showBundlesTabUpdateCount.value,
             appsTabLayout = appsTabLayout.value.name,
             bundlesTabLayout = bundlesTabLayout.value.name,
+            profilesTabLayout = profilesTabLayout.value.name,
             disableMainTabSwipe = disableMainTabSwipe.value,
             disablePatchSelectionTabSwipe = disablePatchSelectionTabSwipe.value,
             preventAccidentalTouching = preventAccidentalTouching.value,
@@ -1057,7 +1057,6 @@ class PreferencesManager(
             injectSignatureMetadataAfterPatching = injectSignatureMetadataAfterPatching.value,
             artMemoryLimit = artMemoryLimit.value,
             useJvmRuntime = useJvmRuntime.value,
-            morpheBytecodeMode = morpheBytecodeMode.value.runtimeValue,
             patcherLogMode = patcherLogMode.value,
             patchAvailabilityEnabled = patchAvailabilityEnabled.value,
             removeGmsCoreForPrimaryMount = removeGmsCoreForPrimaryMount.value,
@@ -1231,6 +1230,7 @@ class PreferencesManager(
         snapshot.showBundlesTabUpdateCount?.let { showBundlesTabUpdateCount.value = it }
         snapshot.appsTabLayout?.let(DashboardListLayout::fromName)?.let { appsTabLayout.value = it }
         snapshot.bundlesTabLayout?.let(DashboardListLayout::fromName)?.let { bundlesTabLayout.value = it }
+        snapshot.profilesTabLayout?.let(DashboardListLayout::fromName)?.let { profilesTabLayout.value = it }
         snapshot.disableMainTabSwipe?.let { disableMainTabSwipe.value = it }
         snapshot.disablePatchSelectionTabSwipe?.let { disablePatchSelectionTabSwipe.value = it }
         snapshot.preventAccidentalTouching?.let { preventAccidentalTouching.value = it }
@@ -1313,9 +1313,6 @@ class PreferencesManager(
         snapshot.injectSignatureMetadataAfterPatching?.let { injectSignatureMetadataAfterPatching.value = it }
         snapshot.artMemoryLimit?.let { artMemoryLimit.value = it.coerceIn(512, 2048) }
         snapshot.useJvmRuntime?.let { useJvmRuntime.value = it }
-        snapshot.morpheBytecodeMode?.let {
-            morpheBytecodeMode.value = MorpheBytecodeMode.fromRuntimeValue(it)
-        }
         snapshot.patcherLogMode?.let { patcherLogMode.value = it }
         snapshot.patchAvailabilityEnabled?.let { patchAvailabilityEnabled.value = it }
         snapshot.removeGmsCoreForPrimaryMount?.let { removeGmsCoreForPrimaryMount.value = it }

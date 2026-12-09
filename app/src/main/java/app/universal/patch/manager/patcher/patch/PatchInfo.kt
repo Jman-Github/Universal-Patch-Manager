@@ -185,6 +185,7 @@ data class Option<T>(
     val explicitKind: ExplicitOptionKind? = null,
     val allowedExtensions: ImmutableList<String>? = null,
     val recommendedSize: ImageSize? = null,
+    val allowsCustom: Boolean = true,
 ) {
     companion object {
         private val scalarTypes = mapOf(
@@ -246,6 +247,7 @@ data class Option<T>(
                 explicitKind = explicitKind,
                 allowedExtensions = allowedExtensions,
                 recommendedSize = recommendedSize,
+                allowsCustom = metadata["allowsCustom"] as? Boolean ?: true,
             )
         }
 

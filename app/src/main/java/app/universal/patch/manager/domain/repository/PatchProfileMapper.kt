@@ -27,31 +27,13 @@ data class PatchProfileConfiguration(
 fun PatchSelection.toPayload(
     sources: List<PatchBundleSource>,
     bundleInfo: Map<Int, PatchBundleInfo.Global>
-): PatchProfilePayload? {
-    if (isEmpty()) return null
-    val sourceMap = sources.associateBy { it.uid }
-    return PatchProfilePayload(
-        entries.map { (uid, patches) ->
-            val source = sourceMap[uid]
-            val info = bundleInfo[uid]
-            PatchProfilePayload.Bundle(
-                bundleUid = uid,
-                patches = patches.map { it.trim() }.filter { it.isNotEmpty() }.sorted(),
-                options = emptyMap(),
-                displayName = source?.displayTitle ?: info?.name,
-                sourceEndpoint = (source as? RemotePatchBundle)?.endpoint,
-                sourceName = source?.patchBundle?.manifestAttributes?.name ?: source?.name ?: info?.name,
-                version = info?.version,
-                optionDisplayInfo = emptyMap()
-            )
-        }
-    )
-}
+): PatchProfilePayload? = toPayload(sources, bundleInfo, emptyMap())
 
 fun PatchSelection.toPayload(
     sources: List<PatchBundleSource>,
     bundleInfo: Map<Int, PatchBundleInfo.Global>,
-    options: Options
+    options: Options,
+    includeRevision: Boolean = false
 ): PatchProfilePayload? {
     if (isEmpty()) return null
     val sourceMap = sources.associateBy { it.uid }
@@ -89,8 +71,9 @@ fun PatchSelection.toPayload(
                 displayName = source?.displayTitle ?: info?.name,
                 sourceEndpoint = (source as? RemotePatchBundle)?.endpoint,
                 sourceName = source?.patchBundle?.manifestAttributes?.name ?: source?.name ?: info?.name,
-                version = info?.version,
-                optionDisplayInfo = emptyMap()
+                version = if (includeRevision) info?.version ?: source?.version else null,
+                optionDisplayInfo = emptyMap(),
+                archiveSha256 = if (includeRevision) info?.archiveSha256 else null
             )
         }
     )

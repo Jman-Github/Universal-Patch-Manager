@@ -59,7 +59,7 @@ import app.universal.patch.manager.network.runtime.toRuntimeMainName
 import com.android.apksig.ApkVerifier
 import app.universal.patch.manager.network.runtime.isInternalSupport
 import app.universal.patch.manager.network.runtime.isInternalRuntimePlugin
-import app.universal.patch.manager.network.runtime.withInternalSupportPolicy
+import app.universal.patch.manager.network.runtime.preferredSharedSupportSource
 import app.universal.patch.manager.network.runtime.catalogRuntimePlugins
 import app.universal.patch.manager.network.runtime.runtimeSetupRequired as requiresRuntimeSetup
 import app.universal.patch.manager.network.runtime.validateRuntimePluginPayload
@@ -129,7 +129,7 @@ class PatcherRuntimePluginRepository(
                         // A corrupt preferences document must never be treated as an empty source list.
                         val raw = prefs.patcherRuntimePluginSourcesJson.get()
                         val entries = if (raw.isBlank()) emptyList() else
-                            json.decodeFromString<List<PatcherRuntimePluginSourceEntry>>(raw).map { it.withInternalSupportPolicy() }
+                            json.decodeFromString<List<PatcherRuntimePluginSourceEntry>>(raw)
                         PatcherRuntimePluginRegistry.withRetainedFiles { retained ->
                             // A failed replacement may still need recovery files in its former source folder.
                             if (entries.all { entry ->
@@ -731,7 +731,9 @@ class PatcherRuntimePluginRepository(
     suspend fun removeSource(id: String) = withContext(Dispatchers.IO) {
         sourceMutex.withLock {
             val sources = readSourceEntries()
-            if (sources.any { it.id == id && it.isInternalSupport }) return@withLock
+            if (_sourceStates.value[id]?.isInternalSupport == true ||
+                sources.any { it.id == id && it.isInternalSupport }
+            ) return@withLock
             val entries = sources.filterNot { it.id == id }
             managedSourceDirectory(id).deleteRecursively()
             writeSourceEntries(entries)
@@ -783,7 +785,7 @@ class PatcherRuntimePluginRepository(
     suspend fun setSourceAutoUpdate(id: String, enabled: Boolean) = withContext(Dispatchers.IO) {
         sourceMutex.withLock {
             val entries = readSourceEntries().map { entry ->
-                if (entry.id == id && !entry.isInternalSupport) entry.copy(autoUpdate = enabled) else entry
+                if (entry.id == id) entry.copy(autoUpdate = enabled) else entry
             }
             writeSourceEntries(entries)
             reload()
@@ -793,13 +795,7 @@ class PatcherRuntimePluginRepository(
     suspend fun setSourceLatest(id: String, enabled: Boolean) = withContext(Dispatchers.IO) {
         sourceMutex.withLock {
             val entries = readSourceEntries().map { entry ->
-                if (entry.id == id && !entry.isInternalSupport) {
-                    entry.copy(
-                        latest = enabled
-                    )
-                } else {
-                    entry
-                }
+                if (entry.id == id) entry.copy(latest = enabled) else entry
             }
             writeSourceEntries(entries)
             reload()
@@ -809,7 +805,7 @@ class PatcherRuntimePluginRepository(
     suspend fun setSourcePrerelease(id: String, enabled: Boolean) = withContext(Dispatchers.IO) {
         sourceMutex.withLock {
             val entries = readSourceEntries().map { entry ->
-                if (entry.id == id && !entry.isInternalSupport) entry.copy(prerelease = enabled) else entry
+                if (entry.id == id) entry.copy(prerelease = enabled) else entry
             }
             writeSourceEntries(entries)
             reload()
@@ -861,7 +857,7 @@ class PatcherRuntimePluginRepository(
         runCatching { json.decodeFromString<List<PendingRuntimeUpdate>>(raw) }.getOrDefault(emptyList())
 
     private fun PendingRuntimeUpdate.matches(entry: PatcherRuntimePluginSourceEntry?): Boolean =
-        entry != null && entry.trustedSignatureHex != null && !entry.isInternalSupport &&
+        entry != null && entry.trustedSignatureHex != null &&
             installedVersionKey == entry.versionKey && prerelease == entry.releasePrereleaseFilter
 
     private suspend fun reconcilePendingUpdates(
@@ -871,10 +867,15 @@ class PatcherRuntimePluginRepository(
     ) {
         val sources = entries.associateBy { it.id }
         val previous = decodePendingUpdates(prefs.pendingRuntimeUpdatesJson.get())
-        val pending = previous.filter { it.matches(sources[it.sourceId]) }
-            .associateByTo(linkedMapOf()) { it.sourceId }
+        // Source changes are saved before the runtime state is reloaded.
+        val supportId = entries.firstOrNull { it.catalogId != null && it.isInternalSupport }?.id
+            ?: sourceStates.value.values.preferredSharedSupportSource()?.entry?.id
+        fun PendingRuntimeUpdate.isCurrent() =
+            (!sharedSupport || sourceId == supportId) && matches(sources[sourceId])
+
+        val pending = previous.filter { it.isCurrent() }.associateByTo(linkedMapOf()) { it.sourceId }
         checked.forEach { (id, update) ->
-            if (update != null && update.matches(sources[id])) pending[id] = update
+            if (update?.isCurrent() == true) pending[id] = update
             else pending.remove(id)
         }
         val updates = pending.values.toList()
@@ -904,12 +905,15 @@ class PatcherRuntimePluginRepository(
             reload()
             val checked = linkedMapOf<String, PendingRuntimeUpdate?>()
             val updated = mutableListOf<PendingRuntimeUpdate>()
+            val supportId = sourceStates.value.values.preferredSharedSupportSource()?.entry?.id
             entries.indices.forEach { index ->
                 val entry = entries[index]
-                if (entry.trustedSignatureHex == null) return@forEach
+                val state = sourceStates.value[entry.id]
+                val sharedSupport = state?.isInternalSupport ?: entry.isInternalSupport
+                if (entry.trustedSignatureHex == null || (sharedSupport && entry.id != supportId)) return@forEach
                 try {
-                    val state = sourceStates.value[entry.id]
-                    val name = (state?.name ?: entry.assetSelector.toReadableSourceName()).toRuntimeMainName()
+                    val name = if (sharedSupport) app.getString(R.string.runtime_shared_support_name)
+                    else (state?.name ?: entry.assetSelector.toReadableSourceName()).toRuntimeMainName()
                     val resolved = entry.catalogId?.let { catalogId ->
                         val item = currentCatalog.plugins.firstOrNull { it.id == catalogId }
                             ?: error("Runtime was removed from the catalog")
@@ -941,9 +945,7 @@ class PatcherRuntimePluginRepository(
                     val candidate = PendingRuntimeUpdate(
                         entry.id, entry.versionKey, entry.releasePrereleaseFilter, name,
                         if (version.firstOrNull()?.isDigit() == true) "v$version" else version,
-                        sharedSupport = entry.expectedKind == PatcherRuntimeKind.SHARED_SUPPORT.id ||
-                            (state?.state as? PatcherRuntimePluginSourceState.State.Loaded)
-                                ?.plugin?.kind == PatcherRuntimeKind.SHARED_SUPPORT
+                        sharedSupport = sharedSupport
                     )
                     checked[entry.id] = candidate.takeIf { changed }
                     if (!background || !entry.autoUpdate) return@forEach
@@ -1128,7 +1130,7 @@ class PatcherRuntimePluginRepository(
         val raw = prefs.patcherRuntimePluginSourcesJson.get()
         if (raw.isBlank()) return emptyList()
         return runCatching {
-            json.decodeFromString<List<PatcherRuntimePluginSourceEntry>>(raw).map { it.withInternalSupportPolicy() }
+            json.decodeFromString<List<PatcherRuntimePluginSourceEntry>>(raw)
         }.getOrElse {
             Log.e(tag, "Failed to decode patcher runtime source entries", it)
             emptyList()

@@ -29,7 +29,7 @@ class InternalRuntimeSupportTest {
         assertFalse(entry().copy(catalogId = "morphe", expectedKind = "morphe").isInternalSupport)
     }
 
-    @Test fun loadedSupportAndInstalledSupportAreHiddenRegardlessOfDisplayName() {
+    @Test fun loadedAndInstalledSupportAreIdentifiableRegardlessOfDisplayName() {
         val plugin = LoadedPatcherRuntimePlugin(
             INTERNAL_RUNTIME_SUPPORT_PACKAGE, "custom name", "1.0.0",
             PatcherRuntimeKind.SHARED_SUPPORT, "source", File("support.apk")
@@ -45,20 +45,37 @@ class InternalRuntimeSupportTest {
         assertFalse(isInternalRuntimePlugin("morphe.package", PatcherRuntimePluginState.Loaded(plugin.copy(kind = PatcherRuntimeKind.MORPHE))))
     }
 
-    @Test fun internalUpdatesAreAutomaticWithoutGrantingSignerTrust() {
-        val internal = entry().copy(catalogId = "shared-support", autoUpdate = false, latest = false, prerelease = true)
-        val normalized = internal.withInternalSupportPolicy()
-        assertTrue(normalized.autoUpdate)
-        assertTrue(normalized.latest)
-        assertFalse(normalized.prerelease)
-        assertNull(normalized.trustedSignatureHex)
-        assertEquals(internal.copy(autoUpdate = true, latest = true, prerelease = false), normalized)
+    @Test fun managedSupportTakesPrecedenceOverLegacyAndUntrustedSources() {
+        val urlEntry = entry().copy(id = "url", assetSelector = "shared-support-plugin")
+        val untrusted = PatcherRuntimePluginSourceState(
+            urlEntry, "Shared support", null, urlEntry.repoUrl,
+            PatcherRuntimePluginSourceState.State.Untrusted(INTERNAL_RUNTIME_SUPPORT_PACKAGE, "signer")
+        )
+        val legacy = untrusted.copy(
+            entry = urlEntry.copy(id = "legacy", trustedSignatureHex = "signer"),
+            state = PatcherRuntimePluginSourceState.State.Missing
+        )
+        val managed = legacy.copy(entry = legacy.entry.copy(id = "managed", catalogId = "shared-support"))
+
+        assertNull(listOf(untrusted).preferredSharedSupportSource())
+        assertEquals(legacy, listOf(untrusted, legacy).preferredSharedSupportSource())
+        assertEquals(managed, listOf(untrusted, legacy, managed).preferredSharedSupportSource())
     }
 
-    @Test fun engineUpdatePreferencesStayUserControlled() {
-        for (latest in listOf(false, true)) {
-            val engine = entry().copy(catalogId = "morphe", autoUpdate = false, latest = latest, prerelease = true)
-            assertEquals(engine, engine.withInternalSupportPolicy())
-        }
+    @Test fun supportUpdatePreferencesSurviveBackupRestore() {
+        val local = entry().copy(catalogId = "shared-support", latest = true, trustedSignatureHex = "local-signer")
+        val imported = local.copy(
+            id = "backup",
+            autoUpdate = false,
+            latest = false,
+            prerelease = true,
+            versionKey = "shared-support-v1.0.0:hash",
+            trustedSignatureHex = null
+        )
+
+        val restored = rebindImportedRuntimeSources(listOf(imported), listOf(local)).single()
+
+        assertEquals(imported.copy(id = local.id), restored)
+        assertEquals("shared-support-v1.0.0", importedRuntimeReleaseTag(restored))
     }
 }

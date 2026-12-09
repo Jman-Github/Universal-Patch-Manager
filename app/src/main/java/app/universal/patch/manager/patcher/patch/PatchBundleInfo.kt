@@ -48,15 +48,41 @@ sealed class PatchBundleInfo {
         override val uid: Int,
         override val bundleType: PatchBundleType,
         override val enabled: Boolean,
-        override val patches: List<PatchInfo>
+        override val patches: List<PatchInfo>,
+        val archiveSha256: String? = null,
+        val archiveUpdatedAt: Long? = null
     ) : PatchBundleInfo() {
+        // Adapted from Morphe, see third-party/NOTICE.
+        // https://github.com/MorpheApp/morphe-manager/commit/dee6b79f5e249a01082e261eb3fe9512122d274e
+        internal val splitBuildPackages: Set<String> by lazy {
+            if (bundleType != PatchBundleType.MORPHE) return@lazy emptySet()
+            val firstBuildByPackage = mutableMapOf<String, String>()
+            buildSet {
+                for (patch in patches) {
+                    for (target in patch.compatiblePackages.orEmpty()) {
+                        val build = target.formFactor ?: continue
+                        val first = firstBuildByPackage.putIfAbsent(target.packageName, build)
+                        if (first != null && first != build) add(target.packageName)
+                    }
+                }
+            }
+        }
+
+        internal fun splitsBuildsOf(packageName: String): Boolean = packageName in splitBuildPackages
+
         /**
-         * Create a [PatchBundleInfo.Scoped] that only contains information about patches that are relevant for a specific [packageName].
+         * Scopes to the selected APK's build if this bundle declares distinct builds for the package.
          */
-        fun forPackage(packageName: String, version: String?, versionCode: Long? = null, formFactor: String? = null): Scoped {
+        fun forPackage(
+            packageName: String,
+            version: String?,
+            versionCode: Long? = null,
+            apkFormFactor: String? = null
+        ): Scoped {
             val compatibleVersionCode = versionCode.takeIf { bundleType == PatchBundleType.MORPHE }
+            val formFactor = apkFormFactor?.takeIf { splitsBuildsOf(packageName) }
             val named = patches.filter { it.compatibleWith(packageName) }
-            val relevantPatches = if (formFactor == null || bundleType != PatchBundleType.MORPHE) named else named.mapNotNull { patch ->
+            val relevantPatches = if (formFactor == null) named else named.mapNotNull { patch ->
                 val targets = patch.compatiblePackages ?: return@mapNotNull patch
                 val kept = targets.filter { it.packageName == packageName && (it.formFactor == null || it.formFactor == formFactor) }
                 if (kept.isEmpty()) null else patch.copy(compatiblePackages = kept.toImmutableList())
@@ -92,7 +118,8 @@ sealed class PatchBundleInfo {
                 compatible,
                 incompatible,
                 universal,
-                hidden
+                hidden,
+                formFactor
             )
         }
     }
@@ -116,7 +143,8 @@ sealed class PatchBundleInfo {
         val compatible: List<PatchInfo>,
         val incompatible: List<PatchInfo>,
         val universal: List<PatchInfo>,
-        val otherBuildPatches: Set<String> = emptySet()
+        val otherBuildPatches: Set<String> = emptySet(),
+        val formFactor: String? = null
     ) : PatchBundleInfo() {
         // The execution contract addresses patches by name within each bundle.
         // Prefer a compatible entry if the metadata lists several rows for that name.
@@ -193,5 +221,13 @@ sealed class PatchBundleInfo {
                     it.options.all { option -> option.hasRequiredValue(opts) }
                 }
         }
+    }
+}
+
+internal fun List<PatchBundleInfo.Scoped>.missingBuild(): String? {
+    // The version safeguard handles universal patches, including when they are disabled.
+    if (any { it.patches.isNotEmpty() }) return null
+    return firstNotNullOfOrNull { bundle ->
+        bundle.formFactor?.takeIf { bundle.otherBuildPatches.isNotEmpty() }
     }
 }

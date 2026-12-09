@@ -61,7 +61,7 @@ import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.installedPackageSnapshot
 import app.universal.patch.manager.util.simpleMessage
 import app.universal.patch.manager.util.toast
-import app.universal.patch.manager.util.withRepeatingToast
+import app.universal.patch.manager.util.withRepeatingInstallToast
 import java.io.BufferedWriter
 import java.io.File
 import java.io.IOException
@@ -857,7 +857,7 @@ class SignatureMetadataInjectorViewModel(
                                 installInternally(result.outputFile, packageName, label)
                             }
                         }
-                        is InstallerManager.InstallPlan.Mount -> app.withRepeatingToast(R.string.mounting_ellipsis) {
+                        is InstallerManager.InstallPlan.Mount -> app.withRepeatingInstallToast(R.string.mounting_ellipsis) {
                             val stockInfo = pm.getPackageInfo(stockApk)
                                 ?: error(app.getString(R.string.install_app_fail_missing_stock))
                             val mountResult = rootMountCoordinator.execute(

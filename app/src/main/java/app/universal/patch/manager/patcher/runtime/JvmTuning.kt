@@ -8,19 +8,28 @@ package app.universal.patch.manager.patcher.runtime
 // https://github.com/MorpheApp/morphe-manager/pull/1246
 // https://github.com/MorpheApp/morphe-manager/pull/1302
 
-// https://github.com/MorpheApp/morphe-manager/pull/1474
+// https://github.com/MorpheApp/morphe-manager/pull/1565
 
-/** Liberica 25 server options on both 64-bit and 32-bit ARM. */
 internal object JvmTuning {
-    fun options(is64Bit: Boolean, aot: List<String> = emptyList()): List<String> {
+    private const val PARALLEL_GC_MINIMUM_HEAP_MB = 1280
+
+    fun options(is64Bit: Boolean, heapLimitMb: Int, aot: List<String> = emptyList()): List<String> {
         val tuning = if (is64Bit) {
             listOfNotNull("-XX:TieredStopAtLevel=1".takeIf { aot.isEmpty() }, "-XX:+UseCompactObjectHeaders")
+        } else if (heapLimitMb >= PARALLEL_GC_MINIMUM_HEAP_MB) {
+            listOf("-XX:+TieredCompilation", "-XX:+UseParallelGC")
         } else {
-            listOf("-XX:+UseSerialGC", "-XX:ReservedCodeCacheSize=64m")
+            // G1 can grow the old generation as needed under a small heap limit.
+            listOf("-XX:+TieredCompilation", "-XX:+UseG1GC",
+                "-XX:InitiatingHeapOccupancyPercent=80", "-XX:-G1UseAdaptiveIHOP", "-XX:MaxGCPauseMillis=2000")
         }
-        val minimum = if (is64Bit) 2 else 1
-        val threads = (java.lang.Runtime.getRuntime().availableProcessors() - 1).coerceIn(minimum, 3)
-        return listOf("-Djava.awt.headless=true", "-XX:CICompilerCount=$threads",
-            "-XX:-UseDynamicNumberOfCompilerThreads") + tuning + aot
+        val threads = (java.lang.Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 3)
+        return listOf(
+            "-Djava.awt.headless=true",
+            // POSIX_SPAWN needs jspawnhelper, which the app-private JVM image cannot execute.
+            "-Djdk.lang.Process.launchMechanism=FORK",
+            "-XX:CICompilerCount=$threads",
+            "-XX:-UseDynamicNumberOfCompilerThreads"
+        ) + tuning + aot
     }
 }

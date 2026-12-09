@@ -39,11 +39,40 @@ object ReseamNativeLoaderProbe {
             val files = prepareReseamRuntimeFiles(a, root.resolve("metadata-runtime"), Build.SUPPORTED_ABIS.toList())
             val loader = DexClassLoader(files.apkFile.path, root.path,
                 files.nativeLibraryDirectory.path, ReseamNativeLoaderProbe::class.java.classLoader!!.parent)
-            val method = loader.loadClass("app.universal.patch.manager.reseam.runtime.ReseamRuntimeEntry")
-                .getMethod("loadMetadataForBundle", String::class.java)
-            repeat(20) { check((method.invoke(null, arguments[2]) as List<*>).isNotEmpty()) }
+            val entry = loader.loadClass("app.universal.patch.manager.reseam.runtime.ReseamRuntimeEntry")
+            val method = entry.getMethod("loadMetadataForBundle", String::class.java)
+            val bundle = arguments[2]
+            val patches = method.invoke(null, bundle) as List<*>
+            check(patches.isNotEmpty())
+            val combined = try {
+                entry.getMethod("loadCatalogMetadataForBundle", String::class.java)
+            } catch (_: NoSuchMethodException) {
+                null
+            }
+            if (combined == null) {
+                repeat(19) { check((method.invoke(null, bundle) as List<*>).isNotEmpty()) }
+                check(Runtime.getRuntime().maxMemory() / 1048576 == 1024L)
+                println("PASS: legacy Reseam metadata decoded 20 times with 1024 MB ART heap")
+                return
+            }
+            val name = entry.getMethod("loadBundleName", String::class.java).invoke(null, bundle)
+            repeat(20) {
+                val catalog = combined.invoke(null, bundle) as Map<*, *>
+                check(catalog["patches"] == patches && catalog["name"] == name)
+            }
+            val pin = File(bundle).parentFile!!.resolve("reseam-signer")
+            val signer = pin.readText()
+            val wrongSigner = if (signer == "0".repeat(64)) "1".repeat(64) else "0".repeat(64)
+            pin.writeText(wrongSigner)
+            try {
+                val error = runCatching { combined.invoke(null, bundle) }.exceptionOrNull()
+                check((error as? java.lang.reflect.InvocationTargetException)?.targetException?.message
+                    ?.contains("signer changed", ignoreCase = true) == true)
+            } finally {
+                pin.writeText(signer)
+            }
             check(Runtime.getRuntime().maxMemory() / 1048576 == 1024L)
-            println("PASS: real Reseam metadata decoded 20 times with 1024 MB ART heap and JIT workaround")
+            println("PASS: combined Reseam catalog matches the legacy API and rejects a changed signer pin")
             return
         }
         val b = root.resolve("source-b.apk")

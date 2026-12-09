@@ -9,11 +9,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.universal.patch.manager.R
-import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.repository.AppEntryArchive
-import app.universal.patch.manager.domain.repository.InstalledAppRepository
-import app.universal.patch.manager.domain.repository.PatchBundleRepository
-import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -24,13 +20,9 @@ import java.security.MessageDigest
 
 internal class AppEntryArchiveViewModel(
     private val app: Application,
-    filesystem: Filesystem,
-    pm: PM,
-    apps: InstalledAppRepository,
-    bundles: PatchBundleRepository,
+    private val archive: AppEntryArchive,
     private val savedStateHandle: SavedStateHandle
 ) : ViewModel() {
-    private val archive = AppEntryArchive(app, filesystem, pm, apps, bundles)
     var exportEntries by mutableStateOf<List<AppEntryArchive.ExportEntry>?>(null)
         private set
     var importPlan by mutableStateOf<AppEntryArchive.ImportPlan?>(null)

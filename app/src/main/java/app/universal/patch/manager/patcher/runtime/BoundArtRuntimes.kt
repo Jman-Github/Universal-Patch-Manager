@@ -34,7 +34,10 @@ class BoundArtRuntimes private constructor(private val context: Context) {
     }
 
     suspend fun take(engine: RuntimeEngine, runtimeClassPath: String?, nativeLibraryDir: String?): ArtRuntime =
-        take(JvmLaunch(emptyList(), emptyList(), "", engine.entry, runtimeClassPath, nativeLibraryDir))
+        take(JvmLaunch(
+            emptyList(), emptyList(), "", engine.entry, runtimeClassPath, nativeLibraryDir,
+            keepForegroundWhilePatching = engine != RuntimeEngine.TOOLS
+        ))
 
     suspend fun takeJvm(launch: JvmLaunch): ArtRuntime {
         require(launch.command.isNotEmpty())
@@ -73,6 +76,7 @@ class BoundArtRuntimes private constructor(private val context: Context) {
     class ArtRuntime internal constructor(private val connection: PatcherConnection, val pid: Int) : Closeable {
         suspend fun awaitExit() = connection.awaitDeath()
         fun run(requestFile: String, events: ParcelFileDescriptor) = connection.service.run(requestFile, events)
+        fun finishForegroundWork() = connection.service.finishForegroundWork()
         override fun close() = connection.close()
     }
 

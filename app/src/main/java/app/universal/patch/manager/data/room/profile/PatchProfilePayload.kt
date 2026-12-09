@@ -6,8 +6,12 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class PatchProfilePayload(
     val bundles: List<Bundle>,
-    val signatureWorkflow: SignatureWorkflow = SignatureWorkflow()
+    val signatureWorkflow: SignatureWorkflow = SignatureWorkflow(),
+    val patchedAt: Long? = null
 ) {
+    internal fun withPatchTimeIfMissing(timestamp: Long): PatchProfilePayload =
+        if (patchedAt == null && timestamp > 0L) copy(patchedAt = timestamp) else this
+
     @Serializable
     data class SignatureWorkflow(
         val enabled: Boolean = false,
@@ -34,6 +38,9 @@ data class PatchProfilePayload(
         val sourceName: String? = null,
         val version: String? = null,
         val optionDisplayInfo: Map<String, Map<String, OptionDisplayInfo>>? = null,
-        val patchDisplayInfo: Map<String, PatchDisplayInfo>? = null
-    )
+        val patchDisplayInfo: Map<String, PatchDisplayInfo>? = null,
+        val archiveSha256: String? = null
+    ) {
+        internal fun withoutRevision(): Bundle = copy(version = null, archiveSha256 = null)
+    }
 }

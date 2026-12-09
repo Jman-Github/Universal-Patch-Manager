@@ -23,6 +23,10 @@ class LegacyUrVBackupTest {
             is JsonObject -> {
                 val restored = actual.jsonObject
                 expected.forEach { (key, value) ->
+                    if (key == "morpheBytecodeMode") {
+                        assertFalse("Removed DEX mode was exported again", key in restored)
+                        return@forEach
+                    }
                     assertTrue("Missing legacy field: $key", key in restored)
                     assertLegacyValues(value, restored.getValue(key))
                 }
@@ -64,6 +68,14 @@ class LegacyUrVBackupTest {
         assertEquals("URV-{app-name}", settings.patchedAppExportFormat)
         assertEquals(setOf("app.universal.patch.manager.reseam.runtime"), settings.acknowledgedPatcherRuntimePlugins)
         assertEquals(SearchForUpdatesBackgroundInterval.HOUR, settings.searchForUpdatesBackgroundInterval)
+    }
+
+    @Test fun oldSettingsWithAnExplicitDexModeStillImport() {
+        val raw = """{"version":1,"settings":{"keystoreAlias":"fixture-key","morpheBytecodeMode":"STRIP_SAFE"}}"""
+        val backup = json.decodeFromString<ManagerSettingsExportFile>(raw)
+        val exportedSettings = json.encodeToJsonElement(backup).jsonObject.getValue("settings").jsonObject
+        assertFalse("morpheBytecodeMode" in exportedSettings)
+        assertEquals("fixture-key", normalizeImportedManagerSettings(backup.settings).keystoreAlias)
     }
 
     @Test fun standaloneBundleAndProfileFilesRoundTripWithoutNamespaceRewrites() {

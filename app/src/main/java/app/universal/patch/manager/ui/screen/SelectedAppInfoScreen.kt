@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -66,6 +67,8 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -123,6 +126,7 @@ fun SelectedAppInfoScreen(
     onPatchSelectorClick: (SelectedApp, PatchSelection?, Options) -> Unit,
     onRequiredOptions: (SelectedApp, PatchSelection?, Options) -> Unit,
     onPatchClick: () -> Unit,
+    submittingPatch: Boolean,
     onBackClick: () -> Unit,
     batchQueueMode: Boolean = false,
     vm: SelectedAppInfoViewModel
@@ -136,12 +140,18 @@ fun SelectedAppInfoScreen(
     val packageName = vm.selectedApp.packageName
     val version = vm.selectedApp.version
     val bundles by vm.bundleInfoFlow.collectAsStateWithLifecycle(emptyList())
+    val reloadingBundles by patchBundleRepository.reloadInProgress.collectAsStateWithLifecycle()
+    val patchConfigurationReady by vm.patchConfigurationReady.collectAsStateWithLifecycle(false)
+    val bundlesLoading = reloadingBundles || !patchConfigurationReady
     val selectedBundleUid by vm.selectedBundleUidFlow.collectAsStateWithLifecycle(null)
     val selectedBundleOverride by vm.selectedBundleVersionOverrideFlow.collectAsStateWithLifecycle(null)
     val bundleTargetsAllVersions by vm.preferredBundleTargetsAllVersionsFlow.collectAsStateWithLifecycle(false)
     val preferredBundleVersion by vm.preferredBundleVersionFlow.collectAsStateWithLifecycle(null)
     val bundleRecommendationDetails by vm.bundleRecommendationDetailsFlow.collectAsStateWithLifecycle(emptyList())
     var showBundleRecommendationDialog by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(bundlesLoading) {
+        if (bundlesLoading) showBundleRecommendationDialog = false
+    }
     var showMixedBundleDialog by rememberSaveable { mutableStateOf(false) }
     var showMixedRevancedPatcherDialog by rememberSaveable { mutableStateOf(false) }
     var showPatchSummaryDialog by rememberSaveable { mutableStateOf(false) }
@@ -215,7 +225,7 @@ fun SelectedAppInfoScreen(
                     ?: preferredBundleVersion?.takeUnless { it.isBlank() }
             }
             val fileVersion = when (app) {
-                is SelectedApp.Local, is SelectedApp.Download -> app.version?.takeUnless { it.isNullOrBlank() }
+                is SelectedApp.Download -> app.version?.takeUnless { it.isBlank() }
                 else -> null
             }
             val versionOverride = fileVersion
@@ -233,14 +243,7 @@ fun SelectedAppInfoScreen(
                     version = versionOverride,
                     versionCode = app.versionCode.takeIf { app.version == versionOverride }
                 )
-                is SelectedApp.Local -> app.copy(
-                    version = versionOverride,
-                    versionCode = app.versionCode.takeIf { app.version == versionOverride }
-                )
-                is SelectedApp.Installed -> app.copy(
-                    version = versionOverride,
-                    versionCode = app.versionCode.takeIf { app.version == versionOverride }
-                )
+                is SelectedApp.Local, is SelectedApp.Installed -> app
             }
         }
     }
@@ -346,38 +349,44 @@ fun SelectedAppInfoScreen(
         }.sortedBy { it.title.lowercase(Locale.ROOT) }
     }
     val selectedPatchOptions = vm.getOptionsFiltered(bundles)
+    var checkingPatch by remember { mutableStateOf(false) }
     val launchPatchFlow: () -> Unit = launch@{
-        if (selectedPatchCount == 0) {
-            context.toast(context.getString(R.string.no_patches_selected))
-            return@launch
-        }
-
+        if (checkingPatch || submittingPatch || bundlesLoading) return@launch
+        checkingPatch = true
         composableScope.launch {
-            if (patchBundleRepository.selectionHasMixedBundleTypes(patches)) {
-                showMixedBundleDialog = true
-                return@launch
-            }
-            if (patchBundleRepository.selectionHasMixedRevancedPatcherVersions(patches)) {
-                showMixedRevancedPatcherDialog = true
-                return@launch
-            }
-            if (!vm.hasSetRequiredOptions(patches)) {
-                val optionsSnapshot = vm.awaitOptions()
-                onRequiredOptions(
-                    vm.selectedApp,
-                    vm.getCustomPatches(bundles, allowIncompatiblePatches),
-                    optionsSnapshot
-                )
-                return@launch
-            }
+            try {
+                val showSummary = vm.prefs.showPatchSelectionSummary.get()
+                while (true) {
+                    val scoped = vm.awaitPatchConfiguration()
+                    val selection = vm.getPatches(scoped.bundles, scoped.allowIncompatible)
+                    if (selection.values.none { it.isNotEmpty() }) {
+                        context.toast(context.getString(R.string.no_patches_selected))
+                        return@launch
+                    }
+                    val mixedBundles = patchBundleRepository.selectionHasMixedBundleTypes(selection)
+                    val mixedRevancedVersions = !mixedBundles &&
+                        patchBundleRepository.selectionHasMixedRevancedPatcherVersions(selection)
+                    val options = vm.awaitOptions()
+                    if (!vm.isCurrentPatchConfiguration(scoped) ||
+                        selection != vm.getPatches(scoped.bundles, scoped.allowIncompatible)
+                    ) continue
 
-            val showPatchSummaryDialogSetting = vm.prefs.showPatchSelectionSummary.get()
-            if (showPatchSummaryDialogSetting) {
-                showPatchSummaryDialog = true
-                return@launch
+                    when {
+                        mixedBundles -> showMixedBundleDialog = true
+                        mixedRevancedVersions -> showMixedRevancedPatcherDialog = true
+                        !vm.hasSetRequiredOptions(scoped, selection) -> onRequiredOptions(
+                            scoped.app,
+                            vm.getCustomPatches(scoped.bundles, scoped.allowIncompatible),
+                            options
+                        )
+                        showSummary -> showPatchSummaryDialog = true
+                        else -> onPatchClick()
+                    }
+                    return@launch
+                }
+            } finally {
+                checkingPatch = false
             }
-
-            onPatchClick()
         }
     }
 
@@ -423,7 +432,7 @@ fun SelectedAppInfoScreen(
             AppTopBar(
                 title = stringResource(
                     if (batchQueueMode) R.string.batch_queue_configure_app
-                    else R.string.preparing_to_patch
+                    else R.string.patch
                 ),
                 scrollBehavior = scrollBehavior,
                 onBackClick = onBackClick
@@ -432,17 +441,25 @@ fun SelectedAppInfoScreen(
         floatingActionButton = {
             if (error != null) return@Scaffold
 
-            val actionLabel = stringResource(
-                if (batchQueueMode) R.string.save else R.string.patch
-            )
+            val preparing = checkingPatch || submittingPatch
+            val actionLabel = stringResource(if (batchQueueMode) R.string.save else R.string.patch)
+            val loadingLabel = stringResource(R.string.preparing_to_patch)
             HapticExtendedFloatingActionButton(
                 text = { Text(actionLabel) },
                 icon = {
-                    Icon(
-                        if (batchQueueMode) Icons.Outlined.Save else Icons.Default.AutoFixHigh,
-                        actionLabel
-                    )
+                    if (preparing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .semantics { contentDescription = loadingLabel },
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(if (batchQueueMode) Icons.Outlined.Save else Icons.Default.AutoFixHigh, null)
+                    }
                 },
+                expanded = !preparing,
+                enabled = !preparing && !bundlesLoading,
                 onClick = { launchPatchFlow() }
             )
         },
@@ -532,6 +549,7 @@ fun SelectedAppInfoScreen(
                             selectedPatchCount
                         ),
                         useCardStyle = useCardStylePageItems,
+                        enabled = !bundlesLoading,
                         onClick = {
                             composableScope.launch {
                                 val optionsSnapshot = vm.awaitOptions()
@@ -558,10 +576,12 @@ fun SelectedAppInfoScreen(
                         onClick = { showPatchModeDialog = true }
                     )
                 }
-                if (bundleRecommendationDetails.isNotEmpty()) add {
+                if (bundlesLoading || bundleRecommendationDetails.isNotEmpty()) add {
                     val selectedDetail = bundleRecommendationDetails.firstOrNull { it.bundleUid == selectedBundleUid }
                     val overrideVersion = selectedBundleOverride
-                    val bundleSummary = if (selectedDetail != null) {
+                    val bundleSummary = if (bundlesLoading) {
+                        stringResource(R.string.loading)
+                    } else if (selectedDetail != null) {
                         var versionIsExperimental = false
                         val versionLabel = when {
                             overrideVersion != null ->
@@ -622,6 +642,7 @@ fun SelectedAppInfoScreen(
                         R.string.bundle_version_item,
                         bundleSummary,
                         useCardStyle = useCardStylePageItems,
+                        enabled = !bundlesLoading,
                         onClick = { showBundleRecommendationDialog = true }
                     )
                 }
@@ -704,7 +725,7 @@ fun SelectedAppInfoScreen(
         }
     }
 
-    if (showBundleRecommendationDialog && bundleRecommendationDetails.isNotEmpty()) {
+    if (showBundleRecommendationDialog && !bundlesLoading && bundleRecommendationDetails.isNotEmpty()) {
         BundleVersionSelectionDialog(
             appInfo = vm.selectedAppInfo,
             details = bundleRecommendationDetails,
@@ -829,7 +850,7 @@ private fun BundleVersionSelectionDialog(
     onSelect: (Int?, String?, Boolean) -> Unit,
     onDismissRequest: () -> Unit
 ) {
-    var otherVersionsTarget by rememberSaveable { mutableStateOf<BundleRecommendationDetail?>(null) }
+    var otherVersionsBundleUid by rememberSaveable { mutableStateOf<Int?>(null) }
 
     AlertDialogExtended(
         wide = true,
@@ -896,7 +917,7 @@ private fun BundleVersionSelectionDialog(
                         },
                         onShowOtherVersions = {
                             if (recommendationsEnabled) {
-                                otherVersionsTarget = detail
+                                otherVersionsBundleUid = detail.bundleUid
                             }
                         }
                     )
@@ -905,7 +926,14 @@ private fun BundleVersionSelectionDialog(
         }
     )
 
-    val targetDetail = if (recommendationsEnabled) otherVersionsTarget else null
+    val targetDetail = details.firstOrNull {
+        it.bundleUid == otherVersionsBundleUid && it.otherSupportedVersions.isNotEmpty()
+    }?.takeIf { recommendationsEnabled }
+    if (targetDetail == null && otherVersionsBundleUid != null) {
+        LaunchedEffect(otherVersionsBundleUid) {
+            otherVersionsBundleUid = null
+        }
+    }
     if (targetDetail != null) {
         OtherSupportedVersionsSelectionDialog(
             appInfo = appInfo,
@@ -913,9 +941,9 @@ private fun BundleVersionSelectionDialog(
             selectedOverride = if (selectedUid == targetDetail.bundleUid) selectedOverride else null,
             onSelect = { version ->
                 onSelect(targetDetail.bundleUid, version, false)
-                otherVersionsTarget = null
+                otherVersionsBundleUid = null
             },
-            onDismissRequest = { otherVersionsTarget = null }
+            onDismissRequest = { otherVersionsBundleUid = null }
         )
     }
 
@@ -1256,11 +1284,15 @@ private fun PageItem(
     @StringRes title: Int,
     description: String,
     useCardStyle: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
+    val contentModifier = if (enabled) Modifier else Modifier.alpha(0.38f)
     if (LocalExpressiveDesign.current) {
         ListItem(
             onClick = onClick,
+            enabled = enabled,
+            modifier = contentModifier,
             headlineContent = { Text(stringResource(title), style = MaterialTheme.typography.titleMedium) },
             supportingContent = {
                 Text(description, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
@@ -1277,6 +1309,8 @@ private fun PageItem(
         ) {
             ListItem(
                 onClick = onClick,
+                enabled = enabled,
+                modifier = contentModifier,
                 headlineContent = {
                     Text(
                         stringResource(title),
@@ -1300,6 +1334,8 @@ private fun PageItem(
     } else {
         ListItem(
             onClick = onClick,
+            enabled = enabled,
+            modifier = contentModifier,
             headlineContent = {
                 Text(
                     stringResource(title),

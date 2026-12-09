@@ -207,7 +207,6 @@ import app.universal.patch.manager.domain.installer.InstallerManager
 import app.universal.patch.manager.domain.manager.SearchForUpdatesBackgroundInterval
 import app.universal.patch.manager.patcher.logger.displayName
 import app.universal.patch.manager.patcher.logger.PatcherLogMode
-import app.universal.patch.manager.patcher.runtime.morphe.MorpheBytecodeMode
 import app.universal.patch.manager.ui.viewmodel.AdvancedSettingsViewModel
 import app.universal.patch.manager.util.AppLanguageOption
 import app.universal.patch.manager.util.ExportNameFormatter
@@ -1352,9 +1351,7 @@ fun AdvancedSettingsScreen(
             }
 
             if (mode == AdvancedSettingsMode.PATCHER) {
-            var showMorpheBytecodeModeDialog by rememberSaveable { mutableStateOf(false) }
             var showPatcherLogModeDialog by rememberSaveable { mutableStateOf(false) }
-            val morpheBytecodeMode by viewModel.prefs.morpheBytecodeMode.getAsState()
             val patcherLogMode by viewModel.prefs.patcherLogMode.getAsState()
             val useJvmRuntime by viewModel.prefs.useJvmRuntime.getAsState()
             val artMemoryLimit by viewModel.prefs.artMemoryLimit.getAsState()
@@ -1369,16 +1366,6 @@ fun AdvancedSettingsScreen(
                 )
             }
 
-            if (showMorpheBytecodeModeDialog) {
-                MorpheBytecodeModeDialog(
-                    current = morpheBytecodeMode,
-                    onDismiss = { showMorpheBytecodeModeDialog = false },
-                    onSelect = { modeValue ->
-                        viewModel.setMorpheBytecodeMode(modeValue)
-                        showMorpheBytecodeModeDialog = false
-                    }
-                )
-            }
             if (showPatcherLogModeDialog) {
                 PatcherLogModeDialog(
                     current = patcherLogMode,
@@ -1542,31 +1529,6 @@ fun AdvancedSettingsScreen(
                         secondaryActionEnabled = patcherLogMode != viewModel.prefs.patcherLogMode.default,
                         primaryActionLabel = stringResource(R.string.edit),
                         onPrimaryAction = { showPatcherLogModeDialog = true }
-                    )
-                }
-                ExpressiveSettingsDivider()
-                SettingsSearchHighlight(
-                    targetKey = R.string.morphe_bytecode_mode,
-                    activeKey = highlightTarget,
-                    onHighlightComplete = { highlightTarget = null }
-                ) { highlightModifier ->
-                    ExpressiveSettingsConfigurableItem(
-                        modifier = highlightModifier,
-                        headlineContent = stringResource(R.string.morphe_bytecode_mode),
-                        supportingContentSlot = {
-                            Text(
-                                text = stringResource(R.string.morphe_bytecode_mode_description),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        },
-                        secondaryActionLabel = stringResource(R.string.reset),
-                        onSecondaryAction = {
-                            viewModel.setMorpheBytecodeMode(viewModel.prefs.morpheBytecodeMode.default)
-                        },
-                        secondaryActionEnabled = morpheBytecodeMode != viewModel.prefs.morpheBytecodeMode.default,
-                        primaryActionLabel = stringResource(R.string.edit),
-                        onPrimaryAction = { showMorpheBytecodeModeDialog = true }
                     )
                 }
             }
@@ -5224,50 +5186,6 @@ private fun PatcherLogModeDialog(
 }
 
 @Composable
-private fun MorpheBytecodeModeDialog(
-    current: MorpheBytecodeMode,
-    onDismiss: () -> Unit,
-    onSelect: (MorpheBytecodeMode) -> Unit
-) {
-    var selected by rememberSaveable(current) { mutableStateOf(current) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = {
-            TextButton(onClick = { onSelect(selected) }) {
-                Text(stringResource(R.string.save))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.cancel))
-            }
-        },
-        title = { CenteredDialogTitle(stringResource(R.string.morphe_bytecode_mode)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = stringResource(R.string.morphe_bytecode_mode_dialog_description),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                MorpheBytecodeMode.entries.forEachIndexed { index, option ->
-                    if (index > 0) {
-                        ExpressiveSettingsDivider(modifier = Modifier.padding(horizontal = 0.dp))
-                    }
-                    SelectionDialogOptionRow(
-                        title = stringResource(option.titleRes()),
-                        description = stringResource(option.descriptionRes()),
-                        selected = selected == option,
-                        onClick = { selected = option }
-                    )
-                }
-            }
-        }
-    )
-}
-
-@Composable
 private fun SelectionDialogOptionRow(
     title: String,
     description: String,
@@ -5314,18 +5232,6 @@ private fun SelectionDialogOptionRow(
             }
         }
     }
-}
-
-@StringRes
-private fun MorpheBytecodeMode.titleRes(): Int = when (this) {
-    MorpheBytecodeMode.FAST -> R.string.morphe_bytecode_mode_fast
-    MorpheBytecodeMode.SAFE -> R.string.morphe_bytecode_mode_safe
-}
-
-@StringRes
-private fun MorpheBytecodeMode.descriptionRes(): Int = when (this) {
-    MorpheBytecodeMode.FAST -> R.string.morphe_bytecode_mode_fast_description
-    MorpheBytecodeMode.SAFE -> R.string.morphe_bytecode_mode_safe_description
 }
 
 @StringRes

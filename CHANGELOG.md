@@ -4,6 +4,64 @@ Release notes are generated automatically from Conventional Commits.
 
 Historical manually maintained release notes remain in `api/CHANGELOG.md` and `api/DEV-CHANGELOG.md`.
 
+# [2.2.0-dev.3](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.2.0-dev.2...v2.2.0-dev.3) (2026-12-05)
+
+
+### Bug Fixes
+
+* **installer:** keep staged APKs through cleanup ([3d8d1b5](https://github.com/Jman-Github/Universal-Patch-Manager/commit/3d8d1b5c0987bafb658fb1f7e762451b6ee7151c))
+* **keystore:** make PKCS12 compatible with Reseam ([40cd095](https://github.com/Jman-Github/Universal-Patch-Manager/commit/40cd0958b13f178b84de8c0705b58009ff75dafc))
+* **manager:** honor selected app icons in toasts and notifications ([2fc6a3c](https://github.com/Jman-Github/Universal-Patch-Manager/commit/2fc6a3c96e47007887cfc74e2b6d1c91b4db6ff4))
+* **manager:** improve bundle loading and release parsing ([44d3095](https://github.com/Jman-Github/Universal-Patch-Manager/commit/44d30955de956c69f6fbf5e5bbbfbe5f4ad4e6ef))
+* **patcher:** keep patch workers in the foreground ([5fbccc5](https://github.com/Jman-Github/Universal-Patch-Manager/commit/5fbccc507f5c1d1db9ee475a396f8604bb55e52f)), closes [#914](https://github.com/Jman-Github/Universal-Patch-Manager/issues/914)
+
+
+### Features
+
+* **manager:** add a scrollbar to supported patch versions ([02b56c0](https://github.com/Jman-Github/Universal-Patch-Manager/commit/02b56c0a65163b928f4cc08ec4c8217f83a1944a)), closes [#909](https://github.com/Jman-Github/Universal-Patch-Manager/issues/909)
+* **runtimes:** add Shared Support update controls ([8e5e6fe](https://github.com/Jman-Github/Universal-Patch-Manager/commit/8e5e6fe7b1bf94e9e34a755746f3c933428df341))
+
+
+### Performance Improvements
+
+* **manager:** speed up cold-start bundle loading ([fc9b10b](https://github.com/Jman-Github/Universal-Patch-Manager/commit/fc9b10b5fe74fd87d8d7ef616b6d20708109ac7a))
+
+# [2.2.0-dev.2](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.2.0-dev.1...v2.2.0-dev.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **manager:** honor ReSeam patch preset rules ([27b0b74](https://github.com/Jman-Github/Universal-Patch-Manager/commit/27b0b748d5d9a2657520a164ae99e276f3feec91))
+
+
+### Features
+
+* **manager:** add a folder selection button ([217d24e](https://github.com/Jman-Github/Universal-Patch-Manager/commit/217d24e78c5bb83ee7a1f3ec41f1767ccb843427))
+* **manager:** add auto-backup retention settings ([dbf2365](https://github.com/Jman-Github/Universal-Patch-Manager/commit/dbf2365aa9446569a756c641569ff860fe61d289)), closes [#662](https://github.com/Jman-Github/Universal-Patch-Manager/issues/662)
+
+
+### Performance Improvements
+
+* **manager:** switch to Android-native OpenJDK ([24e68b9](https://github.com/Jman-Github/Universal-Patch-Manager/commit/24e68b9408e467d9ea8b9eca4a373a9a3b383ce2)), closes [MorpheApp/morphe-manager#1565](https://github.com/MorpheApp/morphe-manager/issues/1565)
+
+# [2.2.0-dev.1](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.1.0...v2.2.0-dev.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **ARSCLib:** bump to latest ([8b8d761](https://github.com/Jman-Github/Universal-Patch-Manager/commit/8b8d761fae582e162cb77afcf0fbe6c008bda5a0))
+* **manager:** align design language buttons ([6d3bc5c](https://github.com/Jman-Github/Universal-Patch-Manager/commit/6d3bc5c0f48a8226144db6e33334a0c16e8ae67d)), closes [#901](https://github.com/Jman-Github/Universal-Patch-Manager/issues/901)
+* **manager:** prevent accidental exits from patch setup ([77884a8](https://github.com/Jman-Github/Universal-Patch-Manager/commit/77884a8ddbe2704830c08cdf04ec1267e076ca94))
+* **manager:** remove the obsolete Morphe DEX mode setting ([38420c8](https://github.com/Jman-Github/Universal-Patch-Manager/commit/38420c874dfeb135f555ed75812ce7aaa0fe0943))
+* **notifications:** prevent crashes from empty icon tints ([6b209ad](https://github.com/Jman-Github/Universal-Patch-Manager/commit/6b209ad5290d7cff054f6317012e3a5437e7f653))
+
+
+### Features
+
+* **manager:** add app-entry backups and profile layouts ([28a10e2](https://github.com/Jman-Github/Universal-Patch-Manager/commit/28a10e2bc1c57220cc6f122fb442a1126c116337)), closes [#896](https://github.com/Jman-Github/Universal-Patch-Manager/issues/896) [#897](https://github.com/Jman-Github/Universal-Patch-Manager/issues/897)
+* **manager:** add version prefixes and scrolling ([a9bd4d1](https://github.com/Jman-Github/Universal-Patch-Manager/commit/a9bd4d18292c38be026601fe4dc3d7890d688575)), closes [#907](https://github.com/Jman-Github/Universal-Patch-Manager/issues/907) [#908](https://github.com/Jman-Github/Universal-Patch-Manager/issues/908)
+* **manager:** prioritize compatible patch bundles ([e812bbc](https://github.com/Jman-Github/Universal-Patch-Manager/commit/e812bbc81f0541d31fe5ecb144922bb3516b820d)), closes [#899](https://github.com/Jman-Github/Universal-Patch-Manager/issues/899)
+
 # [2.1.0](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.0.0...v2.1.0) (2026-11-29)
 
 

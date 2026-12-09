@@ -1,9 +1,9 @@
 package app.universal.patch.manager.ui.viewmodel
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.util.Log
-import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -38,6 +38,7 @@ import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.a
 import app.universal.patch.manager.domain.bundles.PatchBundleChangelogEntry
 import app.universal.patch.manager.domain.repository.remapLocalBundles
 import app.universal.patch.manager.domain.worker.WorkerRepository
+import app.universal.patch.manager.worker.AutoBackupRetention
 import app.universal.patch.manager.worker.AutoBackupWorker
 import app.universal.patch.manager.patcher.worker.AutoPatchWorker
 import app.universal.patch.manager.domain.bundles.bundleEndpointIdentity
@@ -46,15 +47,13 @@ import app.universal.patch.manager.domain.bundles.legacyBundleEndpointsMatch
 import app.universal.patch.manager.util.tag
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.uiSafe
+import app.universal.patch.manager.util.withRepeatingToast
 import app.universal.patch.manager.util.permission.hasNotificationPermission
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -195,7 +194,8 @@ data class ManagerSettingsExportFile(
      * tree stays with the install that chose it, so an import restores only one it can still write
      * to and offers the rest as where to choose again. Null when none was chosen.
      */
-    val autoBackupFolder: String? = null
+    val autoBackupFolder: String? = null,
+    val autoBackupRetention: AutoBackupRetention? = null
 )
 
 /**
@@ -540,7 +540,9 @@ class ImportExportViewModel(
     fun canExport() = keystoreManager.hasKeystore()
 
     fun exportKeystore(target: Uri) = viewModelScope.launch {
-        keystoreManager.export(contentResolver.openOutputStream(target)!!)
+        contentResolver.openOutputStream(target)!!.use { output ->
+            keystoreManager.export(output)
+        }
         app.toast(app.getString(R.string.export_keystore_success))
     }
 
@@ -842,9 +844,7 @@ class ImportExportViewModel(
     }
 
     private suspend fun buildManagerSettingsExportFile() =
-        managerSettingsBackup(
-            preferencesManager, patchBundleRepository, AutoBackupWorker.exportFrequencies(app), AutoBackupWorker.folder(app)
-        )
+        managerSettingsBackup(app, preferencesManager, patchBundleRepository)
 
     /**
      * Restores backed-up section states onto the bundles installed here. Bundles the backup doesn't
@@ -1093,31 +1093,12 @@ class ImportExportViewModel(
     ) {
         // Only an explicit legacy bundle entry is imported; settings never add sources.
         val importedBundles = exportFile.bundles.mapNotNull { it.asUserManagedBundle() }
-        coroutineScope {
+        val summary = app.withRepeatingToast(
+            R.string.import_patch_bundles_in_progress,
+            repeatIntervalMillis = 1_750L
+        ) {
             val importActive = AtomicBoolean(true)
-            val progressToast = withContext(Dispatchers.Main) {
-                Toast.makeText(
-                    app,
-                    app.getString(R.string.import_patch_bundles_in_progress),
-                    Toast.LENGTH_SHORT
-                )
-            }
-
-            withContext(Dispatchers.Main) { progressToast.show() }
-
-            val toastRepeater = launch(Dispatchers.Main) {
-                try {
-                    while (isActive) {
-                        delay(1_750)
-                        progressToast.show()
-                    }
-                } catch (_: CancellationException) {
-                    // Ignore cancellation.
-                }
-            }
-
-
-            val summary = try {
+            try {
                 withContext(Dispatchers.Default) {
                     val initialSources = patchBundleRepository.sources.first()
                         .mapNotNull { it.asRemoteOrNull }
@@ -1394,23 +1375,18 @@ class ImportExportViewModel(
                     PatchBundleImportSummary(createdCount, updatedCount, skippedCount)
                 }
             } finally {
-                toastRepeater.cancel()
-                withContext(Dispatchers.Main) { progressToast.cancel() }
                 importActive.set(false)
                 patchBundleRepository.setBundleImportProgress(null)
             }
-
-            val totalCreated = summary.created
-            val totalUpdated = summary.updated
-
-            onToast(
-                buildPatchBundleImportMessage(
-                    imported = totalCreated,
-                    updated = totalUpdated,
-                    skipped = summary.skipped
-                )
-            )
         }
+
+        onToast(
+            buildPatchBundleImportMessage(
+                imported = summary.created,
+                updated = summary.updated,
+                skipped = summary.skipped
+            )
+        )
     }
 
     private suspend fun buildPatchBundleExportResult(): PatchBundleExportResult =
@@ -1570,7 +1546,9 @@ class ImportExportViewModel(
                     val previousSettings = preferencesManager.exportSettings()
                     applyImportedManagerSettings(exportFile.settings, previousSettings)
                     try {
-                        AutoBackupWorker.importSettings(app, exportFile.autoBackup, exportFile.autoBackupFolder)
+                        AutoBackupWorker.importSettings(
+                            app, exportFile.autoBackup, exportFile.autoBackupFolder, exportFile.autoBackupRetention
+                        )
                         importPatchSectionStates(exportFile.patchSectionStates, exportFile.settings)
                         refreshImportedRepositories(exportFile.settings, previousSettings)
                     } finally {
@@ -1695,8 +1673,7 @@ class ImportExportViewModel(
     }
 
     private suspend fun buildEverythingExportFile(): EverythingExportFile = everythingBackup(
-        preferencesManager, patchBundleRepository, patchProfileRepository, selectionRepository, optionsRepository,
-        AutoBackupWorker.exportFrequencies(app), AutoBackupWorker.folder(app)
+        app, preferencesManager, patchBundleRepository, patchProfileRepository, selectionRepository, optionsRepository
     )
 
     private suspend fun rollbackImportedNotificationSettings(
@@ -1927,7 +1904,10 @@ class ImportExportViewModel(
                     val importToasts = mutableMapOf<EverythingImportToast, String>()
                     try {
                         AutoBackupWorker.importSettings(
-                            app, exportFile.managerSettings.autoBackup, exportFile.managerSettings.autoBackupFolder
+                            app,
+                            exportFile.managerSettings.autoBackup,
+                            exportFile.managerSettings.autoBackupFolder,
+                            exportFile.managerSettings.autoBackupRetention
                         )
                         refreshImportedRepositories(settings, previousSettings)
                         importPatchBundleExportFile(exportFile.patchBundles) {
@@ -1961,15 +1941,11 @@ class ImportExportViewModel(
     }
 }
 
-/**
- * The manager settings as "Export manager settings" writes them, with [autoBackup] and
- * [autoBackupFolder] as the auto-backup schedule of [ManagerSettingsExportFile].
- */
+/** The manager settings as "Export manager settings" writes them. */
 internal suspend fun managerSettingsBackup(
+    context: Context,
     preferencesManager: PreferencesManager,
-    patchBundleRepository: PatchBundleRepository,
-    autoBackup: Map<String, String>?,
-    autoBackupFolder: String?
+    patchBundleRepository: PatchBundleRepository
 ): ManagerSettingsExportFile {
     val bundlesByUid = patchBundleRepository.sources.first().associateBy { it.uid }
     val sections = preferencesManager.patchSelectionSectionOverrides.get().mapNotNull { key ->
@@ -1987,8 +1963,9 @@ internal suspend fun managerSettingsBackup(
     return ManagerSettingsExportFile(
         settings = preferencesManager.exportSettings(),
         patchSectionStates = sections,
-        autoBackup = autoBackup,
-        autoBackupFolder = autoBackupFolder
+        autoBackup = AutoBackupWorker.exportFrequencies(context),
+        autoBackupFolder = AutoBackupWorker.folder(context),
+        autoBackupRetention = AutoBackupWorker.retention(context)
     )
 }
 
@@ -2054,16 +2031,15 @@ internal suspend fun patchSelectionBackup(
 
 /** Everything "Export everything" writes: bundles, profiles, manager settings and patch selections. */
 internal suspend fun everythingBackup(
+    context: Context,
     preferencesManager: PreferencesManager,
     patchBundleRepository: PatchBundleRepository,
     patchProfileRepository: PatchProfileRepository,
     selectionRepository: PatchSelectionRepository,
-    optionsRepository: PatchOptionsRepository,
-    autoBackup: Map<String, String>?,
-    autoBackupFolder: String?
+    optionsRepository: PatchOptionsRepository
 ): EverythingExportFile = EverythingExportFile(
     patchBundles = patchBundlesBackup(patchBundleRepository).exportFile,
     patchProfiles = PatchProfileExportFile(patchProfileRepository.exportProfiles()),
-    managerSettings = managerSettingsBackup(preferencesManager, patchBundleRepository, autoBackup, autoBackupFolder),
+    managerSettings = managerSettingsBackup(context, preferencesManager, patchBundleRepository),
     patchSelection = patchSelectionBackup(patchBundleRepository, selectionRepository, optionsRepository)
 )

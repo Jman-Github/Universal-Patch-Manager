@@ -47,9 +47,10 @@ class PatchBundleLoadGuard(
     fun <T> read(uid: Int, patchesJar: File, load: () -> T): T =
         synchronized(readers.computeIfAbsent(uid) { Any() }) { readMarked(uid, patchesJar, load) }
 
-    private fun <T> readMarked(uid: Int, patchesJar: File, load: () -> T): T {
-        val stamp = stampOf(patchesJar)
+    /** Cached metadata must respect the same holdback as a live read. */
+    internal fun checkReadable(uid: Int, patchesJar: File) = checkStamp(uid, stampOf(patchesJar))
 
+    private fun checkStamp(uid: Int, stamp: String) {
         synchronized(lock) {
             val strike = strikes[uid]
             if (strike != null) {
@@ -63,7 +64,11 @@ class PatchBundleLoadGuard(
                 }
             }
         }
+    }
 
+    private fun <T> readMarked(uid: Int, patchesJar: File, load: () -> T): T {
+        val stamp = stampOf(patchesJar)
+        checkStamp(uid, stamp)
         val marker = inFlightFileFor(uid)
         runCatching { marker.writeText(stamp) }
             .onFailure { Log.e(LOG_TAG, "Could not mark bundle $uid as loading", it) }

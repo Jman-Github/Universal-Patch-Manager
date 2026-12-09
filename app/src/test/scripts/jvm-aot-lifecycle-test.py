@@ -39,7 +39,16 @@ class ActivityManager {
 "Os.kt": r"""
 package android.os
 import java.io.*
-object Process { fun is64Bit() = true }
+object Process {
+ fun is64Bit() = true
+ fun myPid() = 123
+}
+object Build {
+ var MANUFACTURER = "Google"
+ var BRAND = "google"
+ object VERSION { const val SDK_INT = 35 }
+ object VERSION_CODES { const val R = 30 }
+}
 class RemoteException : Exception()
 class ParcelFileDescriptor(val source: PipedInputStream? = null, val sink: PipedOutputStream? = null) : Closeable {
  override fun close() { source?.close(); sink?.close() }
@@ -55,6 +64,9 @@ class ParcelFileDescriptor(val source: PipedInputStream? = null, val sink: Piped
 "Storage.kt": """
 package app.universal.patch.manager.util
 val android.content.Context.managerStorageContext get() = this
+class ProcessExit(val timestamp: Long)
+fun android.content.Context.processExits(limit: Int, pid: Int): List<ProcessExit> = emptyList()
+fun ProcessExit.describe() = "test exit"
 """,
 "Build.kt": """
 package app.universal.patch.manager
@@ -89,6 +101,7 @@ object RuntimeProtocol {
 "Install.kt": """
 package app.universal.patch.manager.patcher.runtime.jvm
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
 class JvmInstallation(app: android.app.Application) {
  val isAvailable = true
  suspend fun prepareRuntime() {}
@@ -97,10 +110,34 @@ class JvmInstallation(app: android.app.Application) {
   val home = File(System.getProperty("test.root"),"runtime")
   val hostJar = File(System.getProperty("test.root"),"host.jar")
   val command = listOf("loader", "java")
+  val libraryDirectory = "test/lib"
  }
 }
 data class JvmLaunch(val command: List<String>, val options: List<String>,
- val mainClass: String, val entryClass: String, val localeDirectory: String? = null)
+ val mainClass: String, val entryClass: String, val jvmLibraryDirectory: String? = null,
+ val keepForegroundWhilePatching: Boolean = false)
+class EmbeddedJvmWorker(private val launch: JvmLaunch) {
+ fun start(path: String, fd: android.os.ParcelFileDescriptor): Int {
+  launches.add(launch)
+  closed = false
+  if ("-XX:AOTMode=record" in launch.options) {
+   File(launch.options.single { it.startsWith("-XX:AOTConfiguration=") }.substringAfter("=")).writeText("config")
+  }
+  fd.sink!!.write(listOf("started", "finished", "").joinToString(10.toChar().toString()).toByteArray())
+  return 456
+ }
+ fun close() { closed = true; exit.complete(Unit) }
+ suspend fun awaitExit() {
+  waitingForExit.complete(Unit)
+  exit.await()
+ }
+ companion object {
+  val launches = mutableListOf<JvmLaunch>()
+  val waitingForExit = CompletableDeferred<Unit>()
+  val exit = CompletableDeferred<Unit>()
+  var closed = false
+ }
+}
 """,
 "Koin.kt": """
 package org.koin.core.context
@@ -149,6 +186,7 @@ object BoundArtRuntimes {
    fd.sink!!.write(events.joinToString(10.toChar().toString()).toByteArray())
    return 100
   }
+  fun finishForegroundWork() {}
   suspend fun awaitExit() { release.await() }
   override fun close() {}
  }
@@ -162,7 +200,9 @@ import java.util.jar.*
 import kotlinx.coroutines.*
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.manager.PreferencesManager
+import app.universal.patch.manager.patcher.runtime.jvm.EmbeddedJvmWorker
 import app.universal.patch.manager.patcher.runtime.jvm.JvmInstallation
+import app.universal.patch.manager.patcher.runtime.morphe.requiresMorpheExternalLabelsUpdate
 fun main(args: Array<String>) = runBlocking {
  System.setProperty("test.root",args.single())
  val app=android.app.Application()
@@ -190,7 +230,7 @@ fun main(args: Array<String>) = runBlocking {
  check(BoundArtRuntimes.launches.size==2)
  check(BoundArtRuntimes.launches.last().options.none { it.startsWith("-XX:AOT") })
  val installed=JvmInstallation(app).install("host",null)
- val cache=JvmAotCache(app.cacheDir.resolve("jvm-aot"),installed.home,installed.hostJar)
+ val cache=JvmAotCache(app.cacheDir.resolve("jvm-aot"),installed.home,installed.hostJar,3072)
  cache.prepare(); cache.cache.writeText("cache")
  BoundArtRuntimes.launches.clear()
  try {
@@ -199,6 +239,8 @@ fun main(args: Array<String>) = runBlocking {
  } catch (_: BoundRuntimeFailureException) {}
  check(BoundArtRuntimes.launches.size==1) { "A started patch was retried" }
  BoundArtRuntimes.launches.clear()
+ val retryCache=JvmAotCache(app.cacheDir.resolve("jvm-aot"),installed.home,installed.hostJar,2048)
+ retryCache.prepare(); retryCache.cache.writeText("cache")
  BoundArtRuntimes.failHeapNext = true
  run(manager())
  check(BoundArtRuntimes.launches.map { launch -> launch.options.first { it.startsWith("-Xmx") } } ==
@@ -212,7 +254,42 @@ fun main(args: Array<String>) = runBlocking {
   check(error.message!!.contains("signal 11") && error.message!!.contains("fatal error"))
  }
  check(BoundArtRuntimes.launches.size == 1)
- println("PASS: AOT lifecycle, startup heap retry, and crash reporting without replay")
+ BoundArtRuntimes.launches.clear()
+ android.os.Build.MANUFACTURER = "Xiaomi"
+ android.os.Build.BRAND = "Redmi"
+ check(cache.cache.delete())
+ val xiaomi = manager()
+ run(xiaomi)
+ withTimeout(5000) { EmbeddedJvmWorker.waitingForExit.await() }
+ check("-XX:AOTMode=record" in EmbeddedJvmWorker.launches.single().options)
+ check(BoundArtRuntimes.launches.isEmpty()) { "Cache creation started before the Xiaomi worker exited" }
+ EmbeddedJvmWorker.exit.complete(Unit)
+ run(xiaomi)
+ check(BoundArtRuntimes.launches.size == 1)
+ check("-XX:AOTMode=create" in BoundArtRuntimes.launches.single().options)
+ check("-XX:AOTCache=${cache.cache}" in EmbeddedJvmWorker.launches.last().options)
+ check(EmbeddedJvmWorker.launches.size == 2 && EmbeddedJvmWorker.closed)
+ try {
+  run(xiaomi) { type,_ -> if (type == "started") throw CancellationException("cancel direct worker") }
+  error("Expected cancellation")
+ } catch (_: CancellationException) {}
+ check(EmbeddedJvmWorker.launches.size == 3 && EmbeddedJvmWorker.closed)
+ check(BoundArtRuntimes.launches.size == 1)
+ check(useManagerJvmSupervisor("unknown", "POCO"))
+ check(!useManagerJvmSupervisor("Samsung", "samsung"))
+
+ val method = "app.morphe.patcher.extensions.InstructionExtensions"
+ val parameter = "app.morphe.patcher.util.smali.ExternalLabel"
+ val receiver = "app.morphe.patcher.util.proxy.mutableTypes.MutableMethod"
+ val jvmError = "java.lang.NoSuchMethodError: 'void $method.addInstructions($receiver, int, java.lang.String, $parameter[])'"
+ val artError = "java.lang.NoSuchMethodError: No static method addInstructions(L$receiver;ILjava/lang/String;[L$parameter;)V in class L$method;".replace('.', '/')
+ check(requiresMorpheExternalLabelsUpdate(jvmError))
+ check(requiresMorpheExternalLabelsUpdate(artError))
+ check(!requiresMorpheExternalLabelsUpdate(jvmError.replace(parameter, "java.lang.Object")))
+ check(!requiresMorpheExternalLabelsUpdate(jvmError.replace(", int, ", ", ")))
+ check(!requiresMorpheExternalLabelsUpdate(artError.replace(";I", ";J")))
+ check(!requiresMorpheExternalLabelsUpdate(jvmError.replace("NoSuchMethodError", "IllegalArgumentException")))
+ println("PASS: AOT lifecycle, heap retry, crash reporting, Xiaomi worker routing, and Morphe linkage diagnostics")
 }
 """
 }
@@ -224,7 +301,8 @@ with tempfile.TemporaryDirectory(prefix="aot-lifecycle-", dir=ROOT / "build") as
         path.write_text(code, encoding="utf-8")
         sources.append(path)
     base = ROOT / "app/src/main/java/app/universal/patch/manager/patcher/runtime"
-    sources += [base / (n + ".kt") for n in ("PatcherJvm", "JvmAotCache", "JvmHeapPolicy", "JvmTuning", "JvmProcessExit", "RuntimeEngine")]
+    sources += [base / (n + ".kt") for n in ("PatcherJvm", "JvmAotCache", "JvmHeapPolicy", "JvmTuning", "JvmProcessExit",
+                    "JvmSupervisorPolicy", "RuntimeEngine", "morphe/MorpheRuntimeLinkage")]
     subprocess.run(list(map(str, [JAVA,"-cp",cp,"org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
         "-no-stdlib","-no-reflect","-jvm-target","17","-classpath",cp,"-d",directory,*sources])),check=True,timeout=120)
     subprocess.run([str(JAVA),"-cp",str(directory)+os.pathsep+cp,

@@ -2,6 +2,10 @@ package app.universal.patch.manager.data.platform
 
 import java.io.File
 
+private const val PATCHED_SELECTION_SUFFIX = ".selection.json"
+
+internal fun File.patchedSelectionFile(): File = resolveSibling("$name$PATCHED_SELECTION_SUFFIX")
+
 /**
  * Patcher-owned scratch files shared by the runtime engines. Selected inputs and UI results
  * have separate owners and must survive cleanup while the user can still return to them.
@@ -31,10 +35,23 @@ internal class PatchWorkspaceCleanup(
         return DisposableFileCleanup.detach(files)
     }
 
+    fun pruneBatchOutputs(
+        retainedPaths: Collection<String>,
+        olderThanTimestampMillis: Long?
+    ): Int {
+        val retained = retainedBatchFiles(retainedPaths)
+        val root = batchOutputDirectory.canonicalFile
+        return batchOutputs().count { file ->
+            val canonical = file.canonicalFile
+            val oldEnough = olderThanTimestampMillis == null ||
+                file.lastModified() < olderThanTimestampMillis
+            oldEnough && canonical.parentFile == root && canonical.path !in retained && file.delete()
+        }
+    }
+
     @Synchronized
     fun pruneRestoredBatchOutputs(retainedPaths: Collection<String>): Int {
-        val retained = retainedPaths.filter(String::isNotBlank)
-            .mapTo(mutableSetOf()) { File(it).canonicalPath }
+        val retained = retainedBatchFiles(retainedPaths)
         // A restored result may remain in navigation after its saved snapshot is replaced.
         restoredBatchPaths.removeAll(retained)
         val root = batchOutputDirectory.canonicalFile
@@ -44,9 +61,16 @@ internal class PatchWorkspaceCleanup(
         }
     }
 
+    private fun retainedBatchFiles(paths: Collection<String>): Set<String> = paths
+        .asSequence()
+        .filter(String::isNotBlank)
+        .map { File(it).canonicalFile }
+        .flatMap { sequenceOf(it.path, it.patchedSelectionFile().canonicalPath) }
+        .toSet()
+
     private fun batchOutputs(): List<File> = batchOutputDirectory.listFiles { file ->
         file.isFile && file.name.startsWith("batch_") &&
-            file.name.endsWith(".apk", ignoreCase = true)
+            file.name.removeSuffix(PATCHED_SELECTION_SUFFIX).endsWith(".apk", ignoreCase = true)
     }.orEmpty().toList()
 
     companion object {

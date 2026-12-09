@@ -26,6 +26,7 @@ import androidx.work.workDataOf
 import app.universal.patch.manager.MainActivity
 import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
+import app.universal.patch.manager.data.platform.patchedSelectionFile
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import app.universal.patch.manager.domain.installer.root.RootMountOperation
 import app.universal.patch.manager.domain.installer.root.RootMountRequest
@@ -46,6 +47,8 @@ import app.universal.patch.manager.network.downloader.LoadedDownloaderPlugin
 import app.universal.patch.manager.patcher.ProgressEvent
 import app.universal.patch.manager.patcher.RemoteError
 import app.universal.patch.manager.patcher.StepId
+import app.universal.patch.manager.patcher.WRITE_APK_DEX_GROUP_TITLE
+import app.universal.patch.manager.patcher.isDexCompileGroupTitle
 import app.universal.patch.manager.patcher.toSafeRemoteError
 import app.universal.patch.manager.patcher.logger.Logger
 import app.universal.patch.manager.patcher.logger.LogLevel
@@ -58,6 +61,7 @@ import app.universal.patch.manager.patcher.revanced.Revanced21BridgeFailureExcep
 import app.universal.patch.manager.patcher.revanced.Revanced22BridgeFailureException
 import app.universal.patch.manager.patcher.runtime.morphe.MorpheJvmRuntime
 import app.universal.patch.manager.patcher.runtime.morphe.MorpheRuntimeAssets
+import app.universal.patch.manager.patcher.runtime.morphe.requiresMorpheExternalLabelsUpdate
 import app.universal.patch.manager.patcher.runtime.revanced.Revanced21RuntimeAssets
 import app.universal.patch.manager.patcher.runCancellableBlockingIo
 import app.universal.patch.manager.patcher.runStep
@@ -154,8 +158,6 @@ class PatcherWorker(
     private val failedPatchIndexes = ConcurrentHashMap.newKeySet<Int>()
     @Volatile
     private var activePatchBundleType: PatchBundleType? = null
-    @Volatile
-    private var activeMorpheDexGroupTitle: String? = null
     @Volatile
     private var activeMorpheDexChildTitle: String? = null
     @Volatile
@@ -302,8 +304,7 @@ class PatcherWorker(
             trimmed.equals("Copy base APK", ignoreCase = true) -> "Copy base APK"
             trimmed.equals("Applying patched changes", ignoreCase = true) -> "Applying patched changes"
             trimmed.contains("Writing patched files", ignoreCase = true) -> currentWriteApkNotificationDexDisplayDetail()
-            trimmed.equals("Compiling patched dex files", ignoreCase = true) ||
-                trimmed.startsWith("Compiling patched dex files (mode:", ignoreCase = true) ->
+            isDexCompileGroupTitle(trimmed) ->
                 currentWriteApkNotificationDexDisplayDetail()
             trimmed.equals("Compiling modified resources", ignoreCase = true) ||
                 trimmed.equals("Compiled modified resources", ignoreCase = true) ||
@@ -1156,10 +1157,8 @@ class PatcherWorker(
         if (isActiveMorpheWriteApkUi() && trimmed.equals("Writing patched files...", ignoreCase = true)) {
             return ""
         }
-        if (isActiveMorpheWriteApkUi() &&
-            trimmed.startsWith("Compiling patched dex files (mode:", ignoreCase = true)
-        ) {
-            return currentWriteApkNotificationDexGroupTitle()
+        if (isActiveMorpheWriteApkUi() && isDexCompileGroupTitle(trimmed)) {
+            return WRITE_APK_DEX_GROUP_TITLE
         }
         if (isActiveMorpheWriteApkUi() && trimmed.equals("Copying base APK", ignoreCase = true)) {
             return "Copy base APK"
@@ -1323,7 +1322,7 @@ class PatcherWorker(
 
     private fun currentWriteApkNotificationDexGroupTitle(): String =
         if (isActiveMorpheWriteApkUi()) {
-            activeMorpheDexGroupTitle ?: "Compiling DEX files: FAST"
+            WRITE_APK_DEX_GROUP_TITLE
         } else {
             "Compiling patched dex files"
         }
@@ -1466,6 +1465,8 @@ class PatcherWorker(
         var downloadCleanup: (() -> Unit)? = null
         val signatureMetadataOutput = args.signatureMetadataOutput?.let(::File)
         var retainSignatureMetadata = false
+        // A worker resumed in a new manager process may reach this before startup has loaded bundles.
+        patchBundleRepository.awaitReady()
         val notificationBundleInfo = patchBundleRepository.allBundlesInfoFlow.first()
         patchNotificationSteps = args.selectedPatches.flatMap { (uid, selected) ->
             val titles = notificationBundleInfo[uid]?.patches?.associate { it.name to it.displayName }.orEmpty()
@@ -1492,8 +1493,21 @@ class PatcherWorker(
                 handleWorkerLogProgress(message, totalPatchCount, args.onEvent)
             }
         }
-        val eventDispatcher: (ProgressEvent) -> Unit = eventDispatcher@{ event ->
+        fun runtimeUpdateHint(trace: String): String? =
+            if (requiresMorpheExternalLabelsUpdate(trace)) {
+                applicationContext.getString(R.string.patcher_morphe_external_labels_update_required)
+            } else null
+
+        val eventDispatcher: (ProgressEvent) -> Unit = eventDispatcher@{ rawEvent ->
             if (shouldSkipForegroundUpdates()) return@eventDispatcher
+            val event = if (rawEvent is ProgressEvent.Failed) {
+                runtimeUpdateHint(rawEvent.error.stackTrace)?.let { hint ->
+                    rawEvent.copy(error = rawEvent.error.copy(
+                        message = hint,
+                        stackTrace = "$hint\n\n${rawEvent.error.stackTrace}"
+                    ))
+                } ?: rawEvent
+            } else rawEvent
             if (activePatchBundleType == PatchBundleType.RESEAM) {
                 if (event is ProgressEvent.Started && event.stepId == StepId.LoadPatches) {
                     patchExecutionOrder = emptyList()
@@ -1518,6 +1532,8 @@ class PatcherWorker(
         val startTime = SystemClock.elapsedRealtime()
         return try {
             signatureMetadataOutput?.delete()
+            val output = File(args.output)
+            output.patchedSelectionFile().delete()
             workerLogger.info("Patching session started elapsedRealtime=${startTime}ms")
             val autoSaveDownloads = prefs.autoSaveDownloaderApks.get()
 
@@ -1743,16 +1759,6 @@ class PatcherWorker(
                 bundleType == PatchBundleType.REVANCED &&
                     patchBundleRepository.selectionUsesRevancedPatcher22(args.selectedPatches)
             val patcherEngine = patcherEngineDisplayName(bundleType, useRevancedPatcher22)
-            val morpheBytecodeMode = if (bundleType == PatchBundleType.MORPHE) {
-                prefs.morpheBytecodeMode.get().runtimeValue
-            } else {
-                null
-            }
-            activeMorpheDexGroupTitle = when {
-                morpheBytecodeMode.equals("STRIP_SAFE", ignoreCase = true) -> "Compiling DEX files: SAFE"
-                morpheBytecodeMode != null -> "Compiling DEX files: FAST"
-                else -> null
-            }
             val stripNativeLibs = prefs.stripUnusedNativeLibs.get()
             val skipUnneededSplits = prefs.skipUnneededSplitApks.get()
             requestedPatcherMemoryLimitMb = null
@@ -1794,7 +1800,6 @@ class PatcherWorker(
                 "Patcher runtime: bundle=$bundleType; automatic memory budget"
             )
             patcherEngine?.let { workerLogger.info("Patcher engine: $it") }
-            morpheBytecodeMode?.let { workerLogger.info("Morphe bytecode mode: $it") }
             workerLogger.info("Strip native libs: ${if (nativeLibsStripped) "on" else "off"}")
             workerLogger.info("Skip unused splits: ${if (skipUnusedSplitsForRun) "on" else "off"}")
 
@@ -1940,9 +1945,22 @@ class PatcherWorker(
 
             }
 
+            val appliedSelection = try {
+                patchBundleRepository.snapshotAppliedSelection(
+                    args.selectedPatches.filterValues { it.isNotEmpty() },
+                    args.options,
+                    patchedAt = System.currentTimeMillis()
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(tag, "Failed to capture the applied bundle revisions", error)
+                null
+            }
             // Code adapted from Morphe, see third-party/NOTICE for more information
             // https://github.com/MorpheApp/morphe-manager/blob/a2c3d31bd7ab42e6bc4b9dd528ed856fc72fb948/app/src/main/java/app/morphe/manager/patcher/runtime/ProcessRuntime.kt
             executeSelectedRuntime(workerLogger)
+            val appliedPayload = appliedSelection?.confirmedPayload()
 
             if (args.skipApkSigning) {
                 workerLogger.warn("APK signing skipped; saving unsigned output")
@@ -1975,6 +1993,11 @@ class PatcherWorker(
                         "elapsed=${elapsed}ms memory=${usedMem}MB/${totalMem}MB"
             )
 
+            if (appliedPayload != null) {
+                runCatching { output.writePatchedSelection(appliedPayload) }.onFailure {
+                    Log.w(tag, "Failed to retain the applied bundle revisions", it)
+                }
+            }
             Log.i(tag, "Patching succeeded".logFmt())
             val repatchSourcePath = runCatching {
                 fs.stageRepatchInputFile(inputFile).absolutePath
@@ -2009,8 +2032,10 @@ class PatcherWorker(
             // tracker recognizes the terminal wrapper and preserves the actual failed stage.
             val error = e.toRemoteError()
             eventDispatcher(ProgressEvent.Failed(null, error))
+            val detail = runtimeUpdateHint(error.stackTrace)?.let { "$it\n\n${error.stackTrace}" }
+                ?: error.stackTrace
             Result.failure(
-                workDataOf(PROCESS_FAILURE_MESSAGE_KEY to trimForWorkData(error.stackTrace))
+                workDataOf(PROCESS_FAILURE_MESSAGE_KEY to trimForWorkData(detail))
             )
         } catch (e: MorpheBridgeFailureException) {
             Log.e(
@@ -2207,6 +2232,22 @@ class PatcherWorker(
             }
             manager.createNotificationChannel(channel)
             return channel.id
+        }
+
+        internal fun runtimeForegroundNotification(context: Context): Notification {
+            // Reuse the posted progress when available. Android can defer the first post,
+            // and a failed lookup should still let the worker enter foreground.
+            val posted = try {
+                context.getSystemService(NotificationManager::class.java)?.activeNotifications
+                    ?.firstOrNull { it.id == NOTIFICATION_ID && it.tag == null }?.notification
+            } catch (error: RuntimeException) {
+                Log.w("PatcherWorker", "Could not read the active patching notification", error)
+                null
+            }
+            return posted ?: createNotificationBuilder(context)
+                .setContentText(context.getText(R.string.patcher_notification_text))
+                .setProgress(0, 0, true)
+                .build()
         }
 
         private fun createNotificationBuilder(
