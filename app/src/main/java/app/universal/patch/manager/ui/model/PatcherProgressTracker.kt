@@ -34,6 +34,7 @@ internal class PatcherProgressTracker(
 ) {
     private var lastPatchFailure: RemoteError? = initialFailure
     private var lastPatchFailureStep: String? = initialFailureStep
+    private var reportedMorphePatches: Set<Int> = emptySet()
     private var deferLoadPatchesUntilSplitComplete = false
     private val deferredLoadPatchesEvents = mutableListOf<ProgressEvent>()
     private var deferredLoadPatchesStepSnapshot: Step? = null
@@ -1050,6 +1051,8 @@ internal class PatcherProgressTracker(
             .firstOrNull { !steps[it].hide }
             ?: return
         val nextStep = steps[nextVisibleIndex]
+        // Morphe may start a different patch or fail before running any selected patch.
+        if (nextStep.id is StepId.ExecutePatch && isMorpheSelection()) return
         if (!preparing && nextStep.category == completedStep.category) return
         if (nextStep.state != State.WAITING) return
 
@@ -1183,18 +1186,88 @@ internal class PatcherProgressTracker(
 
     /** Reorder rows by runtime execution while retaining stable IDs and failure state. */
     fun applyPatchExecutionOrder(order: List<Int>) {
-        if (order.isEmpty()) return
+        if (order.isEmpty()) {
+            reportedMorphePatches = emptySet()
+            return
+        }
         val positions = steps.indices.filter { steps[it].id is StepId.ExecutePatch }
         val byIndex = positions.associate { position ->
             (steps[position].id as StepId.ExecutePatch).index to steps[position]
         }
-        val indexes = order.filter { it in byIndex }.distinct()
+        val indexes = order.filterTo(linkedSetOf()) { it in byIndex }
+        reportedMorphePatches = if (isMorpheSelection()) indexes else emptySet()
         val waiting = byIndex.filterKeys { it !in indexes }.toSortedMap().values.map { step ->
             // Preparation may have speculatively activated the alphabetically first row.
             if (step.state == State.RUNNING) step.withState(State.WAITING) else step
         }
         val ordered = indexes.map { byIndex.getValue(it) } + waiting
         positions.forEachIndexed { index, position -> steps[position] = ordered[index] }
+    }
+
+    fun seedProgressFromSnapshot(event: ProgressEvent, failedPatchIndexes: Set<Int>) {
+        val current = event.stepId ?: return
+        val stepIndex = steps.indexOfFirst { it.id == current }
+        if (stepIndex == -1) return
+
+        // Only snapshot order puts settled results before the current Morphe patch.
+        // In live order an earlier patch can still be waiting for its finalizer.
+        val settledPrefix = current is StepId.ExecutePatch && current.index in reportedMorphePatches
+        val pastMorphePatches = (current == StepId.WriteAPK || current == StepId.SignAPK) && isMorpheSelection()
+        for (index in 0 until stepIndex) {
+            val step = steps[index]
+            val settledMorpheRow = when (step.id) {
+                is StepId.ExecutePatch -> settledPrefix || pastMorphePatches
+                StepId.ExecutePatches -> pastMorphePatches
+                else -> false
+            }
+            when {
+                step.state == State.WAITING ->
+                    steps[index] = step.withState(State.COMPLETED, progress = null)
+                step.state == State.RUNNING && settledMorpheRow ->
+                    steps[index] = step.withState(State.COMPLETED, message = null, progress = null)
+            }
+        }
+        reconcileFailedPatchIndexes(failedPatchIndexes)
+    }
+
+    fun reconcileFailedPatchIndexes(failedPatchIndexes: Set<Int>) {
+        steps.forEachIndexed { index, step ->
+            val patchStep = step.id as? StepId.ExecutePatch ?: return@forEachIndexed
+            when {
+                patchStep.index in failedPatchIndexes && step.state != State.FAILED -> {
+                    steps[index] = step.withState(
+                        state = State.FAILED,
+                        progress = null
+                    )
+                }
+                patchStep.index !in failedPatchIndexes && step.state == State.FAILED -> {
+                    steps[index] = step.withState(
+                        state = State.COMPLETED,
+                        message = null,
+                        progress = null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun restoreMorphePatchRows(event: ProgressEvent, stepIndex: Int) {
+        if (reportedMorphePatches.isEmpty()) return
+        // Replay seeds rows before the current patch. Any reported rows still waiting after
+        // it are awaiting finalizers, not untouched selections. The group ends after all results.
+        val state = when {
+            event.stepId is StepId.ExecutePatch -> State.RUNNING
+            event is ProgressEvent.Completed && event.stepId == StepId.ExecutePatches -> State.COMPLETED
+            else -> return
+        }
+        for (index in stepIndex + 1 until steps.size) {
+            val step = steps[index]
+            val patch = step.id as? StepId.ExecutePatch ?: continue
+            if (patch.index !in reportedMorphePatches) break
+            if (step.state == State.WAITING || (state == State.COMPLETED && step.state == State.RUNNING)) {
+                steps[index] = step.withState(state, progress = null)
+            }
+        }
     }
 
     fun processProgressEventLocked(event: ProgressEvent) {
@@ -1280,6 +1353,7 @@ internal class PatcherProgressTracker(
         }
 
         if (stepIndex != -1) {
+            restoreMorphePatchRows(event, stepIndex)
             val step = steps[stepIndex]
             val updatedStep = when (event) {
                 is ProgressEvent.Started -> {
@@ -1329,11 +1403,19 @@ internal class PatcherProgressTracker(
                         reconcileFailureState(event.error.message)
                         return
                     }
-                    step.withState(
-                        State.FAILED,
-                        message = formatFailure(event.error),
-                        progress = null
-                    )
+                    // A bridge error can wrap the group failure with a different stack trace.
+                    if (eventStepId == null && isMorpheSelection() &&
+                        (step.id is StepId.ExecutePatch ||
+                            steps.any { it.id == StepId.ExecutePatches && it.state == State.FAILED })
+                    ) {
+                        null
+                    } else {
+                        step.withState(
+                            State.FAILED,
+                            message = formatFailure(event.error),
+                            progress = null
+                        )
+                    }
                 }
             }
 
@@ -1347,6 +1429,9 @@ internal class PatcherProgressTracker(
         }
 
         if (event is ProgressEvent.Failed) {
+            if ((eventStepId == StepId.ExecutePatches || eventStepId == null) && hasPendingMorphePatches()) {
+                reconcileFailureState(event.error.message)
+            }
             if (!isDuplicateFailureWrapper) {
                 lastPatchFailure = event.error
                 lastPatchFailureStep = event.stepId?.let { it::class.java.simpleName } ?: "Unknown"
@@ -1532,6 +1617,9 @@ internal class PatcherProgressTracker(
             error.message ?: "Downloader search cancelled by user."
         } else error.stackTrace
 
+    private fun hasPendingMorphePatches() = isMorpheSelection() &&
+        steps.any { it.id is StepId.ExecutePatch && it.state == State.RUNNING }
+
     fun reconcileFailureState(failureMessage: String?) {
         stopLogProgress()
         val message = failureMessage?.takeIf { it.isNotBlank() }
@@ -1545,9 +1633,16 @@ internal class PatcherProgressTracker(
             steps.indexOfFirst { it.state == State.RUNNING }.takeIf { it != -1 }
                 ?: steps.indexOfFirst { it.state == State.WAITING }
         }
+        // Morphe can leave several finalizers pending. Only a patch's own result can fail it.
+        // Snapshot replay may already have marked the hidden group complete before its children.
+        val interruptedMorphe = hasPendingMorphePatches()
         steps.forEachIndexed { index, step ->
-            if (step.state == State.RUNNING || index == fallbackIndex) {
-                steps[index] = step.withState(State.FAILED, message = message, progress = null)
+            when {
+                interruptedMorphe && step.id is StepId.ExecutePatch && step.state == State.RUNNING ->
+                    steps[index] = step.withState(State.WAITING, message = null, progress = null)
+                step.state == State.RUNNING || index == fallbackIndex ||
+                    (interruptedMorphe && step.id == StepId.ExecutePatches && step.state != State.FAILED) ->
+                    steps[index] = step.withState(State.FAILED, message = message, progress = null)
             }
         }
         stepSubSteps.forEach { (id, details) ->

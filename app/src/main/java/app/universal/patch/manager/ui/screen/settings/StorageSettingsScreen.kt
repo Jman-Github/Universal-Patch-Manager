@@ -74,6 +74,7 @@ import app.universal.patch.manager.domain.installer.InstallerFileProvider
 import app.universal.patch.manager.domain.manager.AutoClearCacheInterval
 import app.universal.patch.manager.domain.manager.KeystoreManager
 import app.universal.patch.manager.domain.manager.PreferencesManager
+import app.universal.patch.manager.domain.manager.gitLabBundleCredentialFiles
 import app.universal.patch.manager.domain.repository.DownloadedAppRepository
 import app.universal.patch.manager.domain.repository.DownloaderPluginRepository
 import app.universal.patch.manager.domain.repository.InstalledAppRepository
@@ -1197,9 +1198,7 @@ private suspend fun loadStorageSnapshot(
             description = context.getString(R.string.storage_no_backup_files_description),
             stats = noBackupStats,
             clearTarget = StorageClearTarget.NoBackupFiles,
-            clearableBytes = context.managerStorageContext.noBackupFilesDir.clearableStorageBytes(
-                listOf(InstallerFileProvider.shareDirectory(context))
-            )
+            clearableBytes = context.noBackupFileCleanup().clearableBytes()
         ),
         StorageAreaUsage(
             targetKey = R.string.storage_downloaded_apps,
@@ -1341,10 +1340,9 @@ private suspend fun clearStorageTarget(
         }
         prefs.customBackgroundImageUri.update("")
     }
-    StorageClearTarget.NoBackupFiles -> clearStorageDirectoriesExcept(
-        directories = listOf(context.managerStorageContext.noBackupFilesDir),
-        excludedFiles = listOf(InstallerFileProvider.shareDirectory(context))
-    )
+    StorageClearTarget.NoBackupFiles -> withContext(Dispatchers.IO) {
+        context.noBackupFileCleanup().clear()
+    }
     StorageClearTarget.CustomBackgrounds -> measureClearedStorage(context.managerStorageContext.filesDir.resolve("custom_background")) {
         withContext(Dispatchers.IO) {
             context.managerStorageContext.filesDir.resolve("custom_background").deleteContentsAndReturnBytes()
@@ -1428,6 +1426,18 @@ private suspend fun clearStorageTarget(
         directories = context.managerStorageContext.getExternalFilesDirs(null).filterNotNull(),
         excludedFiles = keystoreManager.signingStorageRoots()
     )
+}
+
+private fun Context.noBackupFileCleanup() = NoBackupFileCleanup(
+    managerStorageContext.noBackupFilesDir,
+    InstallerFileProvider.shareDirectory(this)
+)
+
+internal class NoBackupFileCleanup(private val directory: File, installerShare: File) {
+    private val excludedFiles = gitLabBundleCredentialFiles(directory) + installerShare
+
+    fun clearableBytes(): Long = directory.clearableStorageBytes(excludedFiles)
+    fun clear(): Long = directory.deleteContentsExcept(excludedFiles)
 }
 
 private suspend fun clearStorageDirectories(vararg directories: File): Long =

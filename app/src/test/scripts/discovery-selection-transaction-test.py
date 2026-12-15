@@ -32,6 +32,7 @@ data class Result(val updated: Boolean)
 class Repository {
     val dao = Dao()
     val prefs = Preferences()
+    var usedMeteredConsent = false
     var success = false
     var cancel = false
     val started = CompletableDeferred<Unit>()
@@ -45,6 +46,7 @@ class Repository {
         onBundleUpdated: Any?, predicate: (RemotePatchBundle) -> Boolean, refreshMetadata: Boolean,
         selectionOverrides: Map<Int, RemotePatchBundle>, discoverySelections: Map<Int, RepositoryBundleSettings>): Result {
         check(force && showProgress && refreshMetadata && showToast)
+        usedMeteredConsent = allowUnsafeNetwork
         val candidate = selectionOverrides.getValue(1)
         check(predicate(candidate) && candidate.endpoint == "new" && discoverySelections.getValue(1).latest)
         check(dao.props!!.source == "old") { "Changed endpoint before downloading" }
@@ -55,7 +57,9 @@ class Repository {
         if (success) dao.props = dao.props!!.copy(source = candidate.endpoint)
         return Result(success)
     }
-    suspend fun change() = updateDiscoveryReleaseSelection(1, "new", RepositoryBundleSettings(true), null)
+    suspend fun change(confirmed: Boolean = false) = updateDiscoveryReleaseSelection(
+        RemotePatchBundle(1, "old"), "new", RepositoryBundleSettings(true), null, confirmed
+    )
     // PRODUCTION
 }
 fun main() = runBlocking {
@@ -66,10 +70,14 @@ fun main() = runBlocking {
         repo.started.await()
         check(repo.dao.props!!.source == "old")
         repo.finish.complete(Unit)
-        check(change.await() == success)
+        check(change.await() == success && !repo.usedMeteredConsent)
         check(repo.dao.props!!.source == if (success) "new" else "old")
         check(ExternalBundleMetadataStore.metadata == if (success) "candidate" else "old")
     }
+    val confirmed = Repository().apply { success = true; finish.complete(Unit) }
+    check(confirmed.change(true) && confirmed.usedMeteredConsent)
+    val stale = Repository().apply { dao.props = dao.props!!.copy(source = "other") }
+    check(!stale.change(true) && !stale.started.isCompleted) { "Stale consent followed a replaced source" }
     for (original in listOf<String?>("old", null)) {
         ExternalBundleMetadataStore.metadata = original
         val repo = Repository().apply { cancel = true; finish.complete(Unit) }

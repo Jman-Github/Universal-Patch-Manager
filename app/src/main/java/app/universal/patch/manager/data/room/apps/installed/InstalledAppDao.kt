@@ -8,6 +8,7 @@ import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Upsert
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.util.PatchSelection
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -54,8 +55,35 @@ interface InstalledAppDao {
     suspend fun upsertApp(installedApp: InstalledApp, appliedPatches: List<AppliedPatch>) {
         upsertApp(installedApp)
         deleteAppliedPatches(installedApp.currentPackageName)
-        insertAppliedPatches(appliedPatches)
+        if (appliedPatches.isEmpty()) return
+
+        // Missing sources stay in the payload for repair. Check foreign keys in the same transaction.
+        val liveBundleIds = getBundleUids().toHashSet()
+        insertAppliedPatches(appliedPatches.filter { it.bundle in liveBundleIds })
     }
+
+    // A repair edits source identities only. Do not recreate a removed app or replace newer edits.
+    @Transaction
+    suspend fun repairSavedSelection(
+        expectedApp: InstalledApp,
+        expectedSelection: PatchSelection,
+        payload: PatchProfilePayload,
+        selection: PatchSelection,
+    ): Boolean {
+        val key = expectedApp.currentPackageName
+        if (expectedApp.installType != InstallType.SAVED || get(key) != expectedApp) return false
+        if (getPatchesSelection(key).mapValues { it.value.toSet() } != expectedSelection) return false
+        if (!getBundleUids().containsAll(selection.keys)) return false
+
+        val patches = selection.flatMap { (uid, names) -> names.map { AppliedPatch(key, uid, it) } }
+        updateSelectionPayload(key, payload)
+        deleteAppliedPatches(key)
+        if (patches.isNotEmpty()) insertAppliedPatches(patches)
+        return true
+    }
+
+    @Query("SELECT uid FROM patch_bundles")
+    suspend fun getBundleUids(): List<Int>
 
     @Upsert
     suspend fun upsertApp(installedApp: InstalledApp)

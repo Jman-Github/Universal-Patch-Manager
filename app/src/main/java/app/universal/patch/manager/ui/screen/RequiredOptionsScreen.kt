@@ -146,7 +146,7 @@ fun RequiredOptionsScreen(
                         state = patchLazyListStates[index]
                     ) {
                         items(patches, key = { it.name }) {
-                            ListHeader(it.name)
+                            ListHeader(it.displayName)
 
                             val values = vm.getOptions(bundle.uid, it)
                             it.options?.forEach { option ->

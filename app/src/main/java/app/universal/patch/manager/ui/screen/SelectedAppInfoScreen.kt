@@ -360,13 +360,15 @@ fun SelectedAppInfoScreen(
                     val scoped = vm.awaitPatchConfiguration()
                     val selection = vm.getPatches(scoped.bundles, scoped.allowIncompatible)
                     if (selection.values.none { it.isNotEmpty() }) {
-                        context.toast(context.getString(R.string.no_patches_selected))
+                        val message = if (vm.needsMatchingBuild(scoped.bundles)) R.string.patch_selection_needs_matching_build
+                            else R.string.no_patches_selected
+                        context.toast(context.getString(message))
                         return@launch
                     }
                     val mixedBundles = patchBundleRepository.selectionHasMixedBundleTypes(selection)
                     val mixedRevancedVersions = !mixedBundles &&
                         patchBundleRepository.selectionHasMixedRevancedPatcherVersions(selection)
-                    val options = vm.awaitOptions()
+                    val options = vm.getOptionsFiltered(scoped.bundles)
                     if (!vm.isCurrentPatchConfiguration(scoped) ||
                         selection != vm.getPatches(scoped.bundles, scoped.allowIncompatible)
                     ) continue
@@ -414,16 +416,20 @@ fun SelectedAppInfoScreen(
     val scrollBehavior = rememberAppBarScrollBehavior()
 
     LaunchedEffect(profileLaunchState, vm.selectedApp) {
-        val launchState = profileLaunchState ?: return@LaunchedEffect
+        if (profileLaunchState == null) return@LaunchedEffect
         if (!vm.shouldAutoLaunchProfile()) return@LaunchedEffect
         val appSource = vm.selectedApp
         if (appSource is SelectedApp.Search) return@LaunchedEffect
         val autoPatch = vm.shouldAutoPatchProfile()
-        vm.markProfileAutoLaunchConsumed()
         if (autoPatch) {
+            vm.markProfileAutoLaunchConsumed()
             launchPatchFlow()
         } else {
-            onPatchSelectorClick(resolveNavigationVersion(appSource), launchState.selection, launchState.options)
+            // A profile may have been restored before an APK was chosen. Use its now-scoped IDs and options.
+            val scoped = vm.awaitPatchConfiguration()
+            vm.markProfileAutoLaunchConsumed()
+            onPatchSelectorClick(resolveNavigationVersion(scoped.app),
+                vm.getCustomPatches(scoped.bundles, scoped.allowIncompatible), vm.getOptionsFiltered(scoped.bundles))
         }
     }
 
@@ -552,14 +558,11 @@ fun SelectedAppInfoScreen(
                         enabled = !bundlesLoading,
                         onClick = {
                             composableScope.launch {
-                                val optionsSnapshot = vm.awaitOptions()
+                                val scoped = vm.awaitPatchConfiguration()
                                 onPatchSelectorClick(
-                                    resolveNavigationVersion(vm.selectedApp),
-                                    vm.getCustomPatches(
-                                        bundles,
-                                        allowIncompatiblePatches
-                                    ),
-                                    optionsSnapshot
+                                    resolveNavigationVersion(scoped.app),
+                                    vm.getCustomPatches(scoped.bundles, scoped.allowIncompatible),
+                                    vm.getOptionsFiltered(scoped.bundles)
                                 )
                             }
                         }

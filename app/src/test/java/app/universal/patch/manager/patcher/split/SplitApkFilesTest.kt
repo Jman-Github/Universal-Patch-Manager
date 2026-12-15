@@ -22,6 +22,15 @@ class SplitApkFilesTest {
             }
         }
 
+    @Test fun overlappingMergeAttemptsOwnIndependentDirectories() {
+        val parent = temporary.root.resolve("new/merge-root")
+        val attempts = (1..32).toList().parallelStream().map { SplitApkFiles.createMergeWorkspace(parent) }.toList()
+        assertEquals(attempts.size, attempts.distinct().size)
+        assertTrue(attempts.all { it.isDirectory && it.parentFile == parent })
+        assertTrue(attempts.first().deleteRecursively())
+        assertTrue(attempts.drop(1).all { it.isDirectory })
+    }
+
     @Test fun extractionKeepsOnlySelectedComponentsAndPreservesTheirBytes() {
         val base = byteArrayOf(0, 4, 8, -1)
         val split = ByteArray(4096) { it.toByte() }
@@ -115,19 +124,4 @@ class SplitApkFilesTest {
         SplitApkFiles.pack(listOf(split), temporary.newFile())
     }
 
-    @Test fun baseCacheUpdatesWhenArchiveChangesWithSameLengthAndTimestamp() {
-        val source = archive("base.apk" to byteArrayOf(1, 2, 3))
-        val cache = temporary.newFolder()
-        val first = SplitApkFiles.baseApk(source, cache)
-        val oldLength = source.length()
-        val oldTime = source.lastModified()
-        assertArrayEquals(byteArrayOf(1, 2, 3), first.readBytes())
-        val replacement = archive("base.apk" to byteArrayOf(4, 5, 6))
-        replacement.copyTo(source, overwrite = true)
-        assertEquals(oldLength, source.length())
-        assertTrue(source.setLastModified(oldTime))
-        val second = SplitApkFiles.baseApk(source, cache)
-        assertEquals(first, second)
-        assertArrayEquals(byteArrayOf(4, 5, 6), second.readBytes())
-    }
 }

@@ -167,6 +167,25 @@ class AppDatabaseMigrationTest {
         }
     }
 
+    @Test
+    fun migrate22To23PreservesExplicitSelectionsWithoutAssumingABuild() {
+        val name = "picker-builds-migration-22"
+        migrationHelper.createDatabase(name, 22).apply {
+            execSQL("INSERT INTO patch_bundles (uid, name, source, auto_update, search_update, enabled, sort_order) " +
+                "VALUES (1, 'bundle', 'local', 0, 0, 1, 1)")
+            execSQL("INSERT INTO patch_selections (uid, patch_bundle, package_name) VALUES (2, 1, 'test.app')")
+            execSQL("INSERT INTO selected_patches (selection, patch_name) VALUES (2, 'MOBILE')")
+            close()
+        }
+        migrationHelper.runMigrationsAndValidate(name, 23, true, MIGRATION_22_23).use { db ->
+            db.query("SELECT patch_name, edited_builds FROM patch_selections JOIN selected_patches ON uid = selection").use {
+                assertTrue(it.moveToFirst())
+                assertEquals("MOBILE", it.getString(0))
+                assertEquals("[]", it.getString(1))
+            }
+        }
+    }
+
     private fun SupportSQLiteDatabase.lsposedModuleColumns(): List<String> =
         query("PRAGMA table_info(`lsposed_modules`)").use { cursor ->
             val nameIndex = cursor.getColumnIndexOrThrow("name")

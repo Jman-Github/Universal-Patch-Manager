@@ -1,9 +1,11 @@
 package app.universal.patch.manager.domain.bundles
 
+import app.universal.patch.manager.domain.manager.GitLabCredentialReadException
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.network.api.ExternalBundlesApi
 import app.universal.patch.manager.network.api.ExternalBundlesEndpoints
 import app.universal.patch.manager.network.api.UpmAPI
+import app.universal.patch.manager.network.api.scanRepositoryReleasePages
 import app.universal.patch.manager.network.dto.ExternalBundleSnapshot
 import app.universal.patch.manager.network.dto.GitHubAsset
 import app.universal.patch.manager.network.dto.GitHubRelease
@@ -11,7 +13,12 @@ import app.universal.patch.manager.network.dto.GitLabRelease
 import app.universal.patch.manager.network.dto.GitLabReleaseLink
 import app.universal.patch.manager.network.dto.ReVancedAsset
 import app.universal.patch.manager.network.dto.parseReleaseTimestamp
+import app.universal.patch.manager.network.service.BundleHttp
 import app.universal.patch.manager.network.service.HttpService
+import app.universal.patch.manager.network.service.bundleEndpointForExport
+import app.universal.patch.manager.network.service.durableManifestParameter
+import app.universal.patch.manager.network.service.gitLabApiUrl
+import app.universal.patch.manager.network.service.sameOrigin
 import app.universal.patch.manager.network.utils.APIResponse
 import app.universal.patch.manager.network.utils.getOrNull
 import app.universal.patch.manager.network.utils.getOrThrow
@@ -35,7 +42,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.datetime.Clock
 import kotlinx.datetime.Instant
@@ -54,7 +60,101 @@ import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.jar.JarFile
 import java.util.zip.ZipInputStream
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Protocol
+
+private fun gitLabAssetKey(kind: String, value: String): String = kind + ":" +
+    java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+
+private fun List<String>.isGitLabRawFile() = size == 8 && take(3) == listOf("api", "v4", "projects") &&
+    subList(4, 6) == listOf("repository", "files") && last() == "raw"
+
+internal fun List<String>.gitLabWebRawProject(): List<String>? {
+    val dash = indexOf("-")
+    if (dash < 2 || size < dash + 4 || this[dash + 1] != "raw" || any { it.isBlank() }) return null
+    return take(dash)
+}
+
+// A project API index can use GitLab credentials without supporting release discovery.
+// Use the routed project ID for pins, including web paths encoded differently from the asset.
+internal fun bundleManifestSource(
+    endpoint: String,
+    repository: RepositoryReleaseSource? = null
+): RepositoryReleaseSource? {
+    val authority = runCatching { java.net.URI(endpoint).rawAuthority }.getOrNull()
+    if (authority != null) {
+        val origin = "https://$authority"
+        val api = gitLabApiUrl(endpoint, origin)?.toHttpUrlOrNull()
+        if (api != null) return RepositoryReleaseSource.GitLab(api.pathSegments[3], origin)
+    }
+    return repository ?: RepositoryReleaseSourceParser.parse(endpoint)
+}
+
+// Older two-part roots can lack a GitLab asset key. Use the same evidence for saved notes and backups.
+internal fun RepositoryReleaseSource?.gitLabProjectForPin(
+    pin: ReVancedAsset?,
+    history: List<PatchBundleChangelogEntry> = emptyList()
+): RepositoryReleaseSource.GitLab? = when (this) {
+    is RepositoryReleaseSource.GitLab -> this
+    is RepositoryReleaseSource.Forgejo -> {
+        val gitLab = asGitLab()
+        fun isRelease(page: String?): Boolean {
+            if (page == null || gitLab == null) return false
+            val uri = runCatching { java.net.URI(page) }.getOrNull() ?: return false
+            if (uri.host == null || uri.rawUserInfo != null) return false
+            val url = page.toHttpUrlOrNull() ?: return false
+            val expected = origin.toHttpUrlOrNull() ?: return false
+            if (!url.isHttps || !url.sameOrigin(expected)) return false
+            val prefix = gitLab.repositoryPath.split('/') + listOf("-", "releases")
+            return url.pathSegments.take(prefix.size) == prefix && url.pathSegments.size > prefix.size
+        }
+        gitLab.takeIf { pin?.gitLabAssetKey != null || isRelease(pin?.pageUrl) || history.any { isRelease(it.pageUrl) } }
+    }
+    else -> null
+}
+
+internal fun RepositoryReleaseSource.GitLab.isDurableFileUrl(raw: String): Boolean {
+    val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: return false
+    if (uri.host == null || uri.rawUserInfo != null || uri.rawFragment != null) return false
+    val url = raw.toHttpUrlOrNull() ?: return false
+    val expected = origin.toHttpUrlOrNull() ?: return false
+    if (!url.isHttps || !url.sameOrigin(expected)) return false
+    url.pathSegments.gitLabWebRawProject()?.let { project ->
+        return project == repositoryPath.split('/') && url.queryParameterNames.all(url::durableManifestParameter)
+    }
+    if (!url.pathSegments.isGitLabRawFile() || url.pathSegments[3] != repositoryPath) return false
+    return url.queryParameterNames.all(url::durableManifestParameter)
+}
+
+private val temporaryDownloadParameters = setOf(
+    "signature", "sig", "expires", "token", "access_token", "private_token", "job_token",
+    "policy", "key-pair-id", "awsaccesskeyid", "googleaccessid",
+    "x-amz-algorithm", "x-amz-credential", "x-amz-date", "x-amz-expires", "x-amz-security-token",
+    "x-amz-signature", "x-amz-signedheaders", "x-goog-algorithm", "x-goog-credential", "x-goog-date",
+    "x-goog-expires", "x-goog-signature", "x-goog-signedheaders"
+)
+
+// Older pins and Reseam indexes have no release link name. Never guess from the tag alone.
+internal fun gitLabUrlKey(url: String): String {
+    val parsed = url.toHttpUrlOrNull() ?: return gitLabAssetKey("url", url.substringBefore('?').substringBefore('#'))
+    val unsigned = parsed.newBuilder().username("").password("").query(null).fragment(null)
+    // Keep the historical order of GitLab file selectors so existing keys still match.
+    val fileSelectors = when {
+        parsed.pathSegments.isGitLabRawFile() -> listOf("ref", "lfs")
+        parsed.pathSegments.gitLabWebRawProject() != null -> listOf("ref_type")
+        else -> emptyList()
+    }
+    // Storage links can select different files at one path. Hash unknown selectors too,
+    // keeping duplicate values in order without putting any of them in the backup.
+    val otherSelectors = parsed.queryParameterNames.filterNot { name ->
+        name in fileSelectors || name.lowercase() in temporaryDownloadParameters ||
+            (name == "download" && parsed.durableManifestParameter(name))
+    }.sorted()
+    for (name in fileSelectors + otherSelectors) {
+        parsed.queryParameterValues(name).forEach { unsigned.addQueryParameter(name, it) }
+    }
+    return gitLabAssetKey("url", unsigned.build().toString())
+}
 
 data class PatchBundleDownloadResult(
     val versionSignature: String,
@@ -85,9 +185,10 @@ sealed class RemotePatchBundle(
     enabled: Boolean,
 ) : PatchBundleSource(name, uid, displayName, createdAt, updatedAt, error, directory, enabled), KoinComponent {
     protected val http: HttpService by inject()
+    internal val bundleHttp: BundleHttp by inject()
     open val supportsHistoricalChangelog: Boolean = false
 
-    protected abstract suspend fun getLatestInfo(): ReVancedAsset
+    protected abstract suspend fun getLatestInfo(generation: String?): ReVancedAsset
     abstract fun copy(
         error: Throwable? = this.error,
         name: String = this.name,
@@ -120,20 +221,29 @@ sealed class RemotePatchBundle(
     )
 
     // PR #35: https://github.com/Jman-Github/Universal-Patch-Manager/pull/35
-    protected open suspend fun download(info: ReVancedAsset, onProgress: PatchBundleDownloadProgress? = null) =
+    protected open suspend fun download(
+        info: ReVancedAsset,
+        onProgress: PatchBundleDownloadProgress?,
+        beforeDownload: suspend () -> Unit,
+        generation: String?,
+    ): PatchBundleDownloadResult =
         withContext(Dispatchers.IO) {
             val tempFile = stagingFile()
             try {
                 tempFile.parentFile?.mkdirs()
                 runCatching { tempFile.setWritable(true, true) }
                 runCatching { tempFile.delete() }
-                http.downloadToFile(
-                    saveLocation = tempFile,
-                    builder = { url(info.downloadUrl) },
-                    onProgress = onProgress
-                )
+                // A saved GitLab pin can outlive its credential and bypass the manifest request.
+                val guardedPin = isVersionPinned && (info.gitLabAssetKey != null ||
+                    bundleManifestSource(endpoint) is RepositoryReleaseSource.GitLab ||
+                    info.pageUrl?.contains("/-/releases/") == true)
+                bundleHttp.download(info.downloadUrl, tempFile, onProgress, privateSource = generation != null || guardedPin) {
+                    beforeDownload()
+                    checkReleaseCredential(generation)
+                }
                 validateDownloadedPatchBundle(tempFile, info.downloadUrl)
-                publishBundle(tempFile)
+                checkReleaseCredential(generation)
+                publishBundle(tempFile, (this@RemotePatchBundle as? JsonPatchBundle)?.gitLabReleaseRecord(info))
             } catch (t: Throwable) {
                 runCatching { tempFile.setWritable(true, true) }
                 runCatching { tempFile.delete() }
@@ -152,15 +262,24 @@ sealed class RemotePatchBundle(
     /**
      * Downloads the latest version regardless if there is a new update available.
      */
-    open suspend fun downloadLatest(onProgress: PatchBundleDownloadProgress? = null): PatchBundleDownloadResult =
-        download(fetchLatestReleaseInfo(), onProgress)
+    open suspend fun downloadLatest(
+        onProgress: PatchBundleDownloadProgress? = null,
+        beforeDownload: suspend () -> Unit = {},
+    ): PatchBundleDownloadResult {
+        val generation = releaseCredentialGeneration()
+        val info = fetchLatestReleaseInfo()
+        return download(info, onProgress, beforeDownload, generation)
+    }
 
-    open suspend fun update(onProgress: PatchBundleDownloadProgress? = null): PatchBundleDownloadResult? =
-        withContext(Dispatchers.IO) {
-            val info = fetchLatestReleaseInfo()
-            if (!isUpdateAvailable(info)) return@withContext null
-            download(info, onProgress)
-        }
+    open suspend fun update(
+        onProgress: PatchBundleDownloadProgress? = null,
+        beforeDownload: suspend () -> Unit = {},
+    ): PatchBundleDownloadResult? = withContext(Dispatchers.IO) {
+        val generation = releaseCredentialGeneration()
+        val info = fetchLatestReleaseInfo()
+        if (!isUpdateAvailable(info)) return@withContext null
+        download(info, onProgress, beforeDownload, generation)
+    }
 
     val isVersionPinned: Boolean get() = this is JsonPatchBundle && useSpecificVersion
     val updatesAutomatically: Boolean get() = autoUpdate && !isVersionPinned
@@ -181,26 +300,82 @@ sealed class RemotePatchBundle(
             pinnedVersion = isVersionPinned && !forNotification,
         )
 
-    suspend fun fetchLatestReleaseInfo(refresh: Boolean = false): ReVancedAsset {
-        if (refresh) return refreshLatestReleaseInfo()
-        val key = "$uid|${latestInfoCacheIdentity()}"
-        val now = System.currentTimeMillis()
-        val cached = changelogCacheMutex.withLock {
-            changelogCache[key]?.takeIf { now - it.timestamp <= CHANGELOG_CACHE_TTL }
-        }
-        if (cached != null) return cached.asset
+    internal open suspend fun releaseCredentialGeneration(): String? = null
 
-        return refreshLatestReleaseInfo()
+    protected suspend fun checkReleaseCredential(generation: String?) {
+        if (generation != releaseCredentialGeneration()) throw IOException("GitLab credentials changed. Retry the request.")
     }
 
-    suspend fun fetchLatestChangelog(): PatchBundleChangelogResult {
-        val asset = fetchLatestReleaseInfo()
+    suspend fun fetchLatestReleaseInfo(refresh: Boolean = false): ReVancedAsset {
+        val key = "$uid|${latestInfoCacheIdentity()}"
+        val generation = releaseCredentialGeneration()
+        val now = System.currentTimeMillis()
+        if (!refresh) {
+            val cached = changelogCacheMutex.withLock {
+                changelogCache[key]?.takeIf { it.generation == generation && now - it.timestamp <= CHANGELOG_CACHE_TTL }
+            }
+            if (cached != null) {
+                checkReleaseCredential(generation)
+                return cached.asset
+            }
+        }
+        val asset = getLatestInfo(generation)
+        // A request can outlive either token rotation or removal. Never publish its result under a new account.
+        checkReleaseCredential(generation)
+        changelogCacheMutex.withLock {
+            changelogCache[key] = CachedChangelog(asset, now, generation)
+        }
+        return asset
+    }
+
+    protected fun isGitLabChangelog(asset: ReVancedAsset) =
+        this is JsonPatchBundle && bundleManifestSource(endpoint).gitLabProjectForPin(asset) != null
+
+    protected fun allowsUpstreamNotes(asset: ReVancedAsset) =
+        asset.gitLabNotesGeneration == "" && endpoint == endpoint.bundleEndpointForExport()
+
+    // UpmAPI can use the user's GitHub token. Never use it for a GitLab source or mark its private replies public.
+    protected fun publicGitHubRepository(asset: ReVancedAsset): String? {
+        if (!allowsUpstreamNotes(asset)) return null
+        val page = checkedGitHubReleasePage(asset.pageUrl, asset.version)
+        val download = asset.downloadUrl.takeIf { link ->
+            val uri = runCatching { java.net.URI(link) }.getOrNull() ?: return@takeIf false
+            uri.scheme == "https" && uri.port in setOf(-1, 443) && uri.rawUserInfo == null &&
+                uri.rawQuery == null && uri.rawFragment == null
+        }
+        return inferGitHubRepoUrl(page, download)
+    }
+
+    protected fun gitHubReleasesUrl(repository: String) =
+        "https://api.github.com/repos/${repository.removePrefix("https://github.com/")}/releases"
+
+    suspend fun fetchLatestChangelog(forAvailableUpdate: Boolean = false): PatchBundleChangelogResult {
+        // A backup can keep anonymous notes even after its temporary download link expires.
+        // Reading them must not renew the link or cache a redacted asset for installation.
+        if (!forAvailableUpdate && this is JsonPatchBundle && useSpecificVersion) {
+            val pin = selectedVersion
+            if (pin != null && pin.downloadUrl.isBlank() && pin.gitLabAssetKey != null &&
+                pin.gitLabNotesGeneration == "" && pin.description.isNotBlank()
+            ) return PatchBundleChangelogResult(pin)
+        }
+        // Update discovery ignores an install pin. Show the notes for the release being
+        // advertised; an empty version pin must not prevent reading a channel's notes.
+        val asset = if (forAvailableUpdate || (this is JsonPatchBundle && useSpecificVersion && selectedVersion == null)) {
+            fetchAvailableUpdateInfo()
+        } else fetchLatestReleaseInfo()
         val fallback = PatchBundleChangelogResult(asset)
         if (this is GitHubPullRequestBundle) return fallback
-        val repoUrl = inferGitHubRepoUrl(asset.pageUrl, asset.downloadUrl, endpoint) ?: return fallback
-        val releaseApi: UpmAPI by inject()
         val release = try {
-            releaseApi.getRepositoryReleaseByTag(repoUrl, asset.version).getOrNull()
+            if (isGitLabChangelog(asset)) {
+                val repo = publicGitHubRepository(asset) ?: return fallback
+                val tag = URLEncoder.encode(asset.version, StandardCharsets.UTF_8.name()).replace("+", "%20")
+                http.request<GitHubRelease> { url("${gitHubReleasesUrl(repo)}/tags/$tag") }
+                    .getOrNull()?.takeIf { it.tagName == asset.version && !it.draft }
+            } else {
+                val repo = inferGitHubRepoUrl(asset.pageUrl, asset.downloadUrl, endpoint) ?: return fallback
+                val releaseApi: UpmAPI by inject()
+                releaseApi.getRepositoryReleaseByTag(repo, asset.version).getOrNull()
+            }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -210,29 +385,24 @@ sealed class RemotePatchBundle(
         return PatchBundleChangelogResult(asset.copy(description = body), hasReleaseBody = true)
     }
 
-    protected suspend fun refreshLatestReleaseInfo(): ReVancedAsset {
-        val key = "$uid|${latestInfoCacheIdentity()}"
-        val now = System.currentTimeMillis()
-        val asset = getLatestInfo()
-        changelogCacheMutex.withLock {
-            changelogCache[key] = CachedChangelog(asset, now)
-        }
-        return asset
-    }
-
     suspend fun fetchHistoricalChangelogEntries(
         limit: Int = DEFAULT_CHANGELOG_HISTORY_LIMIT
     ): List<PatchBundleChangelogEntry> {
+        val generation = releaseCredentialGeneration()
         val key = "$uid|$limit|${historicalInfoCacheIdentity()}"
         val now = System.currentTimeMillis()
         val cached = changelogHistoryCacheMutex.withLock {
-            changelogHistoryCache[key]?.takeIf { now - it.timestamp <= CHANGELOG_CACHE_TTL }
+            changelogHistoryCache[key]?.takeIf { it.generation == generation && now - it.timestamp <= CHANGELOG_CACHE_TTL }
         }
-        if (cached != null) return cached.entries
+        if (cached != null) {
+            checkReleaseCredential(generation)
+            return cached.entries
+        }
 
         val entries = getHistoricalChangelogEntries(limit)
+        checkReleaseCredential(generation)
         changelogHistoryCacheMutex.withLock {
-            changelogHistoryCache[key] = CachedChangelogHistory(entries, now)
+            changelogHistoryCache[key] = CachedChangelogHistory(entries, now, generation)
         }
         return entries
     }
@@ -244,7 +414,10 @@ sealed class RemotePatchBundle(
     protected open suspend fun getHistoricalChangelogEntries(limit: Int): List<PatchBundleChangelogEntry> =
         emptyList()
 
-    suspend fun changelogHistoryIdentity(): String = historicalInfoCacheIdentity()
+    suspend fun changelogHistoryIdentity(): String {
+        val identity = historicalInfoCacheIdentity()
+        return releaseCredentialGeneration()?.let { "$identity|credential=$it" } ?: identity
+    }
 
     protected suspend fun fetchGitHubChangelogHistory(
         limit: Int,
@@ -394,9 +567,11 @@ class JsonPatchBundle(
             else -> RepositoryBundleReleaseChannel.RELEASE
         }
 
-    override suspend fun update(onProgress: PatchBundleDownloadProgress?): PatchBundleDownloadResult? {
+    override suspend fun update(
+        onProgress: PatchBundleDownloadProgress?, beforeDownload: suspend () -> Unit,
+    ): PatchBundleDownloadResult? {
         if (useSpecificVersion && selectedVersion == null) return null
-        return super.update(onProgress)
+        return super.update(onProgress, beforeDownload)
     }
 
     override suspend fun fetchAvailableUpdateInfo(refresh: Boolean): ReVancedAsset =
@@ -407,20 +582,63 @@ class JsonPatchBundle(
             fetchLatestReleaseInfo(refresh)
         }
 
-    override suspend fun getLatestInfo() = withContext(Dispatchers.IO) {
+    // A restored pin can name the exported manifest while this installation retains its signed URL.
+    private fun ReVancedAsset.isManifestPin() = pageUrl == endpoint || pageUrl == endpoint.bundleEndpointForExport()
+
+    private fun ReVancedAsset.hasGitLabNotes() =
+        gitLabAssetKey != null || bundleManifestSource(endpoint).gitLabProjectForPin(this) != null
+
+    private fun ReVancedAsset.withNotesOrigin(generation: String?) =
+        if (hasGitLabNotes()) copy(gitLabNotesGeneration = generation) else this
+
+    // Anonymous notes stay public. A missing origin is not proof of anonymous access.
+    private fun ReVancedAsset.forCredential(generation: String?) = when {
+        gitLabNotesGeneration == "" || gitLabNotesGeneration == generation.orEmpty() -> this
+        hasGitLabNotes() -> copy(description = "", gitLabNotesGeneration = null)
+        else -> this
+    }
+
+    override suspend fun getLatestInfo(generation: String?) = withContext(Dispatchers.IO) {
         if (useSpecificVersion) {
-            return@withContext selectedVersion
-                ?: error("Select a patch bundle version before updating.")
+            val pin = selectedVersion?.forCredential(generation) ?: error("Select a patch bundle version before updating.")
+            if (pin.downloadUrl.isNotBlank()) {
+                if (pin.isManifestPin() && pin.reseamPublicKey != null) {
+                    return@withContext acceptReseamRelease(ReseamBundleIndex.Release(pin, pin.reseamPublicKey), generation)
+                }
+                return@withContext pin
+            }
+            return@withContext resolveGitLabPin(pin, generation)
+                ?: error("The pinned GitLab asset is unavailable.")
         }
-        val releaseSource = repositoryReleaseSource()
-        val repositoryUrl = when (releaseSource) {
-            is RepositoryReleaseSource.Forgejo -> releaseSource.repositoryUrl
-            is RepositoryReleaseSource.GitLab -> "${releaseSource.origin}/${releaseSource.repositoryPath}"
-            else -> null
+        latestUnpinnedRelease(generation)
+    }
+
+    // A failed credential read says nothing about whether the index exists. Only an
+    // unavailable document can fall back to repository release discovery.
+    private suspend fun manifestForDiscovery() = try {
+        Result.success(bundleHttp.requestManifest(endpoint))
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (error: GitLabCredentialReadException) {
+        throw error
+    } catch (error: Exception) {
+        Result.failure(error)
+    }
+
+    private suspend fun latestUnpinnedRelease(generation: String?): ReVancedAsset {
+        val releaseSource = configuredReleaseSource()
+        val root = endpoint.trimEnd('/')
+        val isRepositoryRoot = when (releaseSource) {
+            is RepositoryReleaseSource.Forgejo -> releaseSource.isRepositoryRoot()
+            is RepositoryReleaseSource.GitLab -> root.startsWith("${releaseSource.origin}/") &&
+                root.toHttpUrlOrNull()?.let { url ->
+                    url.query == null && url.fragment == null && url.pathSegments == releaseSource.repositoryPath.split('/')
+                } == true
+            else -> false
         }
-        if (repositoryUrl != null && endpoint.trimEnd('/') == repositoryUrl) {
-            return@withContext requestLatestRepositoryRelease(
-                requireNotNull(releaseSource), preferredExtension = null,
+        if (isRepositoryRoot) {
+            return requestLatestRepositoryRelease(
+                requireNotNull(releaseSource), preferredExtension = repositoryBundleExtension(),
                 prerelease = when (releaseChannel) {
                     RepositoryBundleReleaseChannel.RELEASE -> false
                     RepositoryBundleReleaseChannel.PRERELEASE -> true
@@ -428,13 +646,7 @@ class JsonPatchBundle(
                 }
             ) ?: throw NoSuchElementException("No compatible repository release asset found")
         }
-        val document = try {
-            Result.success(http.request<JsonObject> { url(endpoint) }.getOrThrow())
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            Result.failure(error)
-        }
+        val document = manifestForDiscovery()
         val prerelease = when (releaseChannel) {
             RepositoryBundleReleaseChannel.RELEASE -> false
             RepositoryBundleReleaseChannel.PRERELEASE -> true
@@ -442,26 +654,36 @@ class JsonPatchBundle(
         }
         // A Reseam index owns release selection and signer trust even when hosted on GitHub.
         // Parse and validate it outside the legacy repository fallback so errors cannot bypass it.
-        val reseam = document.getOrNull()?.let { ReseamBundleIndex.parse(it, endpoint, prerelease) }
-        if (reseam != null) return@withContext acceptReseamRelease(reseam)
+        document.getOrNull()?.let { manifest ->
+            val reseam = manifest.decode { ReseamBundleIndex.parse(it, endpoint, prerelease) }
+            if (reseam != null) return acceptReseamRelease(reseam, generation).withNotesOrigin(manifest.notesGeneration)
+        }
 
-        suspend fun requestManifest(): ReVancedAsset =
-            http.json.decodeFromJsonElement(document.getOrThrow())
+        fun requestManifest(): ReVancedAsset {
+            val manifest = document.getOrThrow()
+            val asset = manifest.decode { http.json.decodeFromJsonElement<ReVancedAsset>(it) }
+                .withNotesOrigin(manifest.notesGeneration)
+            val project = bundleManifestSource(endpoint, releaseSource) as? RepositoryReleaseSource.GitLab ?: return asset
+            // History and backups reuse the page, but only the download needs a signed URL.
+            val page = project.checkedReleasePage(asset.pageUrl, asset.version)
+                ?: if (allowsUpstreamNotes(asset)) checkedGitHubReleasePage(asset.pageUrl, asset.version) else null
+            return asset.copy(pageUrl = page)
+        }
 
         if (!supportsPrereleases || releaseSource == null ||
             (releaseSource is RepositoryReleaseSource.GitLab &&
-                releaseSource.origin == "https://gitlab.com" &&
+                (releaseSource.origin == "https://gitlab.com" || endpoint.startsWith("${releaseSource.origin}/api/v4/projects/")) &&
                 releaseChannel == RepositoryBundleReleaseChannel.RELEASE)
         ) {
-            return@withContext requestManifest()
+            return requestManifest()
         }
 
-        resolveRepositoryBundleRelease(
+        return resolveRepositoryBundleRelease(
             requestManifest = { requestManifest() },
             requestRelease = { manifest ->
                 requestLatestRepositoryRelease(
                     source = releaseSource,
-                    preferredExtension = manifest?.downloadUrl?.patchBundleExtension(),
+                    preferredExtension = repositoryBundleExtension(manifest),
                     prerelease = prerelease,
                 )
             },
@@ -472,24 +694,45 @@ class JsonPatchBundle(
 
     override suspend fun getHistoricalChangelogEntries(limit: Int) = withContext(Dispatchers.IO) {
         val latest = runCatching { fetchLatestReleaseInfo() }.getOrNull()
-        fetchGitHubChangelogHistory(
-            limit,
-            when (releaseChannel) {
-                RepositoryBundleReleaseChannel.RELEASE -> false
-                RepositoryBundleReleaseChannel.PRERELEASE -> true
-                RepositoryBundleReleaseChannel.LATEST -> null
-            },
-            latest?.pageUrl,
-            latest?.downloadUrl,
-            endpoint
-        )
+        val prerelease = when (releaseChannel) {
+            RepositoryBundleReleaseChannel.RELEASE -> false
+            RepositoryBundleReleaseChannel.PRERELEASE -> true
+            RepositoryBundleReleaseChannel.LATEST -> null
+        }
+        if (latest == null || !isGitLabChangelog(latest)) {
+            return@withContext fetchGitHubChangelogHistory(limit, prerelease, latest?.pageUrl, latest?.downloadUrl, endpoint)
+        }
+        val repo = publicGitHubRepository(latest) ?: return@withContext emptyList()
+        val target = limit.coerceAtLeast(1)
+        val size = target.coerceIn(20, 100)
+        val history = mutableListOf<PatchBundleChangelogEntry>()
+        scanRepositoryReleasePages(size, prerelease, null, fetch = { page ->
+            http.request<List<GitHubRelease>> { url("${gitHubReleasesUrl(repo)}?per_page=$size&page=$page") }
+        }) { releases ->
+            releases.take(target - history.size).mapTo(history) {
+                it.toChangelogEntry(repo).copy(gitLabNotesPublic = true)
+            }
+            Unit.takeIf { history.size == target }
+        }.getOrThrow()
+        history.toList()
     }
 
     val releaseSelectionKey: String
         get() = "$endpoint|channel=${releaseChannel.name}|pin=$useSpecificVersion|" +
-            "${selectedVersion?.version}|${selectedVersion?.downloadUrl}"
+            "${selectedVersion?.version}|${selectedVersion?.downloadUrl}|${selectedVersion?.gitLabAssetKey}|" +
+            "${selectedVersion?.reseamPublicKey}"
 
-    override suspend fun latestInfoCacheIdentity(): String = releaseSelectionKey
+    override suspend fun releaseCredentialGeneration(): String? = when (val source = bundleManifestSource(endpoint)) {
+        is RepositoryReleaseSource.GitLab -> bundleHttp.credentialGeneration(source.origin)
+        is RepositoryReleaseSource.Forgejo ->
+            if (source.isRepositoryRoot()) bundleHttp.credentialGeneration(source.origin) else null
+        else -> null
+    }
+
+    override suspend fun latestInfoCacheIdentity(): String = withContext(Dispatchers.IO) {
+        val key = if (replacingRepository) "$releaseSelectionKey|replacement" else releaseSelectionKey
+        if (useSpecificVersion) "$key|notes=${selectedVersion?.gitLabNotesGeneration}" else key
+    }
 
     override suspend fun historicalInfoCacheIdentity(): String =
         "$endpoint|history|channel=${releaseChannel.name}"
@@ -548,48 +791,80 @@ class JsonPatchBundle(
     val repositorySettings: RepositoryBundleSettings
         get() = RepositoryBundleSettings(usePrereleases, useLatest, useSpecificVersion, selectedVersion)
 
+    // An endpoint edit keeps the installed archive until publication, even across a failed download
+    // and reload. Remember its original repository, not a chain of failed replacement URLs.
+    internal fun rememberInstalledRepository(previousEndpoint: String) {
+        if (installedRepositoryKey.exists() || directory.resolve("reseam-signer").exists() ||
+            !ReseamBundleFormat.isBundle(patchesFile)) return
+        val previous = repositoryKey(previousEndpoint)
+        if (!previous.contentEquals(repositoryKey(endpoint))) installedRepositoryKey.writeBytes(previous)
+    }
+
+    private fun repositoryKey(url: String): ByteArray {
+        val repository = when (val source = RepositoryReleaseSourceParser.parse(url)) {
+            is RepositoryReleaseSource.GitHub -> source.repositoryUrl
+            is RepositoryReleaseSource.GitLab -> "${source.origin}/${source.repositoryPath}"
+            is RepositoryReleaseSource.Forgejo -> source.asGitLab()?.webUrl ?: source.repositoryUrl
+            null -> ""
+        }
+        return java.security.MessageDigest.getInstance("SHA-256").digest(repository.toByteArray())
+    }
+
+    private val replacingRepository: Boolean
+        get() = installedRepositoryKey.isFile && installedRepositoryKey.length() == 32L &&
+            !installedRepositoryKey.readBytes().contentEquals(repositoryKey(endpoint))
+
     fun withRepositorySettings(settings: RepositoryBundleSettings) = JsonPatchBundle(
         name, uid, displayName, createdAt, updatedAt, installedVersionSignature, error,
         directory, endpoint, autoUpdate, searchUpdate, lastNotifiedVersion, enabled,
-        settings.usePrereleases, settings.useLatest, settings.useSpecificVersion, settings.selectedVersion
+        settings.usePrereleases, settings.useLatest, settings.useSpecificVersion, settings.selectedVersion,
     )
 
+    private fun repositoryBundleExtension(manifest: ReVancedAsset? = null): String? = when {
+        directory.resolve("reseam-signer").isFile -> "reseam"
+        !replacingRepository && ReseamBundleFormat.isBundle(patchesFile) -> "reseam"
+        else -> manifest?.downloadUrl?.patchBundleExtension()
+    }
+
     /** All published stable and development releases with a usable bundle asset. */
-    suspend fun fetchAvailableVersions(): List<ReVancedAsset> = withContext(Dispatchers.IO) {
-        val document = try {
-            http.request<JsonObject> { url(endpoint) }.getOrThrow()
+    suspend fun fetchAvailableVersions(): List<ReVancedAsset> {
+        val generation = releaseCredentialGeneration()
+        val versions = loadAvailableVersions(generation)
+        checkReleaseCredential(generation)
+        return versions
+    }
+
+    private suspend fun loadAvailableVersions(generation: String?): List<ReVancedAsset> = withContext(Dispatchers.IO) {
+        val document = manifestForDiscovery().getOrNull()
+        document?.decode { ReseamBundleIndex.parseAll(it, endpoint) }?.let { releases ->
+            return@withContext releases.map {
+                acceptReseamRelease(it, generation).withNotesOrigin(document.notesGeneration)
+            }.distinctBy { it.version }
+        }
+        val source = configuredReleaseSource() ?: error("This source has no release history.")
+        val manifest = try {
+            document?.decode { http.json.decodeFromJsonElement<ReVancedAsset>(it) }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             null
         }
-        document?.let { json ->
-            ReseamBundleIndex.parseAll(json, endpoint)?.let { releases ->
-                return@withContext releases.map(::acceptReseamRelease).distinctBy { it.version }
-            }
-        }
-        val source = repositoryReleaseSource() ?: error("This source has no release history.")
-        val preferredExtension = if (ReseamBundleFormat.isBundle(patchesFile)) {
-            "reseam"
-        } else {
-            document?.let { json ->
-                runCatching { http.json.decodeFromJsonElement<ReVancedAsset>(json) }
-                    .getOrNull()?.downloadUrl?.patchBundleExtension()
-            }
-        }
+        val preferredExtension = repositoryBundleExtension(manifest)
         suspend fun gitLabVersions(source: RepositoryReleaseSource.GitLab): List<ReVancedAsset> {
             val project = URLEncoder.encode(source.repositoryPath, StandardCharsets.UTF_8.name())
                 .replace("+", "%20")
             val result = mutableListOf<ReVancedAsset>()
+            val seenTags = mutableSetOf<String>()
             var page = 1
             while (true) {
-                val batch = http.request<List<GitLabRelease>> {
-                    url("${source.origin}/api/v4/projects/$project/releases?per_page=100&page=$page")
-                }.getOrThrow()
-                result += batch.filterNot { it.upcomingRelease }.mapNotNull {
-                    it.toPatchBundleAsset(source.repositoryPath, preferredExtension, source.origin)
+                val batch = gitLabPage("${source.origin}/api/v4/projects/$project/releases?per_page=100&page=$page")
+                val fresh = batch.filter { seenTags.add(it.first.tagName) }
+                if (fresh.isEmpty()) break
+                result += fresh.mapNotNull { (release, owner) ->
+                    release.takeUnless { it.upcomingRelease }
+                        ?.toPatchBundleAsset(source.repositoryPath, preferredExtension, source.origin)
+                        ?.withNotesOrigin(owner)
                 }
-                if (batch.size < 100) break
                 page++
             }
             return result
@@ -609,11 +884,9 @@ class JsonPatchBundle(
                     val response = http.request<List<GitHubRelease>> {
                         url("${source.apiUrl}/releases?limit=50&page=$page")
                     }
-                    if (page == 1 && response is APIResponse.Error &&
+                    if (page == 1 && source.isRepositoryRoot() && response is APIResponse.Error &&
                         response.error.code == HttpStatusCode.NotFound) {
-                        result += gitLabVersions(RepositoryReleaseSource.GitLab(
-                            source.repositoryPath, source.origin
-                        ))
+                        result += gitLabVersions(requireNotNull(source.asGitLab()) { "Invalid GitLab project path" })
                         break
                     }
                     val batch = response.getOrThrow()
@@ -632,37 +905,48 @@ class JsonPatchBundle(
         assets.distinctBy { it.version }.sortedByDescending { it.createdAt }
     }
 
-    private fun acceptReseamRelease(reseam: ReseamBundleIndex.Release): ReVancedAsset {
+    private suspend fun acceptReseamRelease(reseam: ReseamBundleIndex.Release, generation: String?): ReVancedAsset {
         reseam.publicKey?.let { key ->
+            require(key.matches(Regex("[a-fA-F0-9]{64}"))) { "Invalid Reseam publisher key." }
             val signer = directory.resolve("reseam-signer")
             if (signer.exists()) {
                 require(signer.readText().trim().equals(key, ignoreCase = true)) {
                     "Reseam publisher key changed. Remove and import this source again if you trust the new key."
                 }
             } else {
+                // Trust is persisted before the caller checks whether it can cache the response.
+                checkReleaseCredential(generation)
                 directory.mkdirs()
                 signer.writeText(key)
             }
         }
-        return reseam.asset
+        return if (bundleManifestSource(endpoint) is RepositoryReleaseSource.GitLab) {
+            reseam.asset.copy(reseamPublicKey = reseam.publicKey)
+        } else reseam.asset
     }
 
     private fun repositoryReleaseSource(): RepositoryReleaseSource? =
         RepositoryReleaseSourceParser.parse(endpoint)
+
+    private fun RepositoryReleaseSource.Forgejo.isRepositoryRoot() = endpoint.trimEnd('/') == repositoryUrl
+
+    internal suspend fun configuredReleaseSource(): RepositoryReleaseSource? {
+        val source = repositoryReleaseSource()
+        // A two-part self-hosted repo URL is ambiguous until the user identifies their GitLab server.
+        return if (source is RepositoryReleaseSource.Forgejo && source.isRepositoryRoot() &&
+            bundleHttp.isConfiguredOrigin(source.origin)) {
+            source.asGitLab()
+        } else source
+    }
 
     private suspend fun requestLatestRepositoryRelease(
         source: RepositoryReleaseSource,
         preferredExtension: String?,
         prerelease: Boolean?,
     ): ReVancedAsset? = when (source) {
-        is RepositoryReleaseSource.GitHub -> releaseApi
-            .getRepositoryReleaseHistory(source.repositoryUrl, prerelease = prerelease, limit = 50)
-            .getOrThrow()
-            .asSequence()
-            .mapNotNull { release ->
-                release.toPatchBundleAsset(source.repositoryUrl, preferredExtension)
-            }
-            .maxByOrNull { it.createdAt }
+        is RepositoryReleaseSource.GitHub -> releaseApi.findInRepositoryReleases(source.repositoryUrl, prerelease, 50) { page ->
+            page.mapNotNull { it.toPatchBundleAsset(source.repositoryUrl, preferredExtension) }.maxByOrNull { it.createdAt }
+        }.getOrThrow()
 
         // Forgejo and Gitea use the same public release/asset fields as GitHub.
         // https://forgejo.org/docs/latest/user/api/usage/
@@ -672,34 +956,87 @@ class JsonPatchBundle(
             }
             // A repository root does not identify its server software. Try GitLab only if
             // the Forgejo endpoint is absent; authentication and network errors stay errors.
-            if (response is APIResponse.Error && response.error.code == HttpStatusCode.NotFound) {
+            if (source.isRepositoryRoot() && response is APIResponse.Error && response.error.code == HttpStatusCode.NotFound) {
                 requestLatestRepositoryRelease(
-                    RepositoryReleaseSource.GitLab(source.repositoryPath, source.origin),
+                    requireNotNull(source.asGitLab()) { "Invalid GitLab project path" },
                     preferredExtension, prerelease
                 )
             } else {
-                response.getOrThrow()
-                    .asSequence()
-                    .filter { !it.draft && (prerelease == null || it.prerelease == prerelease) }
-                    .mapNotNull { it.toPatchBundleAsset(source.repositoryUrl, preferredExtension) }
-                    .maxByOrNull { it.createdAt }
+                firstPageWithBundle(response.getOrThrow(), GitHubRelease::tagName, next = { page ->
+                    http.request<List<GitHubRelease>> { url("${source.apiUrl}/releases?limit=50&page=$page") }.getOrThrow()
+                }) { release ->
+                    release.takeIf { !it.draft && (prerelease == null || it.prerelease == prerelease) }
+                        ?.toPatchBundleAsset(source.repositoryUrl, preferredExtension)
+                }
             }
         }
 
         is RepositoryReleaseSource.GitLab -> {
-            val encodedProject = URLEncoder.encode(
-                source.repositoryPath,
-                StandardCharsets.UTF_8.name()
-            ).replace("+", "%20")
-            http.request<List<GitLabRelease>> {
-                url("${source.origin}/api/v4/projects/$encodedProject/releases?per_page=50")
-            }.getOrThrow()
-                .asSequence()
-                .filterNot { it.upcomingRelease }
-                .mapNotNull { release ->
-                    release.toPatchBundleAsset(source.repositoryPath, preferredExtension, source.origin)
+            findGitLabRelease(source) { release ->
+                release.takeIf { !it.upcomingRelease && (prerelease == null || isBundlePrereleaseTag(it.tagName) == prerelease) }
+                    ?.toPatchBundleAsset(source.repositoryPath, preferredExtension, source.origin)
+            }
+        }
+    }
+
+    // Pages can differ: one may retry anonymously while another succeeds with the token.
+    private suspend fun gitLabPage(url: String): List<Pair<GitLabRelease, String>> {
+        val page = bundleHttp.requestMetadata<List<GitLabRelease>>(url)
+        // Unlike a saved manifest URL, this API address has only our own paging parameters.
+        return page.response.getOrThrow().map { it to page.credentialGeneration.orEmpty() }
+    }
+
+    private suspend fun findGitLabRelease(
+        source: RepositoryReleaseSource.GitLab, select: (GitLabRelease) -> ReVancedAsset?,
+    ): ReVancedAsset? {
+        val project = URLEncoder.encode(source.repositoryPath, StandardCharsets.UTF_8.name()).replace("+", "%20")
+        val url = "${source.origin}/api/v4/projects/$project/releases?per_page=50"
+        return firstPageWithBundle(gitLabPage(url), tag = { it.first.tagName },
+            next = { page -> gitLabPage("$url&page=$page") },
+            asset = { (release, owner) -> select(release)?.withNotesOrigin(owner) })
+    }
+
+    private suspend fun resolveGitLabPin(pin: ReVancedAsset, generation: String?): ReVancedAsset? {
+        val key = pin.gitLabAssetKey ?: return null
+        val manifest = pin.isManifestPin()
+        val source = if (manifest) bundleManifestSource(endpoint) else repositoryReleaseSource()
+        val project = when (source) {
+            is RepositoryReleaseSource.GitLab -> source
+            // A two-component self-hosted root can have been identified by the original credentials.
+            is RepositoryReleaseSource.Forgejo -> source.takeIf { it.isRepositoryRoot() }?.asGitLab() ?: return null
+            else -> return null
+        }
+        if (manifest) {
+            val document = bundleHttp.requestManifest(endpoint)
+            val releases = document.decode { ReseamBundleIndex.parseAll(it, endpoint) }
+            return releases?.singleOrNull {
+                it.asset.version == pin.version && gitLabUrlKey(it.asset.downloadUrl) == key
+            }?.let { release ->
+                require(pin.reseamPublicKey == null || pin.reseamPublicKey.equals(release.publicKey, ignoreCase = true)) {
+                    "Reseam publisher key changed."
                 }
-                .maxByOrNull { it.createdAt }
+                acceptReseamRelease(release, generation).withNotesOrigin(document.notesGeneration)
+            }
+        }
+        return findGitLabRelease(project) { release ->
+            if (release.tagName != pin.version || release.upcomingRelease) return@findGitLabRelease null
+            release.toPatchBundleAsset(project.repositoryPath, null, project.origin, key)
+                ?: error("The pinned GitLab asset is missing or ambiguous.")
+        }
+    }
+
+    /** A server can cap page size, or fill a page with prereleases or unrelated assets. */
+    private suspend fun <R> firstPageWithBundle(
+        first: List<R>, tag: (R) -> String, next: suspend (Int) -> List<R>, asset: (R) -> ReVancedAsset?,
+    ): ReVancedAsset? {
+        val seen = mutableSetOf<String>()
+        var batch = first
+        var page = 1
+        while (true) {
+            val fresh = batch.filter { seen.add(tag(it)) }
+            if (fresh.isEmpty()) return null
+            fresh.mapNotNull(asset).maxByOrNull { it.createdAt }?.let { return it }
+            batch = next(++page)
         }
     }
 
@@ -713,7 +1050,7 @@ class JsonPatchBundle(
             downloadUrl = asset.downloadUrl,
             createdAt = created,
             signatureDownloadUrl = assets.findGitHubSignatureUrl(asset.name),
-            pageUrl = "${repositoryUrl.removeSuffix("/")}/releases/tag/$tagName",
+            pageUrl = repositoryReleasePage(repositoryUrl.removeSuffix("/"), tagName),
             description = body?.ifBlank { name.orEmpty() } ?: name.orEmpty(),
             version = tagName
         )
@@ -722,15 +1059,29 @@ class JsonPatchBundle(
     private fun GitLabRelease.toPatchBundleAsset(
         repositoryPath: String,
         preferredExtension: String?,
-        origin: String = "https://gitlab.com"
+        origin: String = "https://gitlab.com",
+        pinnedKey: String? = null,
     ): ReVancedAsset? {
-        val asset = assets.links.selectGitLabPatchBundleAsset(preferredExtension) ?: return null
+        val linksToCheck = if (pinnedKey == null) assets.links else {
+            val match = assets.links.singleOrNull { link ->
+                if (pinnedKey.startsWith("url:")) gitLabUrlKey(link.resolvedGitLabUrl(origin)) == pinnedKey
+                else gitLabAssetKey("name", link.name) == pinnedKey
+            } ?: return null
+            listOf(match)
+        }
+        val asset = linksToCheck.selectGitLabPatchBundleAsset(preferredExtension) ?: return null
         val created = (releasedAt ?: createdAt)?.toUtcLocalDateTime() ?: return null
+        val project = RepositoryReleaseSource.GitLab(repositoryPath, origin)
+        val download = asset.resolvedGitLabUrl(origin)
         return ReVancedAsset(
-            downloadUrl = asset.resolvedGitLabUrl(origin),
+            downloadUrl = download,
+            gitLabAssetKey = gitLabAssetKey("name", asset.name),
             createdAt = created,
             signatureDownloadUrl = assets.links.findGitLabSignatureUrl(asset.name, origin),
-            pageUrl = "$origin/$repositoryPath/-/releases/$tagName",
+            // Changelog entries also persist this field, independently of the installed-page record.
+            pageUrl = project.checkedReleasePage(links?.self, tagName)
+                ?: project.webUrl?.let { repositoryReleasePage(it, tagName, project) }
+                ?: project.checkedReleasePage(download, tagName),
             description = description?.ifBlank { name.orEmpty() } ?: name.orEmpty(),
             version = tagName
         )
@@ -738,24 +1089,16 @@ class JsonPatchBundle(
 
     private fun List<GitHubAsset>.selectGitHubPatchBundleAsset(
         preferredExtension: String?
-    ): GitHubAsset? {
-        val candidates = filter { it.name.patchBundleExtension() != null }
-        return candidates.firstOrNull { it.name.patchBundleExtension() == preferredExtension }
-            ?: candidates.firstOrNull()
+    ): GitHubAsset? = firstOrNull { asset ->
+        val extension = asset.name.patchBundleExtension() ?: asset.downloadUrl.patchBundleExtension()
+        extension != null && (preferredExtension == null || extension == preferredExtension)
     }
 
     private fun List<GitLabReleaseLink>.selectGitLabPatchBundleAsset(
         preferredExtension: String?
-    ): GitLabReleaseLink? {
-        val candidates = filter { link ->
-            link.name.patchBundleExtension() != null ||
-                link.resolvedGitLabUrl().patchBundleExtension() != null
-        }
-        return candidates.firstOrNull { link ->
-            val extension = link.name.patchBundleExtension()
-                ?: link.resolvedGitLabUrl().patchBundleExtension()
-            extension == preferredExtension
-        } ?: candidates.firstOrNull()
+    ): GitLabReleaseLink? = firstOrNull { link ->
+        val extension = link.name.patchBundleExtension() ?: link.resolvedGitLabUrl().patchBundleExtension()
+        extension != null && (preferredExtension == null || extension == preferredExtension)
     }
 
     private fun List<GitHubAsset>.findGitHubSignatureUrl(assetName: String): String? {
@@ -777,12 +1120,20 @@ class JsonPatchBundle(
 
     private fun GitLabReleaseLink.resolvedGitLabUrl(origin: String = "https://gitlab.com"): String {
         val raw = directAssetUrl?.takeUnless { it.isBlank() } ?: url
-        return if (raw.startsWith('/')) "$origin$raw" else raw
+        return runCatching { java.net.URI("$origin/").resolve(raw).toString() }.getOrDefault(raw)
     }
 
     private fun String.patchBundleExtension(): String? {
-        val path = substringBefore('?').substringBefore('#')
-        return path.substringAfterLast('.', "")
+        val parts = toHttpUrlOrNull()?.pathSegments
+        val fileName = when {
+            parts == null -> substringBefore('?').substringBefore('#')
+            // The GitLab Files API encodes the entire file path in the segment before /raw.
+            parts.size == 8 && parts.take(3) == listOf("api", "v4", "projects") &&
+                parts[3].isNotBlank() && parts.subList(4, 6) == listOf("repository", "files") &&
+                parts.last() == "raw" -> parts[6]
+            else -> parts.last()
+        }
+        return fileName.substringAfterLast('.', "")
             .lowercase()
             .takeIf { it == "rvp" || it == "mpp" || it == "reseam" }
     }
@@ -826,7 +1177,7 @@ class GitHubPullRequestBundle(
 
     private val api: UpmAPI by inject()
 
-    override suspend fun getLatestInfo() = withContext(Dispatchers.IO) {
+    override suspend fun getLatestInfo(generation: String?) = withContext(Dispatchers.IO) {
         val (owner, repo, prNumber) = endpoint.split("/").let { parts ->
             Triple(parts[3], parts[4], parts[6])
         }
@@ -834,7 +1185,12 @@ class GitHubPullRequestBundle(
         api.getAssetFromPullRequest(owner, repo, prNumber)
     }
 
-    override suspend fun download(info: ReVancedAsset, onProgress: PatchBundleDownloadProgress?) = withContext(Dispatchers.IO) {
+    override suspend fun download(
+        info: ReVancedAsset,
+        onProgress: PatchBundleDownloadProgress?,
+        beforeDownload: suspend () -> Unit,
+        generation: String?,
+    ) = withContext(Dispatchers.IO) {
         val prefs: PreferencesManager by inject()
         val gitHubPat = prefs.gitHubPat.get().also {
             if (it.isBlank()) throw RuntimeException("PAT is required.")
@@ -860,6 +1216,7 @@ class GitHubPullRequestBundle(
         val staged = stagingFile()
         try {
             with(customHttpClient) {
+                beforeDownload()
                 prepareGet {
                     url(info.downloadUrl)
                     header("Authorization", "Bearer $gitHubPat")
@@ -994,7 +1351,7 @@ class ExternalGraphqlPatchBundle(
         val sourceUrl: String?
     )
 
-    override suspend fun getLatestInfo(): ReVancedAsset = withContext(Dispatchers.IO) {
+    override suspend fun getLatestInfo(generation: String?): ReVancedAsset = withContext(Dispatchers.IO) {
         val registryEndpoint = externalBundlesHost() == ExternalBundlesEndpoints.REGISTRY_HOST
         val requestedVersion = runCatching { Url(endpoint).parameters["version"] }.getOrNull()
         // An exact legacy tag stays pinned when its endpoint moves to the registry.
@@ -1149,9 +1506,11 @@ class ExternalGraphqlPatchBundle(
 
     protected override suspend fun download(
         info: ReVancedAsset,
-        onProgress: PatchBundleDownloadProgress?
+        onProgress: PatchBundleDownloadProgress?,
+        beforeDownload: suspend () -> Unit,
+        generation: String?,
     ): PatchBundleDownloadResult {
-        val result = super.download(info, onProgress)
+        val result = super.download(info, onProgress, beforeDownload, generation)
         writeInstalledArtifactUrl(info.downloadUrl)
         return result
     }
@@ -1562,8 +1921,9 @@ class ExternalGraphqlPatchBundle(
     }
 }
 
-private data class CachedChangelog(val asset: ReVancedAsset, val timestamp: Long)
+private data class CachedChangelog(val asset: ReVancedAsset, val timestamp: Long, val generation: String?)
 private data class CachedChangelogHistory(
     val entries: List<PatchBundleChangelogEntry>,
-    val timestamp: Long
+    val timestamp: Long,
+    val generation: String?
 )

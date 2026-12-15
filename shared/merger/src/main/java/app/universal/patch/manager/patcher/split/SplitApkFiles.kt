@@ -13,6 +13,10 @@ import java.util.zip.ZipOutputStream
 object SplitApkFiles {
     private const val OUTPUT_MARKER = "META-INF/upm-splits"
 
+    /** Concurrent attempts must never extract into (or clean up) each other's directories. */
+    internal fun createMergeWorkspace(parent: File): File =
+        Files.createTempDirectory(Files.createDirectories(parent.toPath()), "split-").toFile()
+
     /** Identify host-produced archives even when saved under a legacy .apk filename. */
     fun isOutputArchive(zip: ZipFile): Boolean =
         zip.getEntry("AndroidManifest.xml") == null &&
@@ -20,6 +24,44 @@ object SplitApkFiles {
             zip.getEntry(OUTPUT_MARKER)?.let { marker ->
                 marker.size == 1L && zip.getInputStream(marker).use { it.read() == '1'.code }
             } == true
+
+    /** Split-looking entries copied verbatim from real input modules belong to the app. Compare
+     * ZIP directories only; large companion APKs need not be decompressed a second time. */
+    internal fun inheritsApkPayloads(output: File, names: Set<String>, modules: Sequence<File>): Boolean {
+        if (names.isEmpty()) return false
+        val remaining = ZipFile(output).use { zip ->
+            names.associateWith { name -> zip.getEntry(name) ?: return false }.toMutableMap()
+        }
+        for (file in modules) {
+            ZipFile(file).use { zip ->
+                if (zip.getEntry("AndroidManifest.xml")?.isDirectory != false) return@use
+                remaining.entries.removeAll { (name, target) ->
+                    val source = zip.getEntry(name)
+                    source != null && !source.isDirectory && source.size == target.size && source.crc == target.crc
+                }
+            }
+            if (remaining.isEmpty()) return true
+        }
+        return false
+    }
+
+    internal fun isSplitModuleEntry(entryName: String, extension: String): Boolean {
+        if (!entryName.endsWith(".apk", ignoreCase = true) || entryName.contains('\\')) return false
+        if (!entryName.contains('/')) return true
+        if (extension != "apks") return false
+        val parent = entryName.substringBefore('/')
+        val leaf = entryName.substringAfter('/')
+        return parent in setOf("splits", "standalones") && !leaf.contains('/')
+    }
+
+    /** A bundletool standalone is a complete alternative, not another module of the split install. */
+    internal fun apksModuleNames(entries: List<ZipEntry>): Set<String> {
+        val names = entries.mapTo(linkedSetOf()) { it.name }
+        if (names.any { it.startsWith("splits/") }) {
+            names.removeAll { it.startsWith("standalones/") }
+        }
+        return names
+    }
 
     private const val MAX_ENTRY_BYTES = 2L * 1024 * 1024 * 1024
     private const val MAX_TOTAL_BYTES = 8L * 1024 * 1024 * 1024
@@ -138,22 +180,23 @@ object SplitApkFiles {
         val target = cacheDirectory.resolve("$key.apk")
         val marker = cacheDirectory.resolve("$key.version")
         ZipFile(source).use { zip ->
-            val entries = zip.entries().asSequence()
+            val candidates = zip.entries().asSequence()
                 .filterNot { it.isDirectory }
-                .filter { entryNames == null || it.name in entryNames }
+                .filter { if (entryNames == null) isSplitModuleEntry(it.name, "apks") else it.name in entryNames }
                 .filter { it.name.endsWith(".apk", ignoreCase = true) }
                 .toList()
-            val base = entries.firstOrNull {
-                it.name.substringAfterLast('/').equals("base.apk", true)
-            } ?: run {
-                // Downloaded archives can name the base after the app. Inspect only the
-                // recognized components' manifests; resource APKs are not candidates.
-                val names = entries.mapTo(linkedSetOf()) { it.name }
-                val baseName = SplitManifestInspector.archiveOrder(source, names).first()
-                entries.single { it.name.substringAfterLast('/') == baseName }
+            val names = entryNames ?: apksModuleNames(candidates)
+            val entries = candidates.filter { it.name in names }
+            // Fingerprint the selected ZIP directory so cache hits need no nested reads. The
+            // new marker also invalidates bases previously guessed from a module's filename.
+            val digest = MessageDigest.getInstance("SHA-256")
+            for (entry in entries) {
+                digest.update("${entry.name.length}:${entry.name}:${entry.size}:${entry.crc};".toByteArray(Charsets.UTF_8))
             }
-            val identity = "${source.length()}:${source.lastModified()}:${base.crc}:${base.size}"
+            val identity = "manifest:" + digest.digest().joinToString("") { "%02x".format(it) }
             if (target.isFile && marker.isFile && marker.readText() == identity) return target
+            val baseName = SplitManifestInspector.archiveOrder(zip, entries.mapTo(linkedSetOf()) { it.name }) {}.first()
+            val base = entries.single { it.name.substringAfterLast('/') == baseName }
             require(base.size in 0..MAX_ENTRY_BYTES)
             val staged = File.createTempFile("split-base-", ".apk", cacheDirectory)
             try {

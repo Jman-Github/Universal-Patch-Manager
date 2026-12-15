@@ -134,6 +134,7 @@ import app.universal.patch.manager.domain.repository.resolvePatchProfileAppVersi
 import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
 import app.universal.patch.manager.ui.viewmodel.BundleSourceType
+import app.universal.patch.manager.ui.viewmodel.ProfileBundleRow
 import app.universal.patch.manager.ui.viewmodel.BundleOptionDisplay
 import app.universal.patch.manager.ui.viewmodel.PatchProfileLaunchData
 import app.universal.patch.manager.ui.viewmodel.PatchProfileListItem
@@ -218,12 +219,11 @@ fun PatchProfilesScreen(
     var downloadedApkPickerProfile by remember { mutableStateOf<PatchProfileListItem?>(null) }
     var pendingDocumentApkPickerProfile by remember { mutableStateOf<PatchProfileListItem?>(null) }
     var apkPickerBusy by remember { mutableStateOf(false) }
-    data class ChangeUidTarget(val profileId: Int, val bundleUid: Int, val bundleName: String?)
+    data class ChangeUidTarget(val profileId: Int, val row: ProfileBundleRow)
     var changeUidTarget by remember { mutableStateOf<ChangeUidTarget?>(null) }
     data class RemoteBundleTarget(
         val profileId: Int,
-        val bundleUid: Int,
-        val bundleName: String?,
+        val row: ProfileBundleRow,
         val requiredPatchesLowercase: Set<String>
     )
     var remoteBundleTarget by remember { mutableStateOf<RemoteBundleTarget?>(null) }
@@ -231,7 +231,7 @@ fun PatchProfilesScreen(
     var remoteBundleSaving by remember { mutableStateOf(false) }
     data class RemoteBundleOverrideTarget(
         val profileId: Int,
-        val bundleUid: Int,
+        val row: ProfileBundleRow,
         val targetUid: Int,
         val displayName: String
     )
@@ -480,10 +480,10 @@ fun PatchProfilesScreen(
 
     changeUidTarget?.let { target ->
         TextInputDialog(
-            initial = target.bundleUid.toString(),
+            initial = target.row.uid.toString(),
             title = stringResource(
                 R.string.patch_profile_bundle_change_uid_title,
-                target.bundleName ?: target.bundleUid.toString()
+                target.row.label
             ),
             onDismissRequest = { changeUidTarget = null },
             onConfirm = { newValue ->
@@ -494,7 +494,7 @@ fun PatchProfilesScreen(
                     return@TextInputDialog
                 }
                 scope.launch {
-                    val result = viewModel.changeLocalBundleUid(target.profileId, target.bundleUid, newUid)
+                    val result = viewModel.changeLocalBundleUid(target.profileId, target.row, newUid)
                     when (result) {
                         PatchProfilesViewModel.ChangeUidResult.SUCCESS -> context.toast(
                             context.getString(R.string.patch_profile_bundle_change_uid_success, newUid)
@@ -779,7 +779,8 @@ fun PatchProfilesScreen(
                         if (bundleDetails.isNotEmpty()) {
                             val selectedBundleIndex = (selectedBundleTabs[profile.id] ?: 0)
                                 .coerceIn(0, bundleDetails.lastIndex)
-                            val detail = bundleDetails[selectedBundleIndex]
+                            val selectedDetail = bundleDetails[selectedBundleIndex]
+                            val detail = selectedDetail.row
                             val selectedBundleBaseName = detail.displayName
                                 ?: stringResource(R.string.patches_name_fallback)
                             val selectedBundleDisplayName = if (detail.isAvailable) {
@@ -811,10 +812,10 @@ fun PatchProfilesScreen(
                                         divider = {}
                                     ) {
                                         bundleDetails.forEachIndexed { index, bundleDetail ->
-                                            val tabTitle = bundleDetail.displayName
+                                            val tabTitle = bundleDetail.row.displayName
                                                 ?: context.getString(R.string.patches_name_fallback)
                                             val tabTypeLabel = context.getString(
-                                                when (bundleDetail.type) {
+                                                when (bundleDetail.row.type) {
 
                                                     BundleSourceType.Remote -> R.string.bundle_type_remote
                                                     else -> R.string.bundle_type_local
@@ -872,8 +873,7 @@ fun PatchProfilesScreen(
                                             ) {
                                                 remoteBundleTarget = RemoteBundleTarget(
                                                     profileId = profile.id,
-                                                    bundleUid = detail.uid,
-                                                    bundleName = detail.displayName ?: detail.uid.toString(),
+                                                    row = detail,
                                                     requiredPatchesLowercase = detail.patches
                                                         .mapTo(mutableSetOf()) { it.trim().lowercase() }
                                                 )
@@ -899,9 +899,7 @@ fun PatchProfilesScreen(
                                                     ) {
                                                         changeUidTarget = ChangeUidTarget(
                                                             profileId = profile.id,
-                                                            bundleUid = detail.uid,
-                                                            bundleName = detail.displayName
-                                                                ?: detail.uid.toString()
+                                                            row = detail
                                                         )
                                                     }
                                                 }
@@ -943,9 +941,10 @@ fun PatchProfilesScreen(
                                             verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
                                             detail.patches.forEachIndexed { index, patchName ->
-                                                val optionList = detail.options[patchName]
-                                                    ?: detail.options[patchName.trim()]
-                                                    ?: detail.options.entries.firstOrNull {
+                                                val patchLabel = selectedDetail.patchLabels[patchName] ?: patchName
+                                                val optionList = selectedDetail.options[patchName]
+                                                    ?: selectedDetail.options[patchName.trim()]
+                                                    ?: selectedDetail.options.entries.firstOrNull {
                                                         it.key.equals(patchName, ignoreCase = true)
                                                     }?.value
                                                     ?: emptyList()
@@ -956,7 +955,7 @@ fun PatchProfilesScreen(
                                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                                 ) {
                                                     Text(
-                                                        text = patchName,
+                                                        text = patchLabel,
                                                         style = MaterialTheme.typography.bodySmall,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         modifier = Modifier.weight(1f)
@@ -965,7 +964,7 @@ fun PatchProfilesScreen(
                                                         IconButton(
                                                             onClick = {
                                                                 optionDialogData = OptionDialogData(
-                                                                    patchName = patchName,
+                                                                    patchName = patchLabel,
                                                                     entries = optionList
                                                                 )
                                                             },
@@ -1077,7 +1076,7 @@ fun PatchProfilesScreen(
                         if (!isCompatible) {
                             remoteBundleIncompatibleTarget = RemoteBundleOverrideTarget(
                                 profileId = target.profileId,
-                                bundleUid = target.bundleUid,
+                                row = target.row,
                                 targetUid = selected.uid,
                                 displayName = selected.displayName
                             )
@@ -1089,7 +1088,7 @@ fun PatchProfilesScreen(
                                 when (
                                     viewModel.replaceRemoteBundle(
                                         target.profileId,
-                                        target.bundleUid,
+                                        target.row,
                                         selected.uid,
                                         target.requiredPatchesLowercase,
                                         false
@@ -1104,7 +1103,7 @@ fun PatchProfilesScreen(
                                     PatchProfilesViewModel.ReplaceRemoteBundleResult.INCOMPATIBLE -> {
                                         remoteBundleIncompatibleTarget = RemoteBundleOverrideTarget(
                                             profileId = target.profileId,
-                                            bundleUid = target.bundleUid,
+                                            row = target.row,
                                             targetUid = selected.uid,
                                             displayName = selected.displayName
                                         )
@@ -1140,7 +1139,7 @@ fun PatchProfilesScreen(
                 Text(
                     stringResource(
                         R.string.patch_profile_bundle_select_remote_title,
-                        target.bundleName ?: target.bundleUid.toString()
+                        target.row.label
                     )
                 )
             },
@@ -1614,7 +1613,7 @@ fun PatchProfilesScreen(
                                     when (
                                         viewModel.replaceRemoteBundle(
                                             target.profileId,
-                                            target.bundleUid,
+                                            target.row,
                                             target.targetUid,
                                             emptySet(),
                                             true

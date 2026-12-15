@@ -22,6 +22,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.universal.patch.manager.BuildConfig
 import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.NetworkInfo
 import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
@@ -42,6 +43,7 @@ import app.universal.patch.manager.domain.installer.root.suspendRootMountForPack
 import app.universal.patch.manager.domain.manager.KeystoreManager
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.repository.AnnouncementRepository
+import app.universal.patch.manager.domain.repository.DownloadedAppFiles
 import app.universal.patch.manager.domain.repository.DownloaderPluginRepository
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.domain.repository.PatcherRuntimePluginRepository
@@ -228,10 +230,8 @@ class DashboardViewModel(
 
     init {
         SplitMergeTaskMonitorService.register(onSplitMergeTaskClosed)
-        viewModelScope.launch {
-            checkForManagerUpdates()
-            updateBatteryOptimizationsWarning()
-        }
+        viewModelScope.launch { observeManagerUpdates() }
+        viewModelScope.launch { updateBatteryOptimizationsWarning() }
         viewModelScope.launch {
             prefs.announcementSystemEnabled.flow.collect { enabled ->
                 if (!enabled) {
@@ -272,16 +272,23 @@ class DashboardViewModel(
         patcherRuntimePluginRepository.acknowledgeAllNewPlugins()
     }
 
-    private suspend fun checkForManagerUpdates() {
-        if (!prefs.managerAutoUpdates.get() || !networkInfo.isConnected()) return
-
-        uiSafe(app, R.string.failed_to_check_updates, "Failed to check for updates") {
-            val update = reVancedAPI.getAppUpdate()
-            updatedManagerRelease = update
-            if (update == null && prefs.viewedManagerUpdateVersion.get().isNotEmpty()) {
-                prefs.viewedManagerUpdateVersion.update("")
+    private suspend fun observeManagerUpdates() {
+        prefs.enableManagerPrereleasesForVersion(BuildConfig.VERSION_NAME)
+        observeManagerUpdateChannel(
+            prefs.useManagerPrereleases.flow, prefs.managerAutoUpdates.flow,
+            invalidate = { updatedManagerRelease = null },
+            check = { channel ->
+                if (networkInfo.isConnected()) runCatching { reVancedAPI.getAppUpdate(channel) } else null
+            },
+            publish = { result ->
+                if (result != null) uiSafe(app, R.string.failed_to_check_updates, "Failed to check for updates") {
+                    updatedManagerRelease = result.getOrThrow()
+                    if (updatedManagerRelease == null && prefs.viewedManagerUpdateVersion.get().isNotEmpty()) {
+                        prefs.viewedManagerUpdateVersion.update("")
+                    }
+                }
             }
-        }
+        )
     }
 
     fun refreshAnnouncements(forceRefresh: Boolean = false) {
@@ -367,8 +374,6 @@ class DashboardViewModel(
         prefs.firstLaunch.update(false)
 
         prefs.managerAutoUpdates.update(manager)
-
-        if (manager) checkForManagerUpdates()
 
     }
 
@@ -545,8 +550,9 @@ class DashboardViewModel(
                 val tempInput = copyUriToTempFile(inputUri, inputDisplayName)
                 prepareSplitMergeSelection(
                     inputFile = tempInput,
-                    inputDisplayName = inputDisplayName ?: tempInput.name,
+                    inputDisplayName = inputDisplayName ?: "split-input.apks",
                     cleanup = { runCatching { tempInput.delete() } },
+                    moveStagedCopy = true,
                     openScreen = true
                 )
             } catch (e: CancellationException) {
@@ -696,15 +702,16 @@ class DashboardViewModel(
                 }
                 appendSplitMergeLog(downloadingMessage)
                 loadingShown = true
-                val downloaded = downloadSplitInputFromPlugin(plugin, data, ownerJob)
-                ensureCurrentSplitMergeOwner(ownerJob)
-                prepareSplitMergeSelection(
-                    inputFile = downloaded,
-                    inputDisplayName = downloaded.name,
-                    cleanup = { runCatching { downloaded.delete() } },
-                    showDownloadStep = false,
-                    openScreen = true
-                )
+                CacheCleanupGuard.withCacheInUse {
+                    val downloaded = downloadSplitInputFromPlugin(plugin, data, ownerJob)
+                    prepareSplitMergeSelection(
+                        inputFile = downloaded,
+                        inputDisplayName = downloaded.name,
+                        cleanup = { downloaded.delete() },
+                        showDownloadStep = false,
+                        openScreen = true
+                    )
+                }
             } catch (e: UserInteractionException.Activity) {
                 val stillOwner = if (loadingShown) {
                     updateSplitMergeStateIfCurrent(ownerJob) { current ->
@@ -932,44 +939,59 @@ class DashboardViewModel(
         inputFile: File,
         inputDisplayName: String,
         cleanup: () -> Unit = {},
+        moveStagedCopy: Boolean = false,
         showDownloadStep: Boolean = false,
         openScreen: Boolean
     ) {
-        val cacheUseToken = if (inputFile.isInDirectory(app.cacheDir)) {
+        val cacheUseToken = if (inputFile.isInDirectory(app.cacheDir) || inputFile.extension.equals("apk", true)) {
             CacheCleanupGuard.begin()
         } else {
             null
         }
-        val inspection = try {
+        var wrapperCopy: File? = null
+        fun releaseSource() {
+            runCatching { wrapperCopy?.delete() }
+            cleanup()
+        }
+        val (source, inspection) = try {
             withContext(Dispatchers.IO) {
                 if (!inputFile.exists()) {
                     throw IOException(app.getString(R.string.merge_split_apk_input_missing))
                 }
-                if (!SplitApkPreparer.isSplitArchive(inputFile)) {
+                val input = SplitApkPreparer.prepareLocalInput(
+                    source = inputFile,
+                    workspace = splitMergeWorkspace,
+                    checkCancelled = coroutineContext::ensureActive,
+                    moveStagedCopy = moveStagedCopy,
+                    readPackage = pm::getPatchInputInfo
+                )
+                if (input == null || input.standalonePackage != null) {
                     throw IOException(app.getString(R.string.merge_split_apk_input_invalid))
                 }
-                SplitApkPreparer.inspect(inputFile)
+                // Record ownership before cancellation can discard the IO result.
+                if (input.file != inputFile) wrapperCopy = input.file
+                input.file to SplitApkPreparer.inspect(input.file)
             }
         } catch (error: Throwable) {
-            runCatching { cleanup() }
+            runCatching { releaseSource() }
             runCatching { cacheUseToken?.close() }
             throw error
         }
-        try {
+        val defaultSelection = try {
             ensureCurrentSplitMergeOwner(coroutineContext[Job])
-            cleanupLegacySplitMergeArtifacts(protectedFiles = setOf(inputFile))
+            cleanupLegacySplitMergeArtifacts(protectedFiles = setOf(inputFile, source))
+            resolveDefaultSplitSelection(inspection)
         } catch (error: Throwable) {
-            runCatching { cleanup() }
+            runCatching { releaseSource() }
             runCatching { cacheUseToken?.close() }
             throw error
         }
-        val defaultSelection = resolveDefaultSplitSelection(inspection)
         clearPendingSplitMergeSource()
         val pendingSource = PendingSplitMergeSource(
-            inputFile = inputFile,
+            inputFile = source,
             inputDisplayName = inputDisplayName,
             showDownloadStep = showDownloadStep,
-            cleanup = cleanup,
+            cleanup = ::releaseSource,
             cacheUseToken = cacheUseToken
         )
         pendingSplitMergeSource = pendingSource
@@ -977,7 +999,7 @@ class DashboardViewModel(
         try {
             val appDisplay = try {
                 SplitArchiveDisplayResolver.resolve(
-                    inputFile, splitMergeWorkspace, app, pm, includeIcon = false
+                    source, splitMergeWorkspace, app, pm, includeIcon = false
                 )
             } catch (error: CancellationException) {
                 throw error
@@ -2109,17 +2131,22 @@ class DashboardViewModel(
 
     private suspend fun copyUriToTempFile(uri: Uri, displayName: String?): File =
         CacheCleanupGuard.withCacheInUse {
-            withContext(Dispatchers.IO) {
-                val baseName = displayName?.takeIf { it.isNotBlank() } ?: "split-input.apks"
-                val safeName = baseName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                val destination = splitMergeWorkspace.resolve("input-$safeName")
-                destination.parentFile?.mkdirs()
-                contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(destination).use { output ->
-                        input.copyTo(output)
-                    }
-                } ?: throw FileNotFoundException("Unable to open $uri")
-                destination
+            var ownedInput: File? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    val extension = displayName?.substringAfterLast('.', "")
+                        ?.takeIf { it.matches(Regex("[A-Za-z0-9]{1,10}")) } ?: "apk"
+                    splitMergeWorkspace.mkdirs()
+                    val destination = File.createTempFile("input-", ".$extension", splitMergeWorkspace)
+                    ownedInput = destination
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(destination).use { output -> input.copyTo(output) }
+                    } ?: throw FileNotFoundException("Unable to open $uri")
+                    destination
+                }
+            } catch (error: Throwable) {
+                runCatching { ownedInput?.delete() }
+                throw error
             }
         }
 
@@ -2137,15 +2164,18 @@ class DashboardViewModel(
         plugin: LoadedDownloaderPlugin,
         data: Parcelable,
         ownerJob: Job?
-    ): File = CacheCleanupGuard.withCacheInUse {
-        withContext(Dispatchers.IO) {
-            val tempInput = splitMergeWorkspace.resolve("plugin-input-${System.currentTimeMillis()}.apk")
-            tempInput.parentFile?.mkdirs()
-            val downloadJob = coroutineContext[Job]
-            fun ensureDownloadActive() {
-                downloadJob?.ensureActive()
-            }
-            try {
+    ): File {
+        // Cancellation can discard the result when IO hands the file back to the owner.
+        var ownedInput: File? = null
+        try {
+            val downloaded = withContext(Dispatchers.IO) {
+                splitMergeWorkspace.mkdirs()
+                val tempInput = File.createTempFile("plugin-input-", ".apk", splitMergeWorkspace)
+                ownedInput = tempInput
+                val downloadJob = coroutineContext[Job]
+                fun ensureDownloadActive() {
+                    downloadJob?.ensureActive()
+                }
                 tempInput.outputStream().buffered().use { baseOutput ->
                     var downloadedBytes = 0L
                     var totalBytes: Long? = null
@@ -2193,11 +2223,14 @@ class DashboardViewModel(
                 if (!tempInput.exists() || tempInput.length() <= 0L) {
                     throw IOException("Downloader plugin returned an empty file.")
                 }
-                tempInput
-            } catch (error: Throwable) {
-                runCatching { tempInput.delete() }
-                throw error
+                DownloadedAppFiles.prepareSplitMergeInput(tempInput) { pm.getPackageInfo(it) }
+                    .also { ownedInput = it }
             }
+            ensureCurrentSplitMergeOwner(ownerJob)
+            return downloaded
+        } catch (error: Throwable) {
+            runCatching { ownedInput?.delete() }
+            throw error
         }
     }
 

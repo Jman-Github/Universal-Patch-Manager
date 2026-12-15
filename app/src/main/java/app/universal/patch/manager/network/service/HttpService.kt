@@ -51,7 +51,10 @@ class HttpService(
         Log.w("HttpService", message, error)
     },
 ) {
-    suspend inline fun <reified T> request(crossinline builder: HttpRequestBuilder.() -> Unit = {}): APIResponse<T> {
+    suspend inline fun <reified T> request(
+        sensitive: Boolean = false,
+        crossinline builder: HttpRequestBuilder.() -> Unit = {}
+    ): APIResponse<T> {
         var body: String? = null
         return try {
             runWith429Retry("request") {
@@ -74,26 +77,32 @@ class HttpService(
 
                         APIResponse.Success(json.decodeFromString(body!!))
                     } else {
-                        body = try {
+                        body = if (sensitive) null else try {
                             response.bodyAsText()
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
                             null
                         }
 
-                        Log.e(
+                        if (!sensitive) Log.e(
                             tag,
                             "Failed to fetch: API error, http status: ${response.status}, body: $body"
                         )
-                        APIResponse.Error(APIError(response.status, body))
+                        val status = if (sensitive) HttpStatusCode.fromValue(response.status.value) else response.status
+                        APIResponse.Error(APIError(status, body))
                     }
                 } catch (t: TooManyRequestsException) {
                     throw t
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (t: Throwable) {
-                    Log.e(tag, "Failed to fetch: error: $t, body: $body")
-                    APIResponse.Failure(APIFailure(t, body))
+                    if (sensitive) {
+                        // Neither a private response nor a decoder exception belongs in logs/reports.
+                        APIResponse.Failure(APIFailure(IOException("Private bundle request failed"), null))
+                    } else {
+                        Log.e(tag, "Failed to fetch: error: $t, body: $body")
+                        APIResponse.Failure(APIFailure(t, body))
+                    }
                 }
             }
         } catch (t: TooManyRequestsException) {
@@ -104,12 +113,12 @@ class HttpService(
 
     suspend fun streamTo(
         outputStream: OutputStream,
-        builder: HttpRequestBuilder.() -> Unit,
+        builder: suspend HttpRequestBuilder.() -> Unit,
         onProgress: ((bytesRead: Long, contentLength: Long?) -> Unit)? = null
     ) {
         try {
             runWith429Retry("streamTo") {
-                http.prepareGet(builder).execute { httpResponse ->
+                http.prepareGet { builder() }.execute { httpResponse ->
                     when {
                         httpResponse.status == HttpStatusCode.TooManyRequests -> {
                             throw TooManyRequestsException(httpResponse.retryAfterMillis())
@@ -201,7 +210,7 @@ class HttpService(
     suspend fun downloadToFile(
         saveLocation: File,
         threads: Int = DEFAULT_DOWNLOAD_THREADS,
-        builder: HttpRequestBuilder.() -> Unit,
+        builder: suspend HttpRequestBuilder.() -> Unit,
         onProgress: ((bytesRead: Long, contentLength: Long?) -> Unit)? = null
     ) {
         withContext(Dispatchers.IO) {
@@ -295,7 +304,7 @@ class HttpService(
         return parsed.takeIf { it.start <= it.end && it.end < it.total }
     }
 
-    private suspend fun probeRangeSupport(builder: HttpRequestBuilder.() -> Unit): RangeProbe {
+    private suspend fun probeRangeSupport(builder: suspend HttpRequestBuilder.() -> Unit): RangeProbe {
         // Probes are optional optimizations: do not spend the download's retry budget on them.
         suspend fun probe(block: suspend () -> RangeProbe?): RangeProbe? = try {
             withTimeoutOrNull(RANGE_PROBE_TIMEOUT_MS) { block() }
@@ -340,7 +349,7 @@ class HttpService(
         totalSize: Long,
         threads: Int,
         validator: String?,
-        builder: HttpRequestBuilder.() -> Unit,
+        builder: suspend HttpRequestBuilder.() -> Unit,
         onProgress: ((bytesRead: Long, contentLength: Long?) -> Unit)?,
     ) = coroutineScope {
         saveLocation.parentFile?.mkdirs()

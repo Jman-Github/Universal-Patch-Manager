@@ -367,6 +367,14 @@ class InstalledAppRepository(
     suspend fun getAppliedPatches(packageName: String): PatchSelection =
         dao.getPatchesSelection(packageName).mapValues { (_, patches) -> patches.toSet() }
 
+    // Source repair keeps the same option inputs and must work after retained APKs are cleared.
+    internal suspend fun repairSavedSelection(
+        app: InstalledApp,
+        stored: PatchSelection,
+        payload: PatchProfilePayload,
+        selection: PatchSelection,
+    ): Boolean = dao.repairSavedSelection(app, stored, payload, selection)
+
     suspend fun addOrUpdate(
         currentPackageName: String,
         originalPackageName: String,

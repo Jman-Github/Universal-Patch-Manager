@@ -51,6 +51,7 @@ import app.universal.patch.manager.domain.batch.canInstallBatchItem
 import app.universal.patch.manager.domain.batch.BatchItemState
 import app.universal.patch.manager.domain.batch.BatchPhase
 import app.universal.patch.manager.domain.manager.PreferencesManager
+import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.patcher.ProgressEvent
 import app.universal.patch.manager.patcher.StepId
 import app.universal.patch.manager.ui.component.AppScaffold
@@ -66,7 +67,9 @@ import app.universal.patch.manager.ui.component.patcher.Steps
 import androidx.compose.runtime.toMutableStateList
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import app.universal.patch.manager.patcher.patch.PatchBundleType
+import app.universal.patch.manager.ui.component.patcher.PatchWarningNotice
 import app.universal.patch.manager.ui.model.PatcherProgressTracker
+import app.universal.patch.manager.ui.model.morpheStepLabels
 import app.universal.patch.manager.ui.model.PatcherProgressSnapshot
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.patcher.parsePatcherSessionInfo
@@ -243,9 +246,15 @@ fun BatchPatchDetailsScreen(
 
         val input = item.input
         val context = LocalContext.current
+        val patchLabels = if (item.patcherProgress == null && input != null) {
+            val repository: PatchBundleRepository = koinInject()
+            val bundles by repository.allBundlesInfoFlow.collectAsState(initial = emptyMap())
+            remember(item.selection, bundles) { item.selection.morpheStepLabels(bundles) }
+        } else emptyMap()
         val progressUi = remember(
             input,
             item.selection,
+            patchLabels,
             item.progressEvents,
             item.patcherProgress,
             item.patcherSessionInfo,
@@ -265,6 +274,7 @@ fun BatchPatchDetailsScreen(
                     context = context,
                     selectedApp = selectedApp,
                     selectedPatches = item.selection,
+                    patchLabels = patchLabels,
                     splitStepActive = item.progressEvents.any {
                         it.stepId == StepId.PrepareSplitApk
                     },
@@ -346,6 +356,9 @@ fun BatchPatchDetailsScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (item.hasPatchWarnings) {
+                                    PatchWarningNotice(item.appName, item.patchWarnings) { item.logLines }
+                                }
                                 item.message?.let {
                                     Text(it, color = MaterialTheme.colorScheme.error)
                                 }
@@ -484,6 +497,7 @@ private fun buildBatchProgressUiState(
     context: Context,
     selectedApp: SelectedApp,
     selectedPatches: PatchSelection,
+    patchLabels: Map<Pair<Int, String>, String>,
     splitStepActive: Boolean,
     skipApkSigning: Boolean,
     events: List<ProgressEvent>,
@@ -502,6 +516,7 @@ private fun buildBatchProgressUiState(
         context = context,
         selectedApp = selectedApp,
         selectedPatches = selectedPatches,
+        patchLabels = patchLabels,
         splitStepActive = splitStepActive,
         skipApkSigning = skipApkSigning,
         injectSignatureMetadata = signatureInjectionEnabled,

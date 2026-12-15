@@ -15,8 +15,12 @@ data class GitLabRelease(
     val createdAt: String? = null,
     @SerialName("upcoming_release")
     val upcomingRelease: Boolean = false,
-    val assets: GitLabReleaseAssets = GitLabReleaseAssets()
+    val assets: GitLabReleaseAssets = GitLabReleaseAssets(),
+    @SerialName("_links") val links: GitLabReleaseLinks? = null
 )
+
+@Serializable
+data class GitLabReleaseLinks(val self: String? = null)
 
 @Serializable
 data class GitLabReleaseAssets(

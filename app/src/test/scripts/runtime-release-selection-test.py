@@ -28,8 +28,10 @@ package android.app
 class Application {
     val filesDir = java.io.File(System.getProperty("java.io.tmpdir"))
     val assets = Assets()
+    val applicationInfo = ApplicationInfo()
     fun getString(id: Int, vararg args: Any): String = "No compatible runtime release: " + args.joinToString()
 }
+class ApplicationInfo { var nativeLibraryDir = "/data/app/manager/lib/x86" }
 class Assets { fun open(name: String): java.io.InputStream = error("Unexpected asset access: $name") }
 """,
     "R.kt": """
@@ -54,17 +56,26 @@ fun Application.networkWarningMessage(error: Throwable): String? = null
 """,
     "Response.kt": """
 package app.universal.patch.manager.network.utils
-class APIResponse<T>(val data: T)
-fun <T> APIResponse<T>.getOrThrow(): T = data
+class APIFailure(error: Throwable, body: String?) : Exception(error)
+sealed interface APIResponse<T> {
+    data class Success<T>(val data: T) : APIResponse<T>
+    data class Error<T>(val error: Exception) : APIResponse<T>
+    data class Failure<T>(val error: APIFailure) : APIResponse<T>
+}
+fun <T> APIResponse<T>.getOrThrow(): T = when (this) {
+    is APIResponse.Success -> data
+    is APIResponse.Error -> throw error
+    is APIResponse.Failure -> throw error
+}
 """,
     "Device.kt": """
 package android.os
 object Build {
     val SUPPORTED_64_BIT_ABIS = arrayOf("arm64-v8a")
-    val SUPPORTED_32_BIT_ABIS = arrayOf("armeabi-v7a")
+    val SUPPORTED_32_BIT_ABIS = arrayOf("x86", "armeabi-v7a")
     object VERSION { const val SDK_INT = 26 }
 }
-object Process { fun is64Bit() = true }
+object Process { var is64 = true; fun is64Bit() = is64 }
 """,
     "Request.kt": """
 package io.ktor.client.request
@@ -81,13 +92,12 @@ import app.universal.patch.manager.network.dto.GitHubRelease
 import app.universal.patch.manager.network.utils.APIResponse
 class UpmAPI(var releases: List<GitHubRelease>) {
     suspend fun getRepositoryReleaseByTag(repoUrl: String, tag: String): APIResponse<GitHubRelease> =
-        APIResponse(releases.first { it.tagName == tag })
-    suspend fun getRepositoryReleaseHistory(repoUrl: String, prerelease: Boolean? = null,
-        limit: Int = 20, tagPrefix: String? = null): APIResponse<List<GitHubRelease>> =
-        APIResponse(releases.filter {
-            !it.draft && (prerelease == null || it.prerelease == prerelease) &&
-                (tagPrefix == null || it.tagName.startsWith(tagPrefix))
-        }.take(limit))
+        APIResponse.Success(releases.first { it.tagName == tag })
+    suspend fun <T : Any> findInRepositoryReleases(repoUrl: String, prerelease: Boolean?, pageSize: Int,
+        tagPrefix: String?, select: suspend (List<GitHubRelease>) -> T?): APIResponse<T?> =
+        scanRepositoryReleasePages(pageSize, prerelease, tagPrefix, fetch = { page ->
+            APIResponse.Success(releases.drop((page - 1) * pageSize).take(pageSize))
+        }, select = select)
 }
 """,
     "Http.kt": """
@@ -99,7 +109,7 @@ class HttpService(val metadata: MutableMap<String, RuntimeReleaseManifest>) {
     suspend inline fun <reified T> request(builder: HttpRequestBuilder.() -> Unit): APIResponse<T> {
         val url = HttpRequestBuilder().apply(builder).location
         @Suppress("UNCHECKED_CAST")
-        return APIResponse(metadata.getValue(url) as T)
+        return APIResponse.Success(metadata.getValue(url) as T)
     }
 }
 """,
@@ -125,7 +135,8 @@ fun main() = runBlocking {
             1, item.id, item.kind, item.packageName, item.assetName, release.tagName, 1, "upstream",
             "a".repeat(64), 100, 1, 1)
     }.toMutableMap()
-    val repository = RuntimeCatalogRepository(Application(), api, HttpService(metadata))
+    val app = Application()
+    val repository = RuntimeCatalogRepository(app, api, HttpService(metadata))
     val base = PatcherRuntimePluginSourceEntry("source", item.repoUrl, "morphe", catalogId = item.id)
     suspend fun selected(entry: PatcherRuntimePluginSourceEntry) =
         repository.resolve(item, entry.releasePrereleaseFilter).release.tagName
@@ -149,12 +160,47 @@ fun main() = runBlocking {
     check(runCatching { selected(base.copy(prerelease = true)) }.isFailure) {
         "Incompatible prereleases must not fall back to another channel"
     }
-    println("PASS: stable, prerelease-only, latest in either order, default import and incompatible-channel isolation")
+    // Thirty newer revisions for the same engine cannot hide the last compatible release.
+    val newer = (1..30).map { release("morphe-v4.$it", false) }
+    newer.forEach { row -> metadata["https://metadata/" + row.tagName] =
+        metadata.getValue("https://metadata/" + stable.tagName).copy(minSdk = 99) }
+    api.releases = newer + stable
+    check(selected(base) == stable.tagName) { "Lost the compatible runtime on the next page" }
+    // The official v21 loader rejects version codes below 8, even with compatible protocols.
+    val v21 = item.copy(id = "revanced-v21", kind = "revanced-v21", packageName =
+        "app.universal.patch.manager.revanced.v21.runtime")
+    val rejected = release("revanced-v21-v1.8.0", false)
+    val accepted = release("revanced-v21-v1.8.1", false)
+    fun manifestFor(engine: RuntimeCatalogItem, code: Long) = metadata.getValue("https://metadata/" + stable.tagName)
+        .copy(id = engine.id, kind = engine.kind, packageName = engine.packageName, versionCode = code)
+    metadata["https://metadata/" + rejected.tagName] = manifestFor(v21, 7)
+    metadata["https://metadata/" + accepted.tagName] = manifestFor(v21, 8)
+    api.releases = listOf(rejected, accepted)
+    check(repository.resolve(v21).release == accepted) { "Catalog selected a v21 version the loader refuses" }
+    check(runCatching { repository.resolve(v21, tag = rejected.tagName) }.isFailure) { "Pinned v21 bypassed loader minimum" }
+    check(repository.resolve(v21, tag = accepted.tagName).release == accepted)
+    val thirdParty = v21.copy(packageName = "app.universal.patch.manager.community.v21")
+    metadata["https://metadata/" + rejected.tagName] = manifestFor(thirdParty, 1)
+    check(repository.resolve(thirdParty).release == rejected) { "A third-party version sequence inherited the official minimum" }
+    // Android can advertise ARM translation on x86. Only the installed manager's launcher counts.
+    android.os.Process.is64 = false
+    val support = item.copy(id = "shared-support", kind = "shared-support", assetName = "support.apk")
+    val tag = "shared-support-v1.0"
+    api.releases = listOf(GitHubRelease(tag, assets = listOf(GitHubAsset(support.assetName, "https://apk/$tag"),
+        GitHubAsset("runtime-release.json", "https://metadata/$tag"))))
+    metadata["https://metadata/$tag"] = RuntimeReleaseManifest(1, support.id, support.kind, support.packageName,
+        support.assetName, tag, 1, "upstream", "a".repeat(64), 100, 1, 1)
+    check(repository.resolve(support).release.tagName == tag) { "x86 ART-only install lost support" }
+    app.applicationInfo.nativeLibraryDir = "/data/app/manager/lib/arm"
+    check(runCatching { repository.resolve(support) }.isFailure) { "ARM manager accepted the previous JVM image" }
+    println("PASS: release channels, pagination, v21 loader minimum, protocol isolation and launcher ABI")
 }
 """
 }
 production = [
     "domain/repository/RuntimeCatalogRepository.kt",
+    "domain/repository/RuntimePluginCompatibility.kt",
+    "network/api/RepositoryReleasePages.kt",
     "network/dto/GitHubRelease.kt",
     "network/runtime/RuntimeCatalog.kt",
     "network/runtime/RuntimeCatalogCache.kt",

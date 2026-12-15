@@ -16,11 +16,13 @@ import app.universal.patch.manager.domain.bundles.BundleDiscoveryState
 import app.universal.patch.manager.domain.bundles.BundleDiscoveryStateStore
 import app.universal.patch.manager.domain.bundles.BundleIconRepository
 import app.universal.patch.manager.domain.bundles.BundleReleasePageRepository
+import app.universal.patch.manager.domain.bundles.GitLabBundleIcons
 import app.universal.patch.manager.network.api.ExternalBundlesApi
 import app.universal.patch.manager.network.api.UpmAPI
 import org.koin.core.module.dsl.createdAtStart
 import org.koin.core.module.dsl.factoryOf
 import org.koin.core.module.dsl.singleOf
+import org.koin.core.qualifier.named
 import org.koin.dsl.module
 
 val repositoryModule = module {
@@ -34,6 +36,7 @@ val repositoryModule = module {
             onWriteError = { android.util.Log.w("BundleDiscovery", "Could not save browsing preferences", it) }
         )
     }
+    single { GitLabBundleIcons(get(), get(named("gitlab-bundle-client")), get()) }
     singleOf(::BundleIconRepository)
     singleOf(::BundleReleasePageRepository)
     singleOf(::UpmAPI)
@@ -63,7 +66,7 @@ val repositoryModule = module {
     singleOf(::InstalledAppRepository)
     singleOf(::AppEntryArchive)
     singleOf(::RepatchSourceCleanup)
-    singleOf(::ManualBatchPatchQueue)
+    single { ManualBatchPatchQueue(get(), get()) }
     singleOf(::BatchPlanResolver)
     singleOf(::BatchExecutionGate)
     factoryOf(::BatchPatchCoordinator)

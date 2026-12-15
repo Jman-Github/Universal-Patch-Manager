@@ -9,6 +9,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import app.universal.patch.manager.R
 import app.universal.patch.manager.domain.bundles.*
+import app.universal.patch.manager.domain.repository.BundleUpdateNetworkBlock
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.network.api.ExternalBundlesApi
 import app.universal.patch.manager.network.api.ExternalBundlesEndpoints
@@ -17,6 +18,7 @@ import app.universal.patch.manager.network.utils.getOrThrow
 import app.universal.patch.manager.network.utils.getOrNull
 import app.universal.patch.manager.ui.component.settings.ExpressiveSettingsSwitch
 import app.universal.patch.manager.ui.screen.BundleHistorySheet
+import app.universal.patch.manager.ui.screen.MeteredDownloadConfirmationDialog
 import app.universal.patch.manager.ui.viewmodel.BundleDiscoveryViewModel
 import app.universal.patch.manager.util.toast
 import io.ktor.http.Url
@@ -70,11 +72,25 @@ internal fun DiscoveryBundleReleaseSettings(source: RemotePatchBundle) {
     val isCurrent = state.endpoint == source.endpoint
     val canEdit = isCurrent && !busy
 
-    fun apply(settings: RepositoryBundleSettings, version: String? = null) {
+    var pendingMetered by remember(source.uid, source.endpoint) {
+        mutableStateOf<Pair<RepositoryBundleSettings, String?>?>(null)
+    }
+    fun apply(settings: RepositoryBundleSettings, version: String? = null, confirmed: Boolean = false) {
         if (!isCurrent || busy) return
         busy = true
         scope.launch {
             try {
+                when (repository.downloadNetworkBlock(allowMeteredOnce = confirmed)) {
+                    BundleUpdateNetworkBlock.OFFLINE -> {
+                        context.toast(context.getString(R.string.bundle_update_offline))
+                        return@launch
+                    }
+                    BundleUpdateNetworkBlock.METERED -> {
+                        pendingMetered = settings to version
+                        return@launch
+                    }
+                    null -> Unit
+                }
                 // History can select a pre-release while the saved tracking channel is Release.
                 // Exact versions must not be restricted by that saved channel.
                 val channel = if (version != null || settings.useLatest) null else settings.usePrereleases
@@ -82,7 +98,7 @@ internal fun DiscoveryBundleReleaseSettings(source: RemotePatchBundle) {
                     ExternalBundlesEndpoints.REGISTRY_HOST, state.sourceUrl, channel))
                 val url = if (version == null) latest else latest.replace("version=latest",
                     "version=" + URLEncoder.encode(version, "UTF-8"))
-                repository.updateRemoteEndpoint(source, url, discoverySettings = settings)
+                repository.updateRemoteEndpoint(source, url, discoverySettings = settings, allowMeteredOnce = confirmed)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
@@ -91,6 +107,13 @@ internal fun DiscoveryBundleReleaseSettings(source: RemotePatchBundle) {
                 busy = false
             }
         }
+    }
+
+    pendingMetered?.let { (settings, version) ->
+        MeteredDownloadConfirmationDialog(
+            onDismiss = { pendingMetered = null },
+            onDownloadAnyways = { apply(settings, version, confirmed = true) },
+        )
     }
 
     fun openHistory() {

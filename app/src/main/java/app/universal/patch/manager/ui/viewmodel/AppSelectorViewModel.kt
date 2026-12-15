@@ -19,8 +19,8 @@ import androidx.documentfile.provider.DocumentFile
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.ui.model.SupportedVersionInfo
 import app.universal.patch.manager.patcher.patch.PatchBundleType
-import app.universal.patch.manager.patcher.split.SplitApkInspector
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
+import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.APK_FILE_EXTENSIONS
 import app.universal.patch.manager.util.resolveSupportedApkExtension
@@ -29,8 +29,10 @@ import app.universal.patch.manager.patcher.morphe.MorpheRuntimeBridge
 import app.universal.patch.manager.util.noPatchesForBuild
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.saveableVar
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -44,6 +46,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
+import kotlin.coroutines.coroutineContext
 
 @OptIn(SavedStateHandleSaveableApi::class)
 class AppSelectorViewModel(
@@ -245,6 +248,7 @@ class AppSelectorViewModel(
             }
         }.getOrElse {
             storageSelectionInProgress = false
+            if (it is CancellationException) throw it
             app.toast(app.getString(R.string.failed_to_load_apk))
             return@launch
         }
@@ -283,6 +287,7 @@ class AppSelectorViewModel(
             }
         }.getOrElse {
             storageSelectionInProgress = false
+            if (it is CancellationException) throw it
             app.toast(app.getString(R.string.failed_to_load_apk))
             return@launch
         }
@@ -346,18 +351,7 @@ class AppSelectorViewModel(
             destination.delete()
             Files.copy(stream, destination.toPath())
 
-            val isSplitArchive = SplitApkPreparer.isSplitArchive(destination)
-            resolvePackageInfo(destination)?.let { packageInfo ->
-                SelectedApp.Local(
-                    packageName = packageInfo.packageName,
-                    version = packageInfo.versionName
-                        ?: if (isSplitArchive) app.getString(R.string.app_version_unspecified) else "",
-                    file = destination,
-                    temporary = true,
-                    resolved = true,
-                    versionCode = pm.getVersionCode(packageInfo)
-                )
-            }?.let(StorageApkLoadResult::Success) ?: StorageApkLoadResult.Failed
+            loadStagedInput(destination)
         } ?: StorageApkLoadResult.Failed
 
     private suspend fun loadSelectedFile(file: File): StorageApkLoadResult {
@@ -370,18 +364,7 @@ class AppSelectorViewModel(
         destination.delete()
         Files.copy(file.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
 
-        val isSplitArchive = SplitApkPreparer.isSplitArchive(destination)
-        return resolvePackageInfo(destination)?.let { packageInfo ->
-            SelectedApp.Local(
-                packageName = packageInfo.packageName,
-                version = packageInfo.versionName
-                    ?: if (isSplitArchive) app.getString(R.string.app_version_unspecified) else "",
-                file = destination,
-                temporary = true,
-                resolved = true,
-                    versionCode = pm.getVersionCode(packageInfo)
-            )
-        }?.let(StorageApkLoadResult::Success) ?: StorageApkLoadResult.Failed
+        return loadStagedInput(destination)
     }
 
     private fun resolveExtension(uri: Uri): String {
@@ -401,18 +384,38 @@ class AppSelectorViewModel(
         return destination
     }
 
-    private suspend fun resolvePackageInfo(file: File): PackageInfo? =
-        if (SplitApkPreparer.isSplitArchive(file)) {
-            val extracted = SplitApkInspector.extractRepresentativeApk(file, splitWorkspace)
-                ?: return null
-            try {
-                pm.getPatchInputInfo(extracted.file)
-            } finally {
-                extracted.cleanup()
-            }
-        } else {
-            pm.getPatchInputInfo(file)
+    private suspend fun loadStagedInput(destination: File): StorageApkLoadResult {
+        val checkCancelled = coroutineContext::ensureActive
+        val input = SplitApkPreparer.prepareLocalInput(
+            source = destination,
+            workspace = requireNotNull(destination.parentFile),
+            checkCancelled = checkCancelled,
+            moveStagedCopy = true,
+            readPackage = pm::getPatchInputInfo
+        ) ?: return StorageApkLoadResult.Failed
+        var retained = false
+        try {
+            val info = input.standalonePackage ?: SplitArchiveDisplayResolver.resolvePackageInfo(
+                input.file, splitWorkspace, pm, checkCancelled
+            ) ?: return StorageApkLoadResult.Failed
+            checkCancelled()
+            val selected = SelectedApp.Local(
+                packageName = info.packageName,
+                version = info.versionName ?: if (input.standalonePackage == null) {
+                    app.getString(R.string.app_version_unspecified)
+                } else "",
+                file = input.file,
+                temporary = true,
+                resolved = true,
+                versionCode = pm.getVersionCode(info)
+            )
+            inputFile = input.file
+            retained = true
+            return StorageApkLoadResult.Success(selected)
+        } finally {
+            if (!retained && input.file != destination) input.file.delete()
         }
+    }
 }
 
 private sealed interface StorageApkLoadResult {

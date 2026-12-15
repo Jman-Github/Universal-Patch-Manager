@@ -118,6 +118,12 @@ fun BundleListScreen(
         }
     }
 
+    viewModel.pendingMeteredDownload?.let { download ->
+        MeteredDownloadConfirmationDialog(
+            onDismiss = viewModel::dismissMeteredDownload,
+            onDownloadAnyways = download,
+        )
+    }
     EventEffect(eventsFlow) {
         viewModel.handleEvent(it)
     }

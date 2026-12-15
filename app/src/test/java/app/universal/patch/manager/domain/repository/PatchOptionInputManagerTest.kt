@@ -2,6 +2,13 @@ package app.universal.patch.manager.domain.repository
 
 import app.universal.patch.manager.data.room.options.Option
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.domain.batch.BatchInstallPolicy
+import app.universal.patch.manager.domain.batch.BatchItemState
+import app.universal.patch.manager.domain.batch.BatchResultItemSnapshot
+import app.universal.patch.manager.domain.batch.BatchResultSnapshot
+import app.universal.patch.manager.domain.batch.retainedBatchSelectionPayloads
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -26,6 +33,39 @@ class PatchOptionInputManagerTest {
         )
 
         assertEquals(setOf(directFile, listFile, profileFolder, installedFile), result)
+    }
+
+    @Test
+    fun savedBatchOptionsRetainFilesUntilTheLastReferencingResultIsReplaced() {
+        val manual = "/managed/manual.png"
+        val automatic = "/managed/automatic.png"
+        val shared = "/managed/shared.png"
+        val replacement = "/managed/replacement.png"
+        fun result(scheduled: Boolean, vararg paths: String): String {
+            val row = BatchResultItemSnapshot(
+                packageName = "example.app", appName = "Example", version = null, versionCode = null,
+                state = BatchItemState.FAILED.name, preserveOnAttach = true,
+                selectionPayload = payloadWithValue(paths.toList()),
+                message = "/managed/not-an-option.png", patchedFilePath = null,
+                installOutcome = null, installMessage = null, installedPackageName = null
+            )
+            return Json.encodeToString(BatchResultSnapshot(
+                1L, BatchInstallPolicy.SAVE_ONLY.name, scheduled, listOf(row), manualQueue = !scheduled
+            ))
+        }
+        fun references(userResult: String, autoResult: String) = collectReferencedPatchOptionInputPaths(
+            optionValues = emptyList(),
+            payloads = retainedBatchSelectionPayloads(Json.Default, listOf(userResult, autoResult))
+        )
+
+        val userResult = result(false, manual, shared)
+        val autoResult = result(true, automatic, shared)
+        assertEquals(setOf(manual, automatic, shared), references(userResult, autoResult))
+        val newUserResult = result(false, replacement)
+        assertEquals(setOf(replacement, automatic, shared), references(newUserResult, autoResult))
+        assertEquals(setOf(replacement), references(newUserResult, result(true, replacement)))
+        assertEquals(setOf(automatic, shared), references("not-json", autoResult))
+        assertEquals(setOf(manual, shared), references(userResult, ""))
     }
 
     @Test
@@ -119,7 +159,7 @@ class PatchOptionInputManagerTest {
         assertEquals(emptyMap(), counts)
     }
 
-    private fun payloadWithValue(value: String) = PatchProfilePayload(
+    private fun payloadWithValue(value: Any) = PatchProfilePayload(
         bundles = listOf(
             PatchProfilePayload.Bundle(
                 bundleUid = 1,

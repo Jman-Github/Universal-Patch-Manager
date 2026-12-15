@@ -666,6 +666,14 @@ fun AdvancedSettingsScreen(
                 }
                 ExpressiveSettingsDivider()
                 SettingsSearchHighlight(
+                    targetKey = R.string.gitlab_bundle_token,
+                    activeKey = highlightTarget,
+                    onHighlightComplete = { highlightTarget = null }
+                ) { highlightModifier ->
+                    GitLabBundleTokenItem(highlightModifier, viewModel.viewModelScope)
+                }
+                ExpressiveSettingsDivider()
+                SettingsSearchHighlight(
                     targetKey = R.string.include_github_pat_in_exports_label,
                     activeKey = highlightTarget,
                     onHighlightComplete = { highlightTarget = null }

@@ -6,6 +6,17 @@ import kotlin.test.assertTrue
 
 class BundleVersionTest {
     @Test
+    fun calendarTagsStayStableWithoutChangingVersionOrder() {
+        assertFalse(isBundlePrereleaseTag("2026-12-10"))
+        assertFalse(isBundlePrereleaseTag("v2024-02-29+build-7"))
+        assertTrue(isBundlePrereleaseTag("2026-02-29"))
+        assertTrue(isBundlePrereleaseTag("2026-12-10-rc.1"))
+        assertTrue(isBundlePrereleaseTag("v1.2.3-1"))
+        assertTrue(isRemoteBundleVersionUpdate("2026-12-10", "2026-12-09", null, true))
+        assertFalse(isRemoteBundleVersionUpdate("2026-12-09", "2026-12-10", null, true))
+    }
+
+    @Test
     fun latestDoesNotOfferTheOlderStableVersionsFromIssue780() {
         assertFalse(isRemoteBundleVersionUpdate("4.3.0", "v4.4.0-dev.2", null, true))
         assertFalse(isRemoteBundleVersionUpdate("1.47.0", "v1.47.1-dev.1", null, true))

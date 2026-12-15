@@ -5,6 +5,8 @@ import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.data.room.AppDatabase
 import app.universal.patch.manager.data.room.options.Option
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.domain.batch.retainedBatchSelectionPayloads
+import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.util.tag
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -15,6 +17,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -22,7 +25,9 @@ import kotlinx.serialization.json.JsonPrimitive
 
 class PatchOptionInputManager(
     db: AppDatabase,
-    private val filesystem: Filesystem
+    private val filesystem: Filesystem,
+    private val prefs: PreferencesManager,
+    private val json: Json
 ) {
     private val optionDao = db.optionDao()
     private val patchProfileDao = db.patchProfileDao()
@@ -52,9 +57,8 @@ class PatchOptionInputManager(
     }
 
     /**
-     * Serializes database changes that can add or remove provider-backed input references, then
-     * reclaims inputs only after the change commits. Profiles and installed-app snapshots are
-     * included because they can retain option values after the regular saved options are reset.
+     * Serialize database and saved batch result changes with cleanup. Reclaim inputs only
+     * after the change commits and no saved option or snapshot still references them.
      */
     suspend fun <T> updateReferences(mutation: suspend () -> T): T =
         withContext(Dispatchers.IO) {
@@ -112,11 +116,13 @@ class PatchOptionInputManager(
 
     private suspend fun pruneUnreferencedInputs() {
         try {
+            val savedResults = listOf(prefs.lastBatchPatchResult.get(), prefs.lastAutoPatchResult.get())
             val retainedPaths = collectReferencedPatchOptionInputPaths(
                 optionValues = optionDao.getAllValues(),
                 payloads = buildList {
                     patchProfileDao.getAll().mapTo(this) { it.payload }
                     installedAppDao.getAllSnapshot().mapNotNullTo(this) { it.selectionPayload }
+                    addAll(retainedBatchSelectionPayloads(json, savedResults))
                 }
             )
             filesystem.prunePatchOptionInputs(retainedPaths)
@@ -161,6 +167,7 @@ internal fun collectStringValues(value: Any?): Set<String> = buildSet {
     fun collect(candidate: Any?) {
         when (candidate) {
             is String -> add(candidate)
+            is PatchProfilePayload -> addPayload(candidate) // Only option values, not labels or bundle addresses.
             is Map<*, *> -> candidate.values.forEach(::collect)
             is Iterable<*> -> candidate.forEach(::collect)
             is Array<*> -> candidate.forEach(::collect)

@@ -63,14 +63,23 @@ abstract class OptionDao {
     @Query("DELETE FROM options WHERE `group` = :groupId")
     protected abstract suspend fun clearGroup(groupId: Int)
 
-    @Query("DELETE FROM options WHERE `group` = :groupId AND patch_name NOT IN (:preserve)")
-    protected abstract suspend fun clearExcept(groupId: Int, preserve: Set<String>)
+    @Query("SELECT DISTINCT patch_name FROM options WHERE `group` = :groupId")
+    protected abstract suspend fun storedNames(groupId: Int): List<String>
+
+    @Query("DELETE FROM options WHERE `group` = :groupId AND patch_name IN (:names)")
+    protected abstract suspend fun clearPatches(groupId: Int, names: List<String>)
 
     @Transaction
     open suspend fun updateOptions(options: Map<Int, List<Option>>, preserve: Map<Int, Set<String>> = emptyMap()) =
         options.forEach { (groupId, options) ->
             val kept = preserve[groupId].orEmpty()
-            if (kept.isEmpty()) clearGroup(groupId) else clearExcept(groupId, kept)
+            if (kept.isEmpty()) {
+                clearGroup(groupId)
+            } else {
+                // The preservation set includes aliases and can exceed SQLite's bind limit.
+                // Chunk positive deletions, never a NOT IN list that could delete the next chunk.
+                (storedNames(groupId) - kept).chunked(900).forEach { clearPatches(groupId, it) }
+            }
             insertOptions(options.filter { it.patchName !in kept })
         }
 }

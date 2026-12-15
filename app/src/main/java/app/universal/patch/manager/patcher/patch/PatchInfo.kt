@@ -21,6 +21,11 @@ data class PatchInfo(
     // Selection and option keys use name; runtimes may supply a separate readable title.
     val displayName: String = name,
     val category: String? = null,
+    // Only the Morphe protocol defines this migration from old name-only selection/option keys.
+    val legacyMorpheName: String? = null,
+    val formerMorpheIds: List<String> = emptyList(),
+    // The SDK permits any-package targets alongside named targets. A null factor matches every build.
+    val anyPackageFormFactors: Set<String?> = emptySet(),
 ) {
 
     // Code adapted from Morphe, see third-party/NOTICE for more information.
@@ -54,9 +59,10 @@ data class PatchInfo(
     }
 
     fun compatibleWith(packageName: String) =
-        compatiblePackages?.any { it.packageName == packageName } ?: true
+        anyPackageFormFactors.isNotEmpty() || compatiblePackages?.any { it.packageName == packageName } != false
 
     fun supports(packageName: String, versionName: String?, versionCode: Long? = null): Boolean {
+        if (anyPackageFormFactors.isNotEmpty()) return true // An any-package SDK target has no version restriction.
         val packages = compatiblePackages ?: return true // Universal patch
 
         return packages.any { pkg ->
@@ -83,11 +89,20 @@ data class PatchInfo(
         compatiblePackages?.map { it.packageName to it.versions }?.toSet())
 
     companion object {
-        fun fromMorpheMetadata(metadata: Map<String, Any?>, preserveDouble: Boolean = false): PatchInfo {
+        fun fromMorpheMetadata(
+            metadata: Map<String, Any?>, preserveDouble: Boolean = false, morpheSelectionIds: Boolean = false
+        ): PatchInfo {
             val name = (metadata["name"] as? String).orEmpty()
+            val selectionId = if (morpheSelectionIds) metadata["selectionId"] as? String ?: name else name
             val description = metadata["description"] as? String
             val include = metadata["use"] as? Boolean ?: true
-            val compatiblePackages = (metadata["compatiblePackages"] as? List<*>)
+            val targets = metadata["compatiblePackages"] as? List<*>
+            val anyPackageFactors = if (!morpheSelectionIds) emptySet() else buildSet<String?> {
+                for (row in targets.orEmpty().filterIsInstance<Map<*, *>>()) {
+                    if (row.containsKey("packageName") && row["packageName"] == null) add(row["formFactor"] as? String)
+                }
+            }
+            val compatiblePackages = targets
                 ?.mapNotNull { entry ->
                     val map = entry as? Map<*, *> ?: return@mapNotNull null
                     val packageName = map["packageName"] as? String ?: return@mapNotNull null
@@ -130,14 +145,18 @@ data class PatchInfo(
                 ?.takeIf { it.isNotEmpty() }
 
             return PatchInfo(
-                name,
+                selectionId,
                 description,
                 include,
                 compatiblePackages,
                 options,
                 availability,
                 displayName = (metadata["displayName"] as? String)?.takeIf { it.isNotBlank() } ?: name,
-                category = (metadata["category"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                category = (metadata["category"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
+                legacyMorpheName = name.takeIf { it != selectionId },
+                anyPackageFormFactors = anyPackageFactors,
+                formerMorpheIds = if (morpheSelectionIds) (metadata["formerSelectionIds"] as? List<*>)
+                    ?.filterIsInstance<String>().orEmpty() else emptyList()
             )
         }
 

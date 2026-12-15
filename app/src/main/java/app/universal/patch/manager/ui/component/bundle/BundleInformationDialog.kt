@@ -71,9 +71,13 @@ import app.universal.patch.manager.patcher.patch.PatchBundleType
 import app.universal.patch.manager.data.platform.NetworkInfo
 import app.universal.patch.manager.domain.bundles.LocalPatchBundle
 import app.universal.patch.manager.domain.bundles.JsonPatchBundle
+import app.universal.patch.manager.domain.bundles.RepositoryBundleSettings
+import app.universal.patch.manager.domain.repository.BundleUpdateNetworkBlock
+import app.universal.patch.manager.ui.screen.MeteredDownloadConfirmationDialog
 import app.universal.patch.manager.domain.bundles.PatchBundleChangelogEntry
 import app.universal.patch.manager.domain.bundles.PatchBundleSource
 import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
+import app.universal.patch.manager.domain.manager.GitLabCredentialReadException
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.domain.repository.PatchBundleRepository.DisplayNameUpdateResult
@@ -119,7 +123,10 @@ fun BundleInformationDialog(
     var viewBundleChangelogHistory by remember { mutableStateOf(false) }
     var showForceUpdateDialog by rememberSaveable { mutableStateOf(false) }
     var showVersionDialog by rememberSaveable(src.uid) { mutableStateOf(false) }
-    var changelogHistory by remember { mutableStateOf<List<PatchBundleChangelogEntry>>(emptyList()) }
+    var changelogHistoryRefreshKey by remember { mutableStateOf(0) }
+    var changelogHistory by remember(src.uid, src.updatedAt, viewBundleChangelogHistory) {
+        mutableStateOf<List<PatchBundleChangelogEntry>>(emptyList())
+    }
     var changelogHistoryFetchedOnce by remember { mutableStateOf(false) }
     var changelogHistoryLoading by remember { mutableStateOf(false) }
     var changelogHistoryError by remember { mutableStateOf<Throwable?>(null) }
@@ -156,40 +163,46 @@ fun BundleInformationDialog(
 
     fun onAutoUpdateChange(new: Boolean) = composableScope.launch {
         with(bundleRepo) {
-            src.asRemoteOrNull?.setAutoUpdate(new)
+            src.asRemoteOrNull?.setAutoUpdate(new, userInitiated = true)
         }
     }
 
     fun onSearchUpdateChange(new: Boolean) = composableScope.launch {
         with(bundleRepo) {
-            src.asRemoteOrNull?.setSearchUpdate(new)
+            src.asRemoteOrNull?.setSearchUpdate(new, userInitiated = true)
         }
     }
 
-    fun onRepositoryPrereleasesChange(new: Boolean) = composableScope.launch {
-        with(bundleRepo) {
-            (src as? JsonPatchBundle)?.updateRepositorySelection { current ->
-                current.repositorySettings.copy(usePrereleases = new, useLatest = false)
-            }
-        }
+    var meteredSelection by remember(src.uid, (src as? JsonPatchBundle)?.releaseSelectionKey) {
+        mutableStateOf<(() -> Unit)?>(null)
+    }
+    meteredSelection?.let { confirmed ->
+        MeteredDownloadConfirmationDialog(onDismiss = { meteredSelection = null }, onDownloadAnyways = confirmed)
     }
 
-    fun onRepositoryLatestChange(new: Boolean) = composableScope.launch {
-        with(bundleRepo) {
-            (src as? JsonPatchBundle)?.updateRepositorySelection { current ->
-                current.repositorySettings.copy(useLatest = new)
-            }
+    fun requestSelection(transform: (JsonPatchBundle) -> RepositoryBundleSettings) = composableScope.launch {
+        val bundle = src as? JsonPatchBundle ?: return@launch
+        val settings = transform(bundle)
+        val pickVersion = settings.useSpecificVersion && settings.selectedVersion == null
+        suspend fun applySelection(confirmed: Boolean) {
+            val accepted = with(bundleRepo) { bundle.updateRepositorySelection(confirmed, transform) }
+            if (accepted && pickVersion) showVersionDialog = true
         }
+        // Turning on an empty pin only fetches the list of versions, not a bundle.
+        if (!pickVersion && settings != bundle.repositorySettings &&
+            bundleRepo.downloadNetworkBlock() == BundleUpdateNetworkBlock.METERED
+        ) {
+            meteredSelection = { composableScope.launch { applySelection(true) } }
+        } else applySelection(false)
     }
 
-    fun onVersionSelectionChange(enabled: Boolean) = composableScope.launch {
-        val accepted = with(bundleRepo) {
-            (src as? JsonPatchBundle)?.updateRepositorySelection { current ->
-                current.repositorySettings.withVersionSelection(enabled)
-            }
-        } == true
-        if (accepted && enabled && (src as? JsonPatchBundle)?.selectedVersion == null) showVersionDialog = true
+    fun onRepositoryPrereleasesChange(new: Boolean) = requestSelection {
+        it.repositorySettings.copy(usePrereleases = new, useLatest = false)
     }
+
+    fun onRepositoryLatestChange(new: Boolean) = requestSelection { it.repositorySettings.copy(useLatest = new) }
+
+    fun onVersionSelectionChange(enabled: Boolean) = requestSelection { it.repositorySettings.withVersionSelection(enabled) }
 
     if (showVersionDialog && src is JsonPatchBundle && src.useSpecificVersion) {
         BundleVersionDialog(
@@ -197,13 +210,7 @@ fun BundleInformationDialog(
             onDismiss = { showVersionDialog = false },
             onSelect = { asset ->
                 showVersionDialog = false
-                composableScope.launch {
-                    with(bundleRepo) {
-                        src.updateRepositorySelection { current ->
-                            current.repositorySettings.withVersionSelection(true, asset)
-                        }
-                    }
-                }
+                requestSelection { it.repositorySettings.withVersionSelection(true, asset) }
             }
         )
     }
@@ -218,26 +225,6 @@ fun BundleInformationDialog(
         }
     }
 
-    fun refreshChangelogHistory() {
-        changelogHistoryError = null
-        composableScope.launch {
-            changelogHistoryLoading = true
-            changelogHistory = bundleRepo.getChangelogHistory(src)
-            try {
-                changelogHistory = if (historicalChangelogSource != null) {
-                    bundleRepo.synchronizeChangelogHistory(historicalChangelogSource)
-                } else {
-                    bundleRepo.getChangelogHistory(src)
-                }
-                changelogHistoryFetchedOnce = supportsHistoricalChangelog
-            } catch (t: Throwable) {
-                changelogHistoryError = t
-            } finally {
-                changelogHistoryLoading = false
-            }
-        }
-    }
-
     LaunchedEffect(autoOpenReleaseRequest) {
         autoOpenReleaseRequest?.let {
             openBundleReleasePage(src, releasePages, networkInfo, context, uriHandler)
@@ -245,9 +232,29 @@ fun BundleInformationDialog(
         }
     }
 
-    LaunchedEffect(src.uid, src.updatedAt) {
-        changelogHistory = bundleRepo.getChangelogHistory(src)
-        changelogHistoryFetchedOnce = changelogHistory.size > 1
+    LaunchedEffect(
+        viewBundleChangelogHistory, historicalChangelogSource,
+        src.uid, src.updatedAt, changelogHistoryRefreshKey
+    ) {
+        if (historicalChangelogSource == null) return@LaunchedEffect
+        changelogHistoryLoading = true
+        changelogHistoryError = null
+        changelogHistory = emptyList()
+        changelogHistoryFetchedOnce = false
+        try {
+            changelogHistory = bundleRepo.getChangelogHistory(src)
+            if (viewBundleChangelogHistory) {
+                changelogHistory = bundleRepo.synchronizeChangelogHistory(historicalChangelogSource)
+            }
+            changelogHistoryFetchedOnce = viewBundleChangelogHistory || changelogHistory.size > 1
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (error is GitLabCredentialReadException) changelogHistory = emptyList()
+            changelogHistoryError = error
+        } finally {
+            changelogHistoryLoading = false
+        }
     }
 
     if (viewCurrentBundlePatches) {
@@ -278,18 +285,12 @@ fun BundleInformationDialog(
         }
     }
 
-    LaunchedEffect(viewBundleChangelogHistory, supportsHistoricalChangelog, src.uid, src.updatedAt) {
-        if (viewBundleChangelogHistory && supportsHistoricalChangelog) {
-            refreshChangelogHistory()
-        }
-    }
-
     if (viewBundleChangelogHistory && supportsHistoricalChangelog) {
         BundleChangelogHistoryDialog(
             entries = changelogHistory.drop(1),
             isRefreshing = changelogHistoryLoading,
             error = changelogHistoryError,
-            onRetry = { refreshChangelogHistory() },
+            onRetry = { changelogHistoryRefreshKey++ },
             onDismissRequest = { viewBundleChangelogHistory = false }
         )
     }
@@ -672,6 +673,8 @@ fun BundleInformationDialog(
                             val hasPrevious = previousEntries.isNotEmpty()
                             val previousSupportingText = when {
                                 changelogHistoryLoading -> stringResource(R.string.changelog_loading)
+                                changelogHistoryError != null && !hasPrevious ->
+                                    stringResource(R.string.bundle_changelog_error, changelogHistoryError?.simpleMessage().orEmpty())
                                 hasPrevious -> stringResource(R.string.bundle_view_previous_changelogs)
                                 changelogHistoryFetchedOnce && changelogHistoryError == null ->
                                     stringResource(R.string.bundle_previous_changelogs_empty)

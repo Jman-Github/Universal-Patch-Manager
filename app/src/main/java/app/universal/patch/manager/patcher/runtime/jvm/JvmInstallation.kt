@@ -17,6 +17,10 @@ import android.os.Build
 import android.util.Log
 import app.universal.patch.manager.BuildConfig
 import app.universal.patch.manager.network.runtime.PatcherRuntimeKind
+import app.universal.patch.manager.network.runtime.SHARED_JVM_IMAGE_DIRECTORY
+import app.universal.patch.manager.network.runtime.sharedJvmAbi
+import app.universal.patch.manager.network.runtime.sharedJvmImageAssets
+import app.universal.patch.manager.network.runtime.sharedJvmModuleDeltaAsset
 import app.universal.patch.manager.patcher.runtime.PatcherRuntimePluginRegistry
 import java.util.zip.ZipFile
 import java.io.InputStream
@@ -53,10 +57,10 @@ class JvmInstallation(private val app: Application) {
     private val launcher = nativeDirectory.resolve("libjava_exec.so")
 
     private fun abi(pack: File): String? {
-        val target = ABIS_BY_INSTRUCTION_SET[nativeDirectory.name] ?: return null
+        val target = sharedJvmAbi(nativeDirectory) ?: return null
         if (!launcher.canExecute()) return null
         return ZipFile(pack).use { zip ->
-            target.takeIf { zip.getEntry("assets/$RUNTIME_DIR/$it.zip.xz") != null }
+            target.takeIf { sharedJvmImageAssets(it).all { asset -> (zip.getEntry("assets/$asset")?.size ?: 0L) > 0L } }
         }
     }
 
@@ -165,8 +169,8 @@ class JvmInstallation(private val app: Application) {
     // Ship the module image once; rebuild ABI-specific differences before publishing the runtime.
     private fun unpackImage(pack: File, abi: String, image: File) {
         image.parentFile?.mkdirs()
-        val delta = "$abi.modules.delta.xz"
-        if (ZipFile(pack).use { it.getEntry("assets/$ASSETS_DIR/$delta") } == null) {
+        val delta = sharedJvmModuleDeltaAsset(abi)
+        if (delta == null) {
             unpackXz(pack, "modules.xz", image)
             return
         }
@@ -174,7 +178,7 @@ class JvmInstallation(private val app: Application) {
         try {
             unpackXz(pack, "modules.xz", base)
             RandomAccessFile(base, "r").use { baseImage ->
-                XZInputStream(openAsset(pack, "$ASSETS_DIR/$delta").buffered()).use { input ->
+                XZInputStream(openAsset(pack, delta).buffered()).use { input ->
                     image.outputStream().buffered().use { JvmImageDelta.apply(baseImage, input, it) }
                 }
             }
@@ -215,8 +219,7 @@ class JvmInstallation(private val app: Application) {
         const val ROOT_DIR = "jvm"
         const val ASSETS_DIR = "jvm"
         // The installed launcher and support image must use the same OpenJDK build.
-        const val RUNTIME_DIR = "$ASSETS_DIR/bionic-jdk-25.0.5.1-1"
+        const val RUNTIME_DIR = SHARED_JVM_IMAGE_DIRECTORY
         const val STAGING_SUFFIX = ".staging"
-        val ABIS_BY_INSTRUCTION_SET = mapOf("arm" to "armeabi-v7a", "arm64" to "arm64-v8a", "x86_64" to "x86_64")
     }
 }

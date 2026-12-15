@@ -3,25 +3,25 @@ package app.universal.patch.manager.domain.repository
 import app.universal.patch.manager.network.dto.GitHubAsset
 import app.universal.patch.manager.network.dto.GitHubRelease
 
-/**
- * Histories arrive newest first. Prefer a stable release for each plugin, while
- * allowing plugins that have only shipped in prereleases to be discovered.
- */
-internal fun selectRuntimePluginAssets(
-    releases: List<GitHubRelease>,
-    selector: (GitHubAsset) -> String?
-): List<Pair<GitHubRelease, GitHubAsset>> {
-    val seen = mutableSetOf<String>()
-    return releases.filterNot { it.draft }
-        .sortedBy { it.prerelease }
-        .flatMap { release ->
-            release.assets.mapNotNull { asset ->
-                val key = selector(asset) ?: return@mapNotNull null
-                if (seen.add(key)) release to asset else null
+/** Newest first across all pages. Keep only the best stable or prerelease asset per selector. */
+internal class RuntimePluginAssetSelection(private val selector: (GitHubAsset) -> String?) {
+    private val stable = linkedMapOf<String, Pair<GitHubRelease, GitHubAsset>>()
+    private val preview = linkedMapOf<String, Pair<GitHubRelease, GitHubAsset>>()
+
+    fun add(release: GitHubRelease) {
+        if (release.draft) return
+        for (asset in release.assets) {
+            val key = selector(asset) ?: continue
+            if (key in stable) continue
+            if (release.prerelease) preview.putIfAbsent(key, release to asset) else {
+                stable[key] = release to asset
+                preview.remove(key)
             }
         }
-}
+    }
 
+    fun assets() = stable.values + preview.values
+}
 
 // Manager APKs share releases with runtime plugins; skip both branding generations.
 internal fun isRuntimePluginAssetName(name: String): Boolean =

@@ -11,7 +11,9 @@ data class PatchBundleChangelogEntry(
     val description: String,
     val publishedAtMillis: Long? = null,
     val pageUrl: String? = null,
-    val hasReleaseBody: Boolean = false
+    val hasReleaseBody: Boolean = false,
+    // Only an explicitly anonymous GitLab description is portable. Never export a generation ID.
+    val gitLabNotesPublic: Boolean? = null
 ) {
     companion object {
         fun fromAsset(
@@ -27,7 +29,8 @@ data class PatchBundleChangelogEntry(
                 description = asset.description,
                 publishedAtMillis = publishedAt,
                 pageUrl = asset.pageUrl,
-                hasReleaseBody = hasReleaseBody
+                hasReleaseBody = hasReleaseBody,
+                gitLabNotesPublic = asset.gitLabNotesGeneration?.isEmpty()
             )
         }
     }

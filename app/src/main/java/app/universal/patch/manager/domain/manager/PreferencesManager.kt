@@ -1,14 +1,19 @@
 package app.universal.patch.manager.domain.manager
 
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.util.Log
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import app.universal.patch.manager.R
 import app.universal.patch.manager.domain.bundles.BundleDiscoveryState
+import app.universal.patch.manager.domain.manager.base.BasePreference
 import app.universal.patch.manager.domain.manager.base.BasePreferencesManager
 import app.universal.patch.manager.domain.manager.base.EditorContext
+import app.universal.patch.manager.domain.manager.base.Preference
 import app.universal.patch.manager.patcher.logger.PatcherLogMode
 import app.universal.patch.manager.ui.theme.Theme
 import app.universal.patch.manager.util.ExportNameFormatter
@@ -59,6 +64,7 @@ class PreferencesManager(
     context: Context
 ) : BasePreferencesManager(context) {
     companion object {
+        internal const val MANAGER_NOTIFICATION_ID = 9003
         private val MANAGER_PRERELEASE_VERSION_REGEX = Regex("""\d+\.\d+\.\d+-.+""")
         private fun isManagerPrereleaseVersion(versionName: String): Boolean =
             MANAGER_PRERELEASE_VERSION_REGEX.matches(
@@ -321,7 +327,7 @@ class PreferencesManager(
     val runtimeRestoreRequest = stringPreference("runtime_restore_request", "")
     val runtimeSetupSelection = stringSetPreference("runtime_setup_selection", emptySet())
     val firstLaunch = booleanPreference("first_launch", true)
-    val managerAutoUpdates = booleanPreference("manager_auto_updates", false)
+    val managerAutoUpdates = managerNotificationPreference("manager_auto_updates") { enabled -> !enabled }
     val showManagerUpdateDialogOnLaunch = booleanPreference("show_manager_update_dialog_on_launch", true)
     val showManagerUpdateChangelog = booleanPreference("show_manager_update_changelog", true)
     val announcementSystemEnabled = booleanPreference("announcement_system_enabled", false)
@@ -342,7 +348,7 @@ class PreferencesManager(
     val notifiedAnnouncements = stringSetPreference("notified_announcements", emptySet())
     val selectedAnnouncementTags =
         stringSetPreference("selected_announcement_tags", DEFAULT_ANNOUNCEMENT_TAGS)
-    val useManagerPrereleases = booleanPreference("manager_prereleases", false)
+    val useManagerPrereleases = managerNotificationPreference("manager_prereleases") { true }
     private val managerPrereleaseAutoEnabledVersion =
         stringPreference("manager_prerelease_auto_enabled_version", "")
     // Read only while migrating a previously installed API source.
@@ -390,6 +396,28 @@ class PreferencesManager(
         DEFAULT_BUNDLE_CHANGELOG_STORAGE_LIMIT
     )
     val pendingManagerUpdateVersionCode = intPreference("pending_manager_update_version_code", -1)
+    private val managerNotificationService by lazy { context.getSystemService(NotificationManager::class.java) }
+
+    // Both Preference.update() and bulk settings edits go through this write in DataStore's
+    // serialized transaction, just like the worker's final check and notification post.
+    private fun managerNotificationPreference(
+        name: String,
+        invalidatesNotification: (Boolean) -> Boolean
+    ): Preference<Boolean> = object : BasePreference<Boolean>(dataStore, false) {
+        override val key = booleanPreferencesKey(name)
+
+        override fun MutablePreferences.write(value: Boolean) {
+            if (read() != value && invalidatesNotification(value)) {
+                clearPendingManagerUpdate(EditorContext(this))
+            }
+            this[key] = value
+        }
+    }
+
+    internal fun clearPendingManagerUpdate(editor: EditorContext) {
+        managerNotificationService.cancel(MANAGER_NOTIFICATION_ID)
+        with(editor) { pendingManagerUpdateVersionCode.value = -1 }
+    }
 
     val disablePatchVersionCompatCheck = booleanPreference("disable_patch_version_compatibility_check", false)
     val disableSelectionWarning = booleanPreference("disable_selection_warning", false)

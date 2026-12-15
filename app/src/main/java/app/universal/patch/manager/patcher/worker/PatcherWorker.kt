@@ -51,6 +51,8 @@ import app.universal.patch.manager.patcher.WRITE_APK_DEX_GROUP_TITLE
 import app.universal.patch.manager.patcher.isDexCompileGroupTitle
 import app.universal.patch.manager.patcher.toSafeRemoteError
 import app.universal.patch.manager.patcher.logger.Logger
+import app.universal.patch.manager.patcher.logger.PatchRunWarnings
+import app.universal.patch.manager.patcher.logger.PatchWarningCollector
 import app.universal.patch.manager.patcher.logger.LogLevel
 import app.universal.patch.manager.patcher.logger.allows
 import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
@@ -132,8 +134,7 @@ class PatcherWorker(
     private var activeSplitMergeRuntime: SplitMergeRuntime? = null
     @Volatile
     private var patchNotificationSteps: List<String> = emptyList()
-    @Volatile
-    private var patchExecutionOrder: List<Int> = emptyList()
+    private val patchExecution = PatchExecutionProgress()
     @Volatile
     private var foregroundStarted: Boolean = false
     @Volatile
@@ -214,9 +215,14 @@ class PatcherWorker(
         val queueSize: Int? = null,
         val appName: String? = null,
         val allowBackgroundExecution: Boolean = false,
-        val signatureMetadataOutput: String? = null
-    ) {
+        val signatureMetadataOutput: String? = null,
+        val onPatchWarnings: (PatchRunWarnings) -> Unit = {}
+    ) : AutoCloseable {
         val packageName get() = input.packageName
+
+        override fun close() {
+            preparedInput?.cleanup?.invoke()
+        }
     }
 
     data class SplitSelection(
@@ -358,7 +364,10 @@ class PatcherWorker(
         is StepId.ExecutePatch -> {
             patchNotificationSteps.getOrNull(step.index)?.takeIf { it.isNotBlank() } ?: run {
                 if (totalPatchCount > 0) {
-                    val current = (step.index + 1).coerceIn(1, totalPatchCount)
+                    val position = if (activePatchBundleType == PatchBundleType.MORPHE) {
+                        patchExecution.notificationIndex(activePatchBundleType, step.index)
+                    } else step.index
+                    val current = (position + 1).coerceIn(1, totalPatchCount)
                     "${applicationContext.getString(R.string.execute_patches)} ($current/$totalPatchCount)"
                 } else {
                     applicationContext.getString(R.string.execute_patches)
@@ -502,9 +511,7 @@ class PatcherWorker(
         if (totalPatchCount <= 0) {
             return progressInRange(EXECUTE_PATCHES_START, EXECUTE_PATCHES_END, fraction)
         }
-        val executionIndex = if (activePatchBundleType == PatchBundleType.RESEAM) {
-            patchExecutionOrder.indexOf(stepId.index).coerceAtLeast(0)
-        } else stepId.index
+        val executionIndex = patchExecution.notificationIndex(activePatchBundleType, stepId.index)
         val currentPatch = executionIndex.coerceIn(0, totalPatchCount)
         val overallFraction =
             ((currentPatch.toFloat() + fraction.coerceIn(0f, 1f)) / totalPatchCount.toFloat())
@@ -559,11 +566,10 @@ class PatcherWorker(
     }
 
     private fun cancelForAppClosed(reason: String) {
-        if (!workerRepository.isActiveUniqueWork(UNIQUE_WORK_NAME, id)) return
+        if (!workerRepository.cancelUniqueWork(UNIQUE_WORK_NAME, expectedId = id)) return
 
         Log.d(tag, "$reason; cancelling active patching work")
         clearForegroundNotificationIfOwned()
-        workerRepository.cancelUniqueWork(UNIQUE_WORK_NAME)
         cancelActiveRuntimes()
     }
 
@@ -839,6 +845,11 @@ class PatcherWorker(
             val patchStepId = event.stepId as? StepId.ExecutePatch ?: return
             failedPatchIndexes += patchStepId.index
         } else if (event is ProgressEvent.Completed || event is ProgressEvent.Started) {
+            if (activePatchBundleType == PatchBundleType.MORPHE &&
+                event is ProgressEvent.Started && event.stepId == StepId.LoadPatches
+            ) {
+                failedPatchIndexes.clear()
+            }
             (event.stepId as? StepId.ExecutePatch)?.let { patchStepId ->
                 failedPatchIndexes -= patchStepId.index
             }
@@ -865,7 +876,7 @@ class PatcherWorker(
             notificationProgressMax = persistedNotificationProgress?.max,
             memoryUsage = lastPatcherMemoryUsage,
             failedPatchIndexes = currentFailedPatchIndexes(),
-            patchExecutionOrder = patchExecutionOrder
+            patchExecutionOrder = patchExecution.snapshotOrder(activePatchBundleType, event)
         )
 
         workerRepository.updateActiveProgressSnapshot(id, snapshot)
@@ -1040,7 +1051,7 @@ class PatcherWorker(
             notificationProgressMax = persistedNotificationProgress?.max,
             memoryUsage = lastPatcherMemoryUsage,
             failedPatchIndexes = currentFailedPatchIndexes(),
-            patchExecutionOrder = patchExecutionOrder
+            patchExecutionOrder = patchExecution.order
         )
 
         workerRepository.updateActiveProgressSnapshot(id, snapshot)
@@ -1060,7 +1071,7 @@ class PatcherWorker(
         notificationProgressCurrent = notificationProgress?.current,
         notificationProgressMax = notificationProgress?.max,
         memoryUsage = lastPatcherMemoryUsage,
-        patchExecutionOrder = patchExecutionOrder
+        patchExecutionOrder = patchExecution.order
     )
 
     private fun buildWriteApkLogEvent(rawMessage: String): ProgressEvent.Progress? {
@@ -1413,33 +1424,32 @@ class PatcherWorker(
         }
 
         try {
-            val args = workerRepository.claimInput(this)
-            allowBackgroundExecution = args.allowBackgroundExecution
-            backgroundExecutionActive = allowBackgroundExecution
-            clearBackgroundExecutionRequested()
-            batchQueueLabel = args.queuePosition?.let { position ->
-                args.queueSize?.let { size ->
-                    applicationContext.getString(
-                        R.string.batch_patch_notification_queue_progress,
-                        position,
-                        size
-                    )
+            workerRepository.claimInput(this).use { args ->
+                allowBackgroundExecution = args.allowBackgroundExecution
+                backgroundExecutionActive = allowBackgroundExecution
+                clearBackgroundExecutionRequested()
+                batchQueueLabel = args.queuePosition?.let { position ->
+                    args.queueSize?.let { size ->
+                        applicationContext.getString(
+                            R.string.batch_patch_notification_queue_progress,
+                            position,
+                            size
+                        )
+                    }
                 }
+                batchAppLabel = args.appName?.trim()?.takeIf(String::isNotBlank)
+                val totalPatchCount = args.selectedPatches.values.sumOf { it.size }
+                primeNotificationSplitFlow(args.input)
+
+                try {
+                    updateForegroundNotification(event = null, totalPatchCount = totalPatchCount)
+                } catch (e: Exception) {
+                    Log.d(tag, "Failed to publish initial patching notification:", e)
+                }
+
+                updateWorkerProgressState(active = true)
+                runPatcher(args, totalPatchCount)
             }
-            batchAppLabel = args.appName?.trim()?.takeIf(String::isNotBlank)
-            val totalPatchCount = args.selectedPatches.values.sumOf { it.size }
-            primeNotificationSplitFlow(args.input)
-
-            try {
-                updateForegroundNotification(event = null, totalPatchCount = totalPatchCount)
-            } catch (e: Exception) {
-                Log.d(tag, "Failed to publish initial patching notification:", e)
-            }
-
-            updateWorkerProgressState(active = true)
-            val result = runPatcher(args, totalPatchCount)
-
-            result
         } finally {
             workerFinished.set(true)
             backgroundExecutionActive = false
@@ -1457,7 +1467,7 @@ class PatcherWorker(
     }
 
     private suspend fun runPatcher(args: Args, totalPatchCount: Int): Result {
-        patchExecutionOrder = emptyList()
+        patchExecution.reset()
         cleanupTemporarySplitArtifacts()
         lastPatcherMemoryUsage = null
         requestedPatcherMemoryLimitMb = null
@@ -1508,15 +1518,7 @@ class PatcherWorker(
                     ))
                 } ?: rawEvent
             } else rawEvent
-            if (activePatchBundleType == PatchBundleType.RESEAM) {
-                if (event is ProgressEvent.Started && event.stepId == StepId.LoadPatches) {
-                    patchExecutionOrder = emptyList()
-                }
-                val patch = event.stepId as? StepId.ExecutePatch
-                if (patch != null && patch.index !in patchExecutionOrder) {
-                    patchExecutionOrder = patchExecutionOrder + patch.index
-                }
-            }
+            patchExecution.record(activePatchBundleType, event)
             val sequence = progressSequence.incrementAndGet()
             args.onEvent(
                 buildWorkerProgressUpdate(
@@ -1669,7 +1671,8 @@ class PatcherWorker(
                     input
                 }
             }
-            downloadCleanup = downloadResult.cleanup
+            // The claim scope owns prepared inputs, including failures before this point.
+            if (args.preparedInput == null) downloadCleanup = downloadResult.cleanup
             // A prepared selection can outlive the idle migration of its original path.
             val inputFile = SharedApkFiles.resolve(downloadResult.file)
             val patchingContext = currentCoroutineContext()
@@ -1883,9 +1886,18 @@ class PatcherWorker(
                     args.onEvent
                 )
             }
-            suspend fun executeSelectedRuntime(
-                attemptLogger: Logger
-            ) {
+            val warnings = PatchWarningCollector(reseam = bundleType == PatchBundleType.RESEAM)
+            val attemptLogger = object : Logger() {
+                override fun log(level: LogLevel, message: String) {
+                    warnings.log(level, message)
+                    workerLogger.log(level, message)
+                }
+            }
+            val runtimeEvents: (ProgressEvent) -> Unit = { event ->
+                warnings.progress(event)
+                eventDispatcher(event)
+            }
+            suspend fun executeSelectedRuntime() {
                 when (bundleType) {
                 PatchBundleType.MORPHE -> {
                     check(MorpheRuntimeAssets.isAvailable(applicationContext)) {
@@ -1902,7 +1914,7 @@ class PatcherWorker(
                         args.selectedPatches,
                         args.options,
                         attemptLogger,
-                        eventDispatcher,
+                        runtimeEvents,
                         runtimeMemoryUsageDispatcher,
                         effectiveStripNativeLibs,
                         effectiveSkipUnneededSplits
@@ -1915,7 +1927,7 @@ class PatcherWorker(
                     runtime.execute(
                         runtimeInputFile.absolutePath, patchedApk.absolutePath,
                         args.packageName, args.selectedPatches, args.options,
-                        attemptLogger, eventDispatcher, runtimeMemoryUsageDispatcher,
+                        attemptLogger, runtimeEvents, runtimeMemoryUsageDispatcher,
                         effectiveStripNativeLibs, effectiveSkipUnneededSplits
                     )
                 }
@@ -1935,7 +1947,7 @@ class PatcherWorker(
                         args.selectedPatches,
                         args.options,
                         attemptLogger,
-                        eventDispatcher,
+                        runtimeEvents,
                         runtimeMemoryUsageDispatcher,
                         effectiveStripNativeLibs,
                         effectiveSkipUnneededSplits
@@ -1959,7 +1971,7 @@ class PatcherWorker(
             }
             // Code adapted from Morphe, see third-party/NOTICE for more information
             // https://github.com/MorpheApp/morphe-manager/blob/a2c3d31bd7ab42e6bc4b9dd528ed856fc72fb948/app/src/main/java/app/morphe/manager/patcher/runtime/ProcessRuntime.kt
-            executeSelectedRuntime(workerLogger)
+            executeSelectedRuntime()
             val appliedPayload = appliedSelection?.confirmedPayload()
 
             if (args.skipApkSigning) {
@@ -2004,6 +2016,14 @@ class PatcherWorker(
             }.onFailure { error ->
                 Log.w(tag, "Failed to retain Repatch input for ${args.packageName}", error)
             }.getOrNull()
+            try {
+                args.onPatchWarnings(warnings.snapshot())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                // A diagnostic report is not part of the patched APK.
+                Log.w(tag, "Could not retain the patch warning report", error)
+            }
             val resultData = Data.Builder()
                 .putIntArray(FAILED_PATCH_INDEXES_KEY, currentFailedPatchIndexArray())
                 .apply {
