@@ -68,12 +68,14 @@ class BatchPlanResolver(
 ) {
     suspend fun resolve(
         packageNames: List<String>,
-        forcedUseMount: Boolean? = null
+        forcedUseMount: Boolean? = null,
+        planDownloads: Boolean = false,
     ): List<BatchPatchItem> = coroutineScope {
         packageNames.distinct().map { packageName ->
             async {
                 // Keyed by the requested target, so a retry resolves the same saved variant.
-                resolve(packageName, forcedUseMount = forcedUseMount).copy(key = packageName)
+                resolveItem(packageName, forcedUseMount = forcedUseMount, planDownloads = planDownloads)
+                    .copy(key = packageName)
             }
         }.awaitAll()
     }
@@ -149,6 +151,7 @@ class BatchPlanResolver(
         requested: BatchConfiguration? = null,
         recordedPackageName: String? = null,
         retry: BatchRunState? = null,
+        planDownloads: Boolean = false,
     ): BatchPatchItem = withContext(Dispatchers.IO) {
         patchBundleRepository.awaitReady()
         val (resolvedPackageName, installedRecord) = resolveBatchTarget(
@@ -402,13 +405,19 @@ class BatchPlanResolver(
         }
 
         if (input == null) {
-            return@withContext blocked(
+            val missing = blocked(
                 packageName = resolvedPackageName,
                 appName = appName(installedInfo, resolvedPackageName),
                 state = BatchItemState.NEEDS_APK,
                 sourceEntryKey = sourceEntryKey,
                 signatureWorkflow = signatureWorkflow
             )
+            if (!planDownloads) return@withContext missing
+            // A saved variant needs an exact version code. Never substitute for an explicit profile APK.
+            if (profile != null || (installedRecord?.installType == InstallType.SAVED && targetVersionCode == null)) {
+                return@withContext missing.copy(batchDownloadHandled = true)
+            }
+            return@withContext missing.copy(version = targetVersion, versionCode = targetVersionCode)
         }
 
         val scopedBundles = patchBundleRepository.scopedBundleInfoFlow(

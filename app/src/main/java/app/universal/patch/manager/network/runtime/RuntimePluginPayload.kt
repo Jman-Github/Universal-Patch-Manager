@@ -12,9 +12,9 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipException
 
 // A launcher and an image from different OpenJDK releases are not interchangeable.
-internal const val SHARED_JVM_IMAGE_DIRECTORY = "jvm/bionic-jdk-25.0.5.1-2"
+internal const val SHARED_JVM_IMAGE_DIRECTORY = "jvm/bionic-jdk-25.0.5.1-3"
 
-// Protocol 2 ships the arm64 module image whole; each other JVM needs its own delta.
+// Since protocol 2 the arm64 module image ships whole; each other JVM needs its own delta.
 internal fun sharedJvmModuleDeltaAsset(abi: String): String? =
     if (abi == "arm64-v8a") null else "jvm/$abi.modules.delta.xz"
 

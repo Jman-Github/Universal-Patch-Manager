@@ -143,7 +143,13 @@ data class BatchPatchItem(
     val downloadBuildPatchKeys: PatchSelection = emptyMap(),
     // A picker save replaces this draft, including edits to patches that are now unchecked.
     val optionDraft: Options? = null,
+    // Preflight handled this missing input. Only ready items will run.
+    val batchDownloadHandled: Boolean = false,
 ) {
+    val batchDownloadFailed get() = batchDownloadHandled && input == null && state == BatchItemState.NEEDS_APK
+    internal val canReviewBatchDownload get() = state == BatchItemState.MISSING_PATCHES && canEditPatches &&
+        patchReview?.issue != null && !patchReview.versionMismatch && patchReview.missing.isEmpty() &&
+        patchReview.missingSources.isEmpty()
     internal val requestOptions: Options get() = optionDraft ?: options
     internal val pickerOptions: Options get() = patchReview?.options ?: requestOptions
     // Null tells the picker to keep following defaults, not to pin the current APK’s patch list.
@@ -371,7 +377,9 @@ internal fun BatchRunState.canStartBatchPatch(): Boolean =
             it.input is SelectedApp.Installed && resultBeforeRetry.installedDuringBatch(it.input.packageName)
         }) &&
         // A retry belongs to the original batch; successful siblings must not be patched again.
-        (scheduled || isUserBatchSelectionAllowed(if (resultBeforeRetry != null) items.size else runnable.size))
+        (scheduled || isUserBatchSelectionAllowed(if (resultBeforeRetry != null) items.size else items.count {
+            it.state.isRunnable || it.batchDownloadFailed || (it.batchDownloadHandled && it.canReviewBatchDownload)
+        }))
 
 /** Claim preflight before dispatching the worker; a second Start must not replace its job. */
 internal fun MutableStateFlow<BatchRunState?>.claimBatchStart(): BatchRunState? = getAndUpdate { state ->

@@ -7,7 +7,7 @@ import java.net.URI
 const val RUNTIME_HOST_PROTOCOL = 1
 const val RUNTIME_SETUP_VERSION = 2
 
-private const val SHARED_JVM_HOST_PROTOCOL = 2
+private const val SHARED_JVM_HOST_PROTOCOL = 3
 // Android's supported ABI list can include native-bridge translations. Match the directory
 // of the installed launcher, not the first JVM-capable ABI advertised by the device.
 internal fun sharedJvmAbi(nativeLibraryDir: File): String? = when (nativeLibraryDir.name) {
@@ -21,7 +21,7 @@ internal fun sharedJvmAbi(nativeLibraryDir: File): String? = when (nativeLibrary
 internal fun PatcherRuntimeKind.acceptsHostProtocol(protocols: IntRange, jvmAbi: String?): Boolean =
     if (this == PatcherRuntimeKind.SHARED_SUPPORT) {
         SHARED_JVM_HOST_PROTOCOL in protocols ||
-            (RUNTIME_HOST_PROTOCOL in protocols && jvmAbi == null)
+            (jvmAbi == null && (RUNTIME_HOST_PROTOCOL in protocols || 2 in protocols))
     } else RUNTIME_HOST_PROTOCOL in protocols
 
 @Serializable

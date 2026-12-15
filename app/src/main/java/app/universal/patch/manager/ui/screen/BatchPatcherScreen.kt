@@ -978,7 +978,10 @@ private fun BatchItemCard(
                     )
                 }
             }
-            item.message?.let {
+            val message = if (item.batchDownloadFailed && item.state == BatchItemState.NEEDS_APK) {
+                stringResource(R.string.batch_download_missing_failed)
+            } else item.message
+            message?.let {
                 Text(
                     text = it,
                     style = MaterialTheme.typography.bodySmall,

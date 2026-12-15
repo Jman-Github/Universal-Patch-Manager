@@ -277,6 +277,7 @@ class BatchPatchCoordinator(
     private val patchBundleRepository: PatchBundleRepository,
     private val patchOptionInputManager: PatchOptionInputManager,
     private val executionGate: BatchExecutionGate,
+    private val apkDownloader: BatchApkDownloader,
     private val json: Json
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -331,13 +332,15 @@ class BatchPatchCoordinator(
         job = scope.launch {
             var nextPhase = BatchPhase.PREFLIGHT
             val items = try {
-                resolver.resolve(
-                    packageNames,
-                    forcedUseMount = batchForcedUseMount(
-                        scheduled,
-                        prefs.autoPatchInstallWithShizuku.get()
-                    )
-                )
+                val forcedMount = batchForcedUseMount(scheduled, prefs.autoPatchInstallWithShizuku.get())
+                val enabled = prefs.downloadMissingBatchApks.get()
+                resolver.resolve(packageNames, forcedUseMount = forcedMount, planDownloads = enabled)
+                    .fillMissingBatchApks(enabled) { item ->
+                        apkDownloader.fetch(item) { file ->
+                            resolver.resolve(item.key, attachedFile = file, forcedUseMount = forcedMount)
+                                .copy(key = item.key)
+                        }
+                    }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -3147,6 +3150,7 @@ class BatchPatchCoordinator(
             fs.deleteRepatchInputStagingFile(item.repatchSourcePath)
         }
         mutableState.value = null
+        apkDownloader.clear()
         optionInputs.releaseAll()
         liveScheduledExecution = false
         releaseExecution()
@@ -3390,6 +3394,7 @@ class BatchPatchCoordinator(
                     )
                 }
             }
+            apkDownloader.clear()
             synchronized(this) { optionInputs.releaseAll() }
             activityRequestChannel.close()
             rootDowngradeRequestChannel.close()

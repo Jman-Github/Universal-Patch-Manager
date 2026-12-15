@@ -297,6 +297,7 @@ class RuntimePluginPayloadTest {
         val modules = "assets/jvm/modules.xz" to byteArrayOf(1)
         val image = "assets/$SHARED_JVM_IMAGE_DIRECTORY/arm64-v8a.zip.xz"
         for (candidate in listOf("assets/jvm/bionic-jdk-25.0.5.1-1/arm64-v8a.zip.xz" to byteArrayOf(1),
+            "assets/jvm/bionic-jdk-25.0.5.1-2/arm64-v8a.zip.xz" to byteArrayOf(1),
             "assets/$SHARED_JVM_IMAGE_DIRECTORY/x86_64.zip.xz" to byteArrayOf(1), image to byteArrayOf())) {
             withApk(archive(tools, modules, candidate)) { apk ->
                 val error = assertThrows(IllegalArgumentException::class.java) {

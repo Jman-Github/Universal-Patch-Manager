@@ -65,6 +65,8 @@ fun main() {
         check(results(query).any { it.title == R.string.downloader_catalog_title &&
             it.targetId == it.title && it.destination == Settings.Downloads }) { query }
     }
+    check(results("batch download missing").any { it.title == R.string.batch_download_missing_title &&
+        it.targetId == it.title && it.destination == Settings.Downloads })
     check(results("app icons").any { it.title == R.string.manager_app_icon &&
         it.targetId == it.title && it.destination == Settings.General })
     check(results("patch profiles grid").any { it.title == R.string.profiles_tab_layout &&
@@ -126,8 +128,9 @@ compiler += deps + [a("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm")]
 java = Path(r"C:\Program Files\Java\jdk-17\bin\java.exe")
 cp = lambda paths: os.pathsep.join(map(str, paths))
 def xml_strings(locale):
-    return {e.attrib["name"]: e.text or "" for e in
-            ET.parse(ROOT / "app/src/main/res" / locale / "strings.xml").getroot() if e.tag == "string"}
+    return {e.attrib["name"]: e.text or ""
+            for path in (ROOT / "app/src/main/res" / locale).glob("*.xml")
+            for e in ET.parse(path).getroot() if e.tag == "string"}
 base_strings = xml_strings("values")
 with tempfile.TemporaryDirectory(prefix="settings-search-", dir=ROOT / "build") as directory:
     work = Path(directory)

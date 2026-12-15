@@ -115,7 +115,11 @@ data class PatchInfo(
                         ?.toImmutableSet()
                         ?.takeIf { it.isNotEmpty() }
                     val versionCodes = parseVersionCodes(map["versionCodes"])
-                    CompatiblePackage(packageName, versions, experimentalVersions, versionCodes, map["formFactor"] as? String)
+                    val pins = if (morpheSelectionIds) (map["signatures"] as? List<*>)
+                        ?.filterIsInstance<String>()?.map { it.lowercase(Locale.ROOT) }
+                        ?.filter { certificateDigest.matches(it) }?.toImmutableSet() else null
+                    CompatiblePackage(packageName, versions, experimentalVersions, versionCodes,
+                        map["formFactor"] as? String, pins)
                 }
                 ?.toImmutableList()
                 ?.takeIf { it.isNotEmpty() }
@@ -160,6 +164,8 @@ data class PatchInfo(
             )
         }
 
+        private val certificateDigest = Regex("[0-9a-f]{64}")
+
         private fun parseVersionCodes(raw: Any?): ImmutableMap<String, ImmutableSet<Long>>? {
             val entries = raw as? Map<*, *> ?: return null
             return entries.mapNotNull { (rawVersion, rawCodes) ->
@@ -182,7 +188,8 @@ data class CompatiblePackage(
     val versions: ImmutableSet<String>?,
     val experimentalVersions: ImmutableSet<String>? = null,
     val versionCodes: ImmutableMap<String, ImmutableSet<Long>>? = null,
-    val formFactor: String? = null
+    val formFactor: String? = null,
+    val certificateSha256: ImmutableSet<String>? = null,
 )
 
 // Code adapted from Morphe, see third-party/NOTICE for more information

@@ -810,6 +810,9 @@ Patch profiles are not affected.</string>
 Patch profiles are not affected.</string>
     <string name="patch_options_reset_all_description">Resets all patch options</string>
     <string name="download_settings">Download settings</string>
+    <string name="batch_download_missing_title">Download missing APKs for batch patching</string>
+    <string name="batch_download_missing_description">Ask trusted downloader plugins for missing APKs. Only use an APK if its package, version and signing certificate match an enabled patch bundle. Otherwise, choose the file manually</string>
+    <string name="batch_download_missing_failed">No verified APK available. Choose an APK manually or continue with the other apps.</string>
     <string name="downloader_auto_save_title">Automatically save downloaded APKs</string>
     <string name="downloader_auto_save_description">Keep APKs downloaded through plugins for reuse. Disable to delete them after patching</string>
     <string name="downloader_auto_save_latest_only_title">Only keep the most recent plugin download</string>

@@ -241,6 +241,7 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
                     R.string.download_settings,
                     R.string.downloader_auto_save_title,
                     R.string.downloader_auto_save_latest_only_title,
+                    R.string.batch_download_missing_title,
                     R.string.downloader_plugins,
                     R.string.downloaded_apps,
                     R.string.downloaded_apps_export
@@ -443,6 +444,7 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
             SearchEntry(R.string.bundle_changelog_storage_limit, R.string.bundle_changelog_storage_limit_description, R.string.updates, Settings.Updates),
             SearchEntry(R.string.downloader_auto_save_title, R.string.downloader_auto_save_description, R.string.downloads, Settings.Downloads),
             SearchEntry(R.string.downloader_auto_save_latest_only_title, R.string.downloader_auto_save_latest_only_description, R.string.downloads, Settings.Downloads),
+            SearchEntry(R.string.batch_download_missing_title, R.string.batch_download_missing_description, R.string.downloads, Settings.Downloads),
             SearchEntry(R.string.downloader_plugins, null, R.string.downloads, Settings.Downloads),
             SearchEntry(
                 R.string.downloader_catalog_title, R.string.downloader_catalog_description,

@@ -671,6 +671,7 @@ class PreferencesManager(
         stringPreference("trusted_patcher_runtime_plugins_json", "")
     val patcherRuntimePluginSourcesJson =
         stringPreference("patcher_runtime_plugin_sources_json", "")
+    val downloadMissingBatchApks = booleanPreference("download_missing_batch_apks", false)
     val autoSaveDownloaderApks = booleanPreference("auto_save_downloader_apks", true)
     val autoSaveDownloaderLatestOnly =
         booleanPreference("auto_save_downloader_latest_only", false)
@@ -840,6 +841,7 @@ class PreferencesManager(
         val acknowledgedPatcherRuntimePlugins: Set<String>? = null,
         val trustedPatcherRuntimePluginsJson: String? = null,
         val patcherRuntimePluginSourcesJson: String? = null,
+        val downloadMissingBatchApks: Boolean? = null,
         val autoSaveDownloaderApks: Boolean? = null,
         val autoSaveDownloaderLatestOnly: Boolean? = null,
         val pathSelectorFavorites: Set<String>? = null,
@@ -1179,6 +1181,7 @@ class PreferencesManager(
                 trustedPatcherRuntimePluginsJson.value,
             patcherRuntimePluginSourcesJson =
                 patcherRuntimePluginSourcesJson.value,
+            downloadMissingBatchApks = downloadMissingBatchApks.value,
             autoSaveDownloaderApks = autoSaveDownloaderApks.value,
             autoSaveDownloaderLatestOnly = autoSaveDownloaderLatestOnly.value,
             pathSelectorFavorites = pathSelectorFavorites.value,
@@ -1482,6 +1485,7 @@ class PreferencesManager(
         snapshot.patcherRuntimePluginSourcesJson?.let {
             patcherRuntimePluginSourcesJson.value = it
         }
+        snapshot.downloadMissingBatchApks?.let { downloadMissingBatchApks.value = it }
         snapshot.autoSaveDownloaderApks?.let { autoSaveDownloaderApks.value = it }
         snapshot.autoSaveDownloaderLatestOnly?.let { autoSaveDownloaderLatestOnly.value = it }
         snapshot.pathSelectorFavorites?.let { favorites ->

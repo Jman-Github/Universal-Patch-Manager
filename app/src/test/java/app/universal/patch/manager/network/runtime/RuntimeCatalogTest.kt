@@ -71,7 +71,10 @@ class RuntimeCatalogTest {
         val item = item("shared-support")
         val previous = RuntimeReleaseManifest(1, item.id, item.kind, item.packageName, item.assetName,
             "1.0", 1, "OpenJDK 25.0.5.1-1", "a".repeat(64), 100, 1, 1)
-        val current = previous.copy(upstreamVersion = "OpenJDK 25.0.5.1-2", minHostProtocol = 2, maxHostProtocol = 2)
+        val oldLauncher = previous.copy(upstreamVersion = "OpenJDK 25.0.5.1-2", minHostProtocol = 2, maxHostProtocol = 2)
+        val current = previous.copy(upstreamVersion = "OpenJDK 25.0.5.1-3", minHostProtocol = 3, maxHostProtocol = 3)
+        assertFalse(oldLauncher.isCompatible(item, 36, listOf("arm64-v8a"), jvmAbi = "arm64-v8a"))
+        assertTrue(oldLauncher.isCompatible(item, 36, listOf("x86"), jvmAbi = null))
         assertFalse(previous.isCompatible(item, 36, listOf("arm64-v8a"), jvmAbi = "arm64-v8a"))
         assertTrue(current.isCompatible(item, 36, listOf("arm64-v8a"), jvmAbi = "arm64-v8a"))
         // A process without a bundled JVM uses only ART tools from the support pack.
@@ -83,7 +86,7 @@ class RuntimeCatalogTest {
         val item = item("shared-support")
         val translated = listOf("x86_64", "arm64-v8a")
         val arm = RuntimeReleaseManifest(1, item.id, item.kind, item.packageName, item.assetName,
-            "1.0", 1, "JVM", "a".repeat(64), 100, 2, 2, abis = listOf("arm64-v8a"))
+            "1.0", 1, "JVM", "a".repeat(64), 100, 3, 3, abis = listOf("arm64-v8a"))
         val native = arm.copy(abis = listOf("x86_64"))
         assertEquals(native, listOf(arm, native).first { it.isCompatible(item, 36, translated, "x86_64") })
         assertTrue(arm.isCompatible(item, 36, translated, null))

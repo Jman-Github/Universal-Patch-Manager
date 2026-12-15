@@ -75,6 +75,16 @@ class BatchPatchingContractTest {
     }
 
     @Test
+    fun `a missing download does not strand the other app in a two item plan`() {
+        val ready = batchItem("ready", state = BatchItemState.READY)
+        val missing = batchItem("missing", state = BatchItemState.NEEDS_APK)
+        val plan = BatchRunState(listOf(ready, missing), BatchPhase.PREFLIGHT, BatchInstallPolicy.SAVE_ONLY)
+        assertFalse(plan.canStartBatchPatch())
+        assertTrue(plan.copy(items = listOf(ready, missing.copy(batchDownloadHandled = true))).canStartBatchPatch())
+        assertFalse(plan.copy(items = listOf(missing.copy(batchDownloadHandled = true))).canStartBatchPatch())
+    }
+
+    @Test
     fun `a retry can run the one remaining item without requeueing successful siblings`() {
         val ready = batchItem("retry", state = BatchItemState.READY)
         val finished = BatchRunState(
