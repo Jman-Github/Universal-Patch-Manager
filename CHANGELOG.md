@@ -4,6 +4,22 @@ Release notes are generated automatically from Conventional Commits.
 
 Historical manually maintained release notes remain in `api/CHANGELOG.md` and `api/DEV-CHANGELOG.md`.
 
+# [2.2.0-dev.4](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.2.0-dev.3...v2.2.0-dev.4) (2026-12-16)
+
+
+### Bug Fixes
+
+* **manager:** correct patch launches and saved APK replacement ([d082828](https://github.com/Jman-Github/Universal-Patch-Manager/commit/d0828285fec0fe4b15769e2414bec146b4c46d56))
+* **manager:** preserve custom icons on install progress toasts ([99f7d09](https://github.com/Jman-Github/Universal-Patch-Manager/commit/99f7d09f0947298cc6a309d0bc601b7b49ca0412)), closes [#917](https://github.com/Jman-Github/Universal-Patch-Manager/issues/917)
+* **manager:** scope Morphe form factors per source ([a3d6f4d](https://github.com/Jman-Github/Universal-Patch-Manager/commit/a3d6f4d057d266193139d3c57c39d04c8e387a27))
+* **patcher:** keep JVM patching alive on HyperOS ([a184e02](https://github.com/Jman-Github/Universal-Patch-Manager/commit/a184e02e9b90a445baee2bbc7473cec1433bcdc8)), closes [#914](https://github.com/Jman-Github/Universal-Patch-Manager/issues/914)
+
+
+### Features
+
+* **manager:** add verified batch APK downloads and update embedded JDK ([828ccd6](https://github.com/Jman-Github/Universal-Patch-Manager/commit/828ccd6e38e92a2ec3f807251a268173377681f4))
+* **manager:** support private GitLab bundles and improve patch workflows ([57d0c04](https://github.com/Jman-Github/Universal-Patch-Manager/commit/57d0c045e35f47f0e947ca38060a891d220ac4db))
+
 # [2.2.0-dev.3](https://github.com/Jman-Github/Universal-Patch-Manager/compare/v2.2.0-dev.2...v2.2.0-dev.3) (2026-12-05)
 
 
