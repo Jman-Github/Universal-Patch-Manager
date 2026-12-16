@@ -41,6 +41,12 @@ fun main(args: Array<String>) {
  check(!check.samePayload(original,payload(9,listOf("a"),b,"New label")))
  b.writeText("different")
  check(!check.samePayload(original,payload(9,listOf("a","b"),b,"Old label")))
+ check(check.samePayload(original, original.copy(patchedAt=123)))
+ check(check.samePayload(original.copy(patchedAt=123), original.copy(patchedAt=456)))
+ val withRevision = original.copy(bundles=original.bundles.map { it.copy(archiveSha256="first") })
+ check(!check.samePayload(withRevision, withRevision.copy(
+  bundles=withRevision.bundles.map { it.copy(archiveSha256="second") }
+ )))
  check(!check.samePayload(original,original.copy(signatureWorkflow=PatchProfilePayload.SignatureWorkflow(enabled=true))))
  check(!check.samePayload(original,null))
  a.writeBytes(ByteArray(1024 * 1024))
@@ -52,7 +58,7 @@ fun main(args: Array<String>) {
  }.exceptionOrNull()
  check(cancelled is java.util.concurrent.CancellationException)
  check(checks == 3)
- println("PASS: copied inputs and bundle IDs compare equal; different patches, files and signing state remain distinct")
+ println("PASS: copied inputs and patch timestamps compare equal; distinct patches, files, revisions and signing state stay separate")
 }
 """
 option = """

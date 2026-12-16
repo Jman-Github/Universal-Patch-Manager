@@ -48,7 +48,9 @@ data class AppliedPatchBundleUi(
     val fallbackNames: List<String>,
     val bundleAvailable: Boolean,
     val hasUpdate: Boolean = false,
-    val fallbackDetails: Map<String, app.universal.patch.manager.data.room.profile.PatchProfilePayload.PatchDisplayInfo> = emptyMap()
+    val fallbackDetails: Map<String, app.universal.patch.manager.data.room.profile.PatchProfilePayload.PatchDisplayInfo> = emptyMap(),
+    // Several historical sources can share one numeric bundle ID.
+    val rowKey: String = "bundle:$uid",
 )
 
 @Composable
@@ -162,7 +164,7 @@ fun AppliedPatchesDialog(
                         }
                     }
                 }
-                items(bundles, key = AppliedPatchBundleUi::uid) { bundle ->
+                items(bundles, key = AppliedPatchBundleUi::rowKey) { bundle ->
                     Column(modifier = Modifier.fillMaxWidth()) {
                         val bundleTitle = buildString {
                             append(bundle.title)

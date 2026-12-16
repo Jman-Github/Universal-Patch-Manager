@@ -55,7 +55,7 @@ object MorpheRuntimeAssets {
 "Info.kt": """
 package app.universal.patch.manager.patcher.patch
 data class PatchInfo(val name: String) {
-    companion object { fun fromMorpheMetadata(map: Map<String, Any?>) = PatchInfo(map["name"] as String) }
+    companion object { fun fromMorpheMetadata(map: Map<String, Any?>, preserveDouble: Boolean = false, morpheSelectionIds: Boolean = false) = PatchInfo(map["name"] as String) }
 }
 """,
 "Progress.kt": """
@@ -63,6 +63,14 @@ package app.universal.patch.manager.patcher
 class ProgressEvent
 class RemoteError
 class StepId
+""",
+"Build.kt": """
+package android.os
+object Build { object VERSION { const val SDK_INT = 36 } }
+""",
+"Log.kt": """
+package android.util
+object Log { fun d(tag: String, message: String, error: Throwable): Int = 0 }
 """,
 "Logger.kt": """
 package app.universal.patch.manager.patcher.logger
@@ -80,11 +88,18 @@ fun main(args: Array<String>) {
         check(Bridge.loadMetadata("bundle").single().name == expected)
         check(Bridge.loadMetadata(listOf("bundle")).getValue("bundle").single().name == expected)
         check(Bridge.runPatcher(emptyMap(), Logger(), {}) == expected)
+        check(runCatching { Bridge.loadMetadata("ambiguous") }.exceptionOrNull() is IllegalArgumentException)
+        check(runCatching { Bridge.loadMetadata(listOf("ambiguous")) }.exceptionOrNull() is IllegalArgumentException)
     }
     val first = File(args[0])
     val second = File(args[1])
     Assets.selected = first
     verify("old")
+    val owners = File(first.parentFile, "profiles").apply { mkdirs() }
+    val apk = File(first.parentFile, "tv.apk").apply { writeText("TV") }
+    val reference = File(owners, "saved.apk")
+    app.universal.patch.manager.data.platform.SharedApkFiles.copy(apk, reference, listOf(owners))
+    check(Bridge.apkFormFactor(reference) == "TV") { "Classified the reference, not its APK" }
     Assets.selected = second
     verify("new")
     Assets.selected = null
@@ -103,7 +118,8 @@ runtime = """
 package app.universal.patch.manager.morphe.runtime
 interface MorpheRuntimeCallback { fun isCancelled(): Boolean }
 object MorpheRuntimeEntry {
-    @JvmStatic fun loadMetadataForBundle(path: String) = listOf(mapOf("name" to "VERSION"))
+    @JvmStatic fun apkFormFactor(path: String) = java.io.File(path).readText()
+    @JvmStatic fun loadMetadataForBundle(path: String) = List(if (path == "ambiguous") 2 else 1) { mapOf("name" to "VERSION") }
     @JvmStatic fun loadMetadata(paths: List<String>) = paths.associateWith { loadMetadataForBundle(it) }
     @JvmStatic fun runPatcher(params: Map<String, Any?>, callback: MorpheRuntimeCallback): String {
         check(!callback.isCancelled())
@@ -134,6 +150,8 @@ with tempfile.TemporaryDirectory(prefix="morphe-upgrade-", dir=ROOT / "build") a
         path.write_text(source)
         sources.append(path)
     classes = work / "classes"
-    compile_sources(sources, classes)
+    metadata = ROOT / "app/src/main/java/app/universal/patch/manager/patcher/patch"
+    shared_apks = ROOT / "app/src/main/java/app/universal/patch/manager/data/platform/SharedApkFiles.kt"
+    compile_sources(sources + [metadata / "BundleMetadata.kt", metadata / "PatchBundleType.kt", shared_apks], classes)
     subprocess.run(list(map(str, [JAVA, "-cp", cp([classes] + deps), "MainKt", *jars])),
                    check=True, timeout=30)

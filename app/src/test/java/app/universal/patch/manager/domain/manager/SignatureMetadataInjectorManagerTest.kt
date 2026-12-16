@@ -1,6 +1,7 @@
 package app.universal.patch.manager.domain.manager
 
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
+import com.reandroid.arsc.chunk.xml.AndroidManifestBlock
 import java.io.File
 import java.nio.file.Files
 import java.util.zip.CRC32
@@ -201,20 +202,21 @@ class SignatureMetadataInjectorManagerTest {
             createZip(
                 donorApk,
                 linkedMapOf(
-                    "AndroidManifest.xml" to "manifest".toByteArray(),
+                    "AndroidManifest.xml" to binaryManifest(),
                     "classes.dex" to "dex".toByteArray(),
                     "META-INF/MANIFEST.MF" to "manifest-metadata".toByteArray(),
                     "META-INF/DONOR.SF" to "signature-file".toByteArray(),
                     "META-INF/DONOR.RSA" to "signature-block".toByteArray()
                 )
             )
+            val configApk = configSplit(directory)
             val splitContainers = listOf("apks", "xapk", "apkm", "zip").map { extension ->
                 directory.resolve("donor.$extension").also { container ->
                     createZip(
                         container,
                         linkedMapOf(
                             "base.apk" to donorApk.readBytes(),
-                            "split_config.en.apk" to donorApk.readBytes()
+                            "split_config.en.apk" to configApk.readBytes()
                         )
                     )
                 }
@@ -397,17 +399,18 @@ class SignatureMetadataInjectorManagerTest {
         createZip(
             targetApk,
             linkedMapOf(
-                "AndroidManifest.xml" to "manifest".toByteArray(),
+                "AndroidManifest.xml" to binaryManifest(),
                 "classes.dex" to "dex".toByteArray()
             )
         )
+        val configApk = configSplit(directory)
         val splitTargets = listOf("apks", "xapk", "apkm", "zip").map { extension ->
             directory.resolve("target.$extension").also { container ->
                 createZip(
                     container,
                     linkedMapOf(
                         "base.apk" to targetApk.readBytes(),
-                        "split_config.en.apk" to targetApk.readBytes()
+                        "split_config.en.apk" to configApk.readBytes()
                     )
                 )
             }
@@ -641,7 +644,7 @@ class SignatureMetadataInjectorManagerTest {
             createZip(
                 donorApk,
                 linkedMapOf(
-                    "AndroidManifest.xml" to "manifest".toByteArray(),
+                    "AndroidManifest.xml" to binaryManifest(),
                     "classes.dex" to ByteArray(4096) { it.toByte() },
                     "META-INF/YOUTUBE.SF" to "donor-signature".toByteArray()
                 )
@@ -649,14 +652,14 @@ class SignatureMetadataInjectorManagerTest {
             createZip(
                 featureApk,
                 linkedMapOf(
-                    "AndroidManifest.xml" to "feature-manifest".toByteArray(),
+                    "AndroidManifest.xml" to binaryManifest("firebase"),
                     "META-INF/FIREBASE.SF" to "feature-signature".toByteArray()
                 )
             )
             createZip(
                 configApk,
                 linkedMapOf(
-                    "AndroidManifest.xml" to "config-manifest".toByteArray(),
+                    "AndroidManifest.xml" to binaryManifest("config.en"),
                     "META-INF/CONFIG.SF" to "config-signature".toByteArray()
                 )
             )
@@ -711,6 +714,18 @@ class SignatureMetadataInjectorManagerTest {
         }
 
         assertFalse(output.exists())
+    }
+
+    private fun binaryManifest(split: String? = null): ByteArray = AndroidManifestBlock().apply {
+        getOrCreateElement("manifest")
+        packageName = "example.package"
+        versionCode = 1
+        if (split != null) setSplit(split, true)
+        refreshFull()
+    }.bytes
+
+    private fun configSplit(directory: File) = directory.resolve("config.en.apk").also { file ->
+        createZip(file, linkedMapOf("AndroidManifest.xml" to binaryManifest("config.en")))
     }
 
     private fun sourceAnalyzer(

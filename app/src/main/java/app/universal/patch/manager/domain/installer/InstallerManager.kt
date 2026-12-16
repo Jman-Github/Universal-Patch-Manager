@@ -139,7 +139,7 @@ class InstallerManager(
 
     private val packageManager: PackageManager = app.packageManager
     private val authority = InstallerFileProvider.authority(app)
-    private val shareDir: File = File(app.cacheDir, SHARE_DIR).apply { mkdirs() }
+    private val shareDir = InstallerFileProvider.shareDirectory(app)
     private val dummyUri: Uri = InstallerFileProvider.buildUri(app, "dummy.apk")
     private val defaultInstallerComponent: ComponentName? by lazy { resolveDefaultInstallerComponent() }
     private val defaultInstallerPackage: String? get() = defaultInstallerComponent?.packageName
@@ -871,6 +871,12 @@ class InstallerManager(
         val extension = sourceExtension
             .takeIf { it == "apk" || it in SPLIT_ARCHIVE_EXTENSIONS }
             ?: "apk"
+        if (!shareDir.isDirectory && !shareDir.mkdirs() && !shareDir.isDirectory) {
+            throw IOException("Could not create installer share directory: $shareDir")
+        }
+
+        InstallerFileProvider.pruneAbandonedShares(app)
+
         val target = File(shareDir, "${UUID.randomUUID()}.$extension")
         try {
             source.inputStream().use { input ->
@@ -1210,7 +1216,6 @@ class InstallerManager(
         private const val APKM_MIME = "application/vnd.android.apkm"
         private val SPLIT_ARCHIVE_EXTENSIONS = setOf("apks", "xapk", "apkm", "zip")
         private val APK_MIME_CANDIDATE = InstallerMimeCandidate(APK_MIME, "apk")
-        internal const val SHARE_DIR = "installer_share"
         private const val AOSP_INSTALLER_PACKAGE = "com.google.android.packageinstaller"
         private const val AOSP_INSTALLER_LABEL = "Package installer"
         private const val SEARCH_PACKAGE_SUGGESTION_LIMIT = 24

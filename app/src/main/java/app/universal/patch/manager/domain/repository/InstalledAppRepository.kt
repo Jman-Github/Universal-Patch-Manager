@@ -13,6 +13,8 @@ import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.PatchSelection
 import app.universal.patch.manager.util.savedAppBasePackage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -307,6 +309,30 @@ class InstalledAppRepository(
     suspend fun getByInstallType(installType: InstallType) =
         dao.getByInstallType(installType)
 
+    internal suspend fun savedApkMatchesPackage(record: InstalledApp, packageName: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val apk = fs.getPatchedAppFile(record.currentPackageName, record.version)
+            if (!apk.isFile) return@withContext false
+            try {
+                pm.getPackageInfo(apk)?.packageName == packageName
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not verify the saved APK package for ${record.currentPackageName}", error)
+                false
+            }
+        }
+
+    internal fun retainedCopyAfterUninstall(record: InstalledApp?): InstalledApp? {
+        if (record == null || record.installType == InstallType.SAVED || record.installType == InstallType.MOUNT) {
+            return null
+        }
+        val packageName = record.currentPackageName
+        return record.takeIf {
+            fs.getPatchedAppFile(packageName, record.version).isFile && pm.getPackageInfo(packageName) == null
+        }
+    }
+
     suspend fun getCurrentInstalledRecord(
         packageName: String,
         installedVersion: String?,
@@ -340,6 +366,14 @@ class InstalledAppRepository(
 
     suspend fun getAppliedPatches(packageName: String): PatchSelection =
         dao.getPatchesSelection(packageName).mapValues { (_, patches) -> patches.toSet() }
+
+    // Source repair keeps the same option inputs and must work after retained APKs are cleared.
+    internal suspend fun repairSavedSelection(
+        app: InstalledApp,
+        stored: PatchSelection,
+        payload: PatchProfilePayload,
+        selection: PatchSelection,
+    ): Boolean = dao.repairSavedSelection(app, stored, payload, selection)
 
     suspend fun addOrUpdate(
         currentPackageName: String,
@@ -513,6 +547,14 @@ class InstalledAppRepository(
         )
     }
 
+    internal suspend fun availableSavedEntryKey(preferredKey: String): String {
+        var candidate = preferredKey
+        while (get(candidate) != null) {
+            candidate = "${preferredKey}__${UUID.randomUUID().toString().take(8)}"
+        }
+        return candidate
+    }
+
     internal suspend fun prepareHistoricalSavedEntry(
         sourceApp: InstalledApp,
         targetPackageName: String
@@ -521,7 +563,8 @@ class InstalledAppRepository(
             sourceApp.currentPackageName,
             sourceApp.version
         ).takeIf(File::isFile) ?: return null
-        val targetApk = fs.getPatchedAppFile(targetPackageName, sourceApp.version)
+        val historicalKey = availableSavedEntryKey(targetPackageName)
+        val targetApk = fs.getPatchedAppFile(historicalKey, sourceApp.version)
         val targetDirectory = requireNotNull(targetApk.parentFile)
         check(targetDirectory.mkdirs() || targetDirectory.isDirectory) {
             "Unable to create the historical saved APK directory"
@@ -538,7 +581,7 @@ class InstalledAppRepository(
                 repository = this,
                 sourceApp = sourceApp,
                 sourceSelection = getAppliedPatches(sourceApp.currentPackageName),
-                targetPackageName = targetPackageName,
+                targetPackageName = historicalKey,
                 stagingApk = stagingApk,
                 targetApk = targetApk
             )

@@ -9,9 +9,13 @@ import androidx.lifecycle.viewModelScope
 import app.universal.patch.manager.R
 import app.universal.patch.manager.domain.bundles.PatchBundleSource
 import app.universal.patch.manager.domain.bundles.RemotePatchBundle
+import app.universal.patch.manager.domain.repository.ManualBundleDownload
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
-import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.mutableStateSetOf
+import app.universal.patch.manager.util.toast
+import app.universal.patch.manager.util.uiSafe
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
@@ -37,7 +41,7 @@ class BundleListViewModel : ViewModel(), KoinComponent {
         isRefreshing = true
         viewModelScope.launch {
             try {
-                patchBundleRepository.updateCheck(showToast = true)
+                patchBundleRepository.updateCheck(showToast = true, userInitiated = true)
             } finally {
                 isRefreshing = false
             }
@@ -59,10 +63,7 @@ class BundleListViewModel : ViewModel(), KoinComponent {
             }
 
             Event.UPDATE_SELECTED -> viewModelScope.launch {
-                patchBundleRepository.update(
-                    *getSelectedSources().filterIsInstance<RemotePatchBundle>().toTypedArray(),
-                    showToast = true,
-                )
+                requestDownload(getSelectedSources().filterIsInstance<RemotePatchBundle>())
             }
             Event.DISABLE_SELECTED -> viewModelScope.launch {
                 val targets = getSelectedSources()
@@ -83,20 +84,45 @@ class BundleListViewModel : ViewModel(), KoinComponent {
             patchBundleRepository.remove(src)
         }
 
-    fun update(src: PatchBundleSource) = viewModelScope.launch {
-        if (src !is RemotePatchBundle) return@launch
+    var pendingMeteredDownload: (() -> Unit)? by mutableStateOf(null)
+        private set
+    private var versionCheck: Job? = null
 
-        patchBundleRepository.update(src, showToast = true)
+    fun dismissMeteredDownload() { pendingMeteredDownload = null }
+
+    fun update(src: PatchBundleSource) {
+        if (src is RemotePatchBundle) requestDownload(listOf(src))
     }
 
-    fun forceUpdate(src: PatchBundleSource) = viewModelScope.launch {
-        if (src !is RemotePatchBundle) return@launch
+    fun forceUpdate(src: PatchBundleSource) {
+        if (src is RemotePatchBundle) requestDownload(listOf(src), force = true)
+    }
 
-        patchBundleRepository.updateNow(
-            force = true,
-            showToast = true,
-            predicate = { it.uid == src.uid }
-        )
+    private fun requestDownload(sources: List<RemotePatchBundle>, force: Boolean = false) {
+        if (sources.isEmpty()) return
+        versionCheck?.cancel()
+        dismissMeteredDownload()
+        versionCheck = viewModelScope.launch {
+            uiSafe(app, R.string.failed_to_check_updates, "Could not check bundle versions") {
+                val plan = patchBundleRepository.planSelectedDownloads(sources, force)
+                ensureActive()
+                when (plan) {
+                    ManualBundleDownload.Offline -> app.toast(app.getString(R.string.bundle_update_offline))
+                    ManualBundleDownload.UpToDate -> app.toast(app.getString(R.string.patches_update_unavailable))
+                    is ManualBundleDownload.Confirm -> {
+                        if (plan.unchecked.isNotEmpty()) app.toast(app.getString(
+                            R.string.failed_to_check_updates, plan.unchecked.joinToString { it.displayTitle }
+                        ))
+                        pendingMeteredDownload = { download(plan.targets, force, confirmed = true) }
+                    }
+                    is ManualBundleDownload.Download -> download(plan.targets, force, confirmed = false)
+                }
+            }
+        }
+    }
+
+    private fun download(sources: List<RemotePatchBundle>, force: Boolean, confirmed: Boolean) {
+        viewModelScope.launch { patchBundleRepository.updateSelectedBundles(sources, force, confirmed) }
     }
 
     fun disable(src: PatchBundleSource) =

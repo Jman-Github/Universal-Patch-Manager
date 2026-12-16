@@ -50,12 +50,13 @@ import app.universal.patch.manager.domain.installer.root.suspendRootMountForPack
 import app.universal.patch.manager.domain.repository.InstalledAppRepository
 import app.universal.patch.manager.domain.repository.PendingHistoricalSavedEntry
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
-import app.universal.patch.manager.domain.repository.mergeWithRemappedSelection
-import app.universal.patch.manager.domain.repository.remapAndExtractSelection
-import app.universal.patch.manager.domain.repository.remapLocalBundles
+import app.universal.patch.manager.domain.repository.resolveSavedSelection
+import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.domain.repository.repairDisplacedSource
+import app.universal.patch.manager.domain.repository.repairAppliedSource
 import app.universal.patch.manager.domain.repository.toPayload
 import app.universal.patch.manager.domain.repository.toSignatureMap
-import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
+import app.universal.patch.manager.domain.repository.profileSignature
 import app.universal.patch.manager.domain.batch.batchOriginalPackageName
 import app.universal.patch.manager.domain.batch.hasBatchShortcutTarget
 import app.universal.patch.manager.util.PM
@@ -74,9 +75,9 @@ import app.universal.patch.manager.util.awaitUserConfirmation
 import app.universal.patch.manager.domain.installer.root.RootRestoreDowngradeTarget
 import app.universal.patch.manager.domain.storage.CacheCleanupGuard
 import app.universal.patch.manager.util.toast
-import app.universal.patch.manager.util.toastHandle
+import app.universal.patch.manager.util.showInstallProgressToast
 import app.universal.patch.manager.util.versionCodeFor
-import app.universal.patch.manager.util.withRepeatingToast
+import app.universal.patch.manager.util.withRepeatingInstallToast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -216,7 +217,7 @@ class InstalledAppInfoViewModel(
                 if (app != null) {
                     isMounted = rootInstaller.isAppMounted(resolveDevicePackageName(app))
                     refreshAppState(app)
-                    appliedPatches = resolveAppliedSelection(app)
+                    currentAppliedSelection(app)
                 }
             } finally {
                 hasLoadedAppInfo = true
@@ -285,42 +286,28 @@ class InstalledAppInfoViewModel(
 
     private suspend fun resolveAppliedSelection(app: InstalledApp) = withContext(Dispatchers.IO) {
         val storedSelection = installedAppRepository.getAppliedPatches(app.currentPackageName)
-        val payload = app.selectionPayload ?: return@withContext storedSelection
+        val payload = app.selectionPayload ?: return@withContext app to storedSelection
         val sources = patchBundleRepository.sources.first()
-        val sourceIds = sources.map { it.uid }.toSet()
         val signatures = patchBundleRepository.allBundlesInfoFlow.first().toSignatureMap()
-        val (remappedPayload, remappedSelection) = payload.remapAndExtractSelection(sources, signatures)
-        val mergedSelection = storedSelection.mergeWithRemappedSelection(
-            originalPayload = payload,
-            remappedPayload = remappedPayload,
-            remappedSelection = remappedSelection,
-            sources = sources
-        )
-        val persistableSelection = mergedSelection.filterKeys { it in sourceIds }
-        if (persistableSelection.isNotEmpty() &&
-            (persistableSelection != storedSelection || remappedPayload != payload)
-        ) {
-            installedAppRepository.addOrUpdate(
-                app.currentPackageName,
-                app.originalPackageName,
-                app.version,
-                app.installType,
-                persistableSelection,
-                remappedPayload
-            )
-        }
-        mergedSelection
+        // A read must not replace the saved app or require a retained Repatch input.
+        val (recordedPayload, mergedSelection) = payload.resolveSavedSelection(storedSelection, sources, signatures)
+        app.copy(selectionPayload = recordedPayload) to mergedSelection
     }
 
-    suspend fun getRepatchSelection(): PatchSelection? = withContext(Dispatchers.IO) {
-        val app = installedApp ?: return@withContext null
-        val selection = appliedPatches ?: resolveAppliedSelection(app)
-        if (appliedPatches == null) {
-            withContext(Dispatchers.Main) {
-                appliedPatches = selection
-            }
+    private suspend fun currentAppliedSelection(app: InstalledApp) = withContext(Dispatchers.Main) {
+        val current = installedApp?.takeIf { it.currentPackageName == app.currentPackageName }
+        if (current != null) appliedPatches?.let { return@withContext current to it }
+        val resolved = resolveAppliedSelection(current ?: app)
+        if (current != null && installedApp === current) {
+            installedApp = resolved.first
+            appliedPatches = resolved.second
         }
-        selection
+        resolved
+    }
+
+    suspend fun getRepatchSelection(): PatchSelection? {
+        val app = installedApp ?: return null
+        return currentAppliedSelection(app).second
     }
 
     fun setAutoPatchEnabledForApp(enabled: Boolean) =
@@ -387,11 +374,10 @@ class InstalledAppInfoViewModel(
         packageNameOverride: String? = null,
         customInstallerPackageName: String? = null
     ) {
-        val app = installedApp ?: return
+        val (app, selection) = currentAppliedSelection(installedApp ?: return)
         val sourceEntryKey = app.currentPackageName
         val sourceInstallType = app.installType
-        val selection = appliedPatches ?: resolveAppliedSelection(app)
-        val selectionPayload = app.selectionPayload
+        val selectionPayload = app.selectionPayload?.withPatchTimeIfMissing(app.createdAt)
         val targetPackage = packageNameOverride ?: resolveDevicePackageName(app)
         val installedInfo = pm.getPackageInfo(targetPackage)
         val resolvedVersion = versionName ?: installedInfo?.versionName ?: app.version
@@ -409,7 +395,8 @@ class InstalledAppInfoViewModel(
             .filter { savedEntry ->
                 savedEntry.currentPackageName != targetPackage &&
                     isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) &&
-                    savedVariantIdentity(savedEntry) == newVariantIdentity
+                    savedVariantIdentity(savedEntry) == newVariantIdentity &&
+                    installedAppRepository.savedApkMatchesPackage(savedEntry, targetPackage)
             }
 
         val pendingHistoricalEntry = if (sourceInstallType == InstallType.SAVED) {
@@ -557,13 +544,15 @@ class InstalledAppInfoViewModel(
         }
     }
 
-    private suspend fun savedVariantIdentity(app: InstalledApp): String =
-        buildSavedAppVariantIdentity(
-            appVersion = app.version,
-            selectionPayload = app.selectionPayload,
-            patchSelection = resolveAppliedSelection(app),
-            useMount = app.useMount
+    private suspend fun savedVariantIdentity(app: InstalledApp): String {
+        val (resolved, selection) = resolveAppliedSelection(app)
+        return buildSavedAppVariantIdentity(
+            appVersion = resolved.version,
+            selectionPayload = resolved.selectionPayload,
+            patchSelection = selection,
+            useMount = resolved.useMount
         )
+    }
 
     private suspend fun collapseMatchingSavedEntriesForInstalledVariant(
         packageName: String,
@@ -579,7 +568,9 @@ class InstalledAppInfoViewModel(
                     isSavedAppEntryForPackage(savedEntry.currentPackageName, packageName)
             }
             .forEach { savedEntry ->
-                if (savedVariantIdentity(savedEntry) != variantIdentity) return@forEach
+                if (savedVariantIdentity(savedEntry) != variantIdentity ||
+                    !installedAppRepository.savedApkMatchesPackage(savedEntry, packageName)
+                ) return@forEach
                 installedAppRepository.migrateAutoPatchTarget(
                     savedEntry.currentPackageName,
                     cleanupTargetPackageName
@@ -628,7 +619,7 @@ class InstalledAppInfoViewModel(
         installProgressToastJob = viewModelScope.launch {
             while (isActive) {
                 installProgressToast?.cancel()
-                installProgressToast = context.toastHandle(context.getString(messageRes))
+                installProgressToast = context.showInstallProgressToast(context.getString(messageRes))
                 delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
             }
         }
@@ -658,7 +649,7 @@ class InstalledAppInfoViewModel(
         uninstallProgressToastJob = viewModelScope.launch {
             while (isActive) {
                 uninstallProgressToast?.cancel()
-                uninstallProgressToast = context.toastHandle(context.getString(R.string.uninstalling_ellipsis))
+                uninstallProgressToast = context.showInstallProgressToast(context.getString(R.string.uninstalling_ellipsis))
                 delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
             }
         }
@@ -1463,13 +1454,13 @@ class InstalledAppInfoViewModel(
             return
         }
 
-        val selection = appliedPatches ?: resolveAppliedSelection(currentApp)
+        val (resolved, selection) = currentAppliedSelection(currentApp)
 
         withContext(Dispatchers.IO) {
             val sourcesSnapshot = patchBundleRepository.sources.first()
             val availableIds = sourcesSnapshot.map { it.uid }.toSet()
             val persistableSelection = selection.filterKeys { it in availableIds }
-            val payload = currentApp.selectionPayload
+            val payload = resolved.selectionPayload
                 ?: patchBundleRepository.snapshotSelection(selection)
             installedAppRepository.addOrUpdate(
                 currentApp.currentPackageName,
@@ -1483,7 +1474,7 @@ class InstalledAppInfoViewModel(
             )
         }
 
-        val updatedApp = currentApp.copy(installType = InstallType.SAVED)
+        val updatedApp = resolved.copy(installType = InstallType.SAVED)
         installedApp = updatedApp
         appliedPatches = selection
         isMounted = false
@@ -1499,7 +1490,7 @@ class InstalledAppInfoViewModel(
         mountOperation = MountOperation.MOUNTING
         isMounted = false
         try {
-            val mounted = context.withRepeatingToast(R.string.mounting_ellipsis) {
+            val mounted = context.withRepeatingInstallToast(R.string.mounting_ellipsis) {
                 mountSavedPayload(pkgName, app)
             }
             if (!mounted) {
@@ -1658,12 +1649,12 @@ class InstalledAppInfoViewModel(
         mountOperation = MountOperation.REPAIRING
         try {
             val progressMessage = context.getString(R.string.root_mount_repair_progress)
-            var progressToast = context.toastHandle(progressMessage)
+            var progressToast = context.showInstallProgressToast(progressMessage)
             val progressToastJob = launch {
                 while (isActive) {
                     delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
-                    progressToast.cancel()
-                    progressToast = context.toastHandle(progressMessage)
+                    progressToast?.cancel()
+                    progressToast = context.showInstallProgressToast(progressMessage)
                 }
             }
             try {
@@ -1703,7 +1694,7 @@ class InstalledAppInfoViewModel(
                 check(isMounted) { "Root mount could not be verified" }
             } finally {
                 progressToastJob.cancel()
-                progressToast.cancel()
+                progressToast?.cancel()
             }
             context.toast(context.getString(R.string.root_mount_repair_success))
         } catch (cancelled: CancellationException) {
@@ -1826,7 +1817,7 @@ class InstalledAppInfoViewModel(
                 context.toast(context.getString(R.string.unmounted))
             } else {
                 mountOperation = MountOperation.MOUNTING
-                val mounted = context.withRepeatingToast(R.string.mounting_ellipsis) {
+                val mounted = context.withRepeatingInstallToast(R.string.mounting_ellipsis) {
                     mountSavedPayload(pkgName, app)
                 }
                 if (!mounted) {
@@ -2231,12 +2222,11 @@ class InstalledAppInfoViewModel(
         currentUid: Int,
         targetUid: Int,
         requiredPatchesLowercase: Set<String>,
-        allowIncompatible: Boolean = false
+        allowIncompatible: Boolean = false,
+        displaced: PatchProfilePayload.Bundle? = null,
     ): ReplaceSavedBundleResult = withContext(Dispatchers.Default) {
-        val app = installedApp ?: return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
-        if (app.installType != InstallType.SAVED) {
-            return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
-        }
+        val entryKey = installedApp?.takeIf { it.installType == InstallType.SAVED }?.currentPackageName
+            ?: return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
         if (requiredPatchesLowercase.isEmpty() && !allowIncompatible) {
             return@withContext ReplaceSavedBundleResult.INCOMPATIBLE
         }
@@ -2245,8 +2235,7 @@ class InstalledAppInfoViewModel(
             val bundleInfoSnapshot = patchBundleRepository.bundleInfoFlow.first()
             val targetInfo = bundleInfoSnapshot[targetUid]
                 ?: return@withContext ReplaceSavedBundleResult.INCOMPATIBLE
-            val availablePatches = targetInfo.patches
-                .mapTo(mutableSetOf()) { it.name.trim().lowercase() }
+            val availablePatches = targetInfo.patches.profileSignature().acceptedKeys
             if (!requiredPatchesLowercase.all { it in availablePatches }) {
                 return@withContext ReplaceSavedBundleResult.INCOMPATIBLE
             }
@@ -2256,9 +2245,21 @@ class InstalledAppInfoViewModel(
         val targetSource = sourcesList.firstOrNull { it.uid == targetUid }
             ?: return@withContext ReplaceSavedBundleResult.TARGET_NOT_FOUND
 
-        val selection = appliedPatches ?: resolveAppliedSelection(app)
+        // Resolve the stored pair again. The screen holds remapped IDs, not database IDs.
+        val bundleInfoSnapshot = patchBundleRepository.allBundlesInfoFlow.first()
+        val app = installedAppRepository.get(entryKey)?.takeIf { it.installType == InstallType.SAVED }
+            ?: return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
+        val stored = installedAppRepository.getAppliedPatches(entryKey)
+        val (payload, selection) = app.selectionPayload?.resolveSavedSelection(
+            stored, sourcesList, bundleInfoSnapshot.toSignatureMap()
+        ) ?: (null to stored)
         val updatedSelection = selection.toMutableMap()
-        val removedPatches = updatedSelection.remove(currentUid).orEmpty()
+        // A displaced record does not own its old UID. Another live bundle may now own that row.
+        val repairedPayload = if (displaced == null) null else {
+            payload?.repairDisplacedSource(displaced, targetSource, sourcesList)
+                ?: return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
+        }
+        val removedPatches = displaced?.patches?.toSet() ?: updatedSelection.remove(currentUid).orEmpty()
         if (removedPatches.isEmpty()) {
             return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
         }
@@ -2270,34 +2271,21 @@ class InstalledAppInfoViewModel(
             updatedSelection.remove(targetUid)
         }
 
-        val bundleInfoSnapshot = patchBundleRepository.allBundlesInfoFlow.first()
-        val updatedPayload = app.selectionPayload?.let { payload ->
-            val remapped = payload.remapLocalBundles(sourcesList)
-            val bundles = remapped.bundles.toMutableList()
-            val bundleIndex = bundles.indexOfFirst { it.bundleUid == currentUid }
-            if (bundleIndex == -1) return@let remapped
-
-            val updatedBundle = bundles[bundleIndex].copy(
-                bundleUid = targetSource.uid,
-                displayName = targetSource.displayTitle,
-                sourceName = targetSource.patchBundle?.manifestAttributes?.name ?: targetSource.name,
-                sourceEndpoint = targetSource.asRemoteOrNull?.endpoint
-            )
-            bundles[bundleIndex] = updatedBundle
-            remapped.copy(bundles = bundles)
-        } ?: updatedSelection.toPayload(sourcesList, bundleInfoSnapshot)
-
-        installedAppRepository.addOrUpdate(
-            currentPackageName = app.currentPackageName,
-            originalPackageName = app.originalPackageName,
-            version = app.version,
-            installType = app.installType,
-            patchSelection = updatedSelection,
-            selectionPayload = updatedPayload
+        val updatedPayload = repairedPayload ?: payload?.repairAppliedSource(currentUid, targetSource, sourcesList)
+            ?: updatedSelection.toPayload(sourcesList, bundleInfoSnapshot)
+            ?: return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
+        val sourceIds = sourcesList.mapTo(mutableSetOf()) { it.uid }
+        val saved = installedAppRepository.repairSavedSelection(
+            app, stored, updatedPayload, updatedSelection.filterKeys { it in sourceIds }
         )
+        if (!saved) return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
 
-        installedApp = app.copy(selectionPayload = updatedPayload)
-        appliedPatches = updatedSelection
+        withContext(Dispatchers.Main) {
+            if (installedApp?.currentPackageName == entryKey) {
+                installedApp = app.copy(selectionPayload = updatedPayload)
+                appliedPatches = updatedSelection
+            }
+        }
 
         ReplaceSavedBundleResult.SUCCESS
     }
@@ -2307,7 +2295,10 @@ class InstalledAppInfoViewModel(
         viewModelScope.launch {
             val updated = installedAppRepository.updateSignatureWorkflow(entryKey, enabled)
             if (updated != null && installedApp?.currentPackageName == entryKey) {
+                // The repository returned the original IDs. Do not pair them with a cached UID swap.
+                appliedPatches = null
                 installedApp = updated
+                currentAppliedSelection(updated)
             }
         }
     }

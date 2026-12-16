@@ -11,6 +11,9 @@ class RuntimePluginReleaseSelectionTest {
             GitHubAsset(name = it, downloadUrl = "https://example.com/$tag/$it")
         })
 
+    private fun selectRuntimePluginAssets(releases: List<GitHubRelease>, selector: (GitHubAsset) -> String?) =
+        RuntimePluginAssetSelection(selector).also { selection -> releases.forEach(selection::add) }.assets()
+
     private fun select(vararg releases: GitHubRelease) =
         selectRuntimePluginAssets(releases.toList()) {
             it.name.takeIf { name -> name.endsWith("-plugin.apk") }

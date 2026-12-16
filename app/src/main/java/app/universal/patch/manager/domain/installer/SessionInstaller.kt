@@ -12,18 +12,20 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
 import android.util.Log
+import androidx.core.content.ContextCompat
 import app.universal.patch.manager.util.InstalledPackageSnapshot
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.installedPackageSnapshot
-import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import app.universal.patch.manager.patcher.morphe.MorpheRuntimeBridge
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 // Code adapted from Morphe, see third-party/NOTICE for more information
 // https://github.com/MorpheApp/morphe-manager/blob/b394eb8c4319ff16198193b49e204dfd352d208f/app/src/main/java/app/morphe/manager/domain/installer/SessionInstaller.kt
@@ -31,6 +33,11 @@ class SessionInstaller(
     private val app: Application,
     private val pm: PM
 ) {
+    internal val confirmations = PendingInstallConfirmations()
+
+    internal fun watchConfirmation(sessionId: Int, packageName: String?, onProgress: (Float) -> Unit = {}) =
+        watchInstallConfirmation(app, confirmations, sessionId, packageName, onProgress)
+
     /**
      * Installs [apkFile] directly from app storage using Android's PackageInstaller session API.
      *
@@ -47,10 +54,16 @@ class SessionInstaller(
         }
         try {
             val profile = withContext(Dispatchers.IO) { installProfileOf(apkFiles.first()) }
-            val result = installInternal(apkFiles, profile, onUserActionLaunched)
-            if (profile != null && result is InstallResult.Failure && isDexMetadataRejection(result.message)) {
-                installInternal(apkFiles, null, onUserActionLaunched)
+            val result = installInternal(apkFiles, expectedPackage, profile, onUserActionLaunched)
+            val finalResult = if (profile != null && result is InstallResult.Failure && isDexMetadataRejection(result.message)) {
+                installInternal(apkFiles, expectedPackage, null, onUserActionLaunched)
             } else result
+            // Without a detailed result, accept only a changed install matching these APKs.
+            if (finalResult is InstallResult.Failure &&
+                (finalResult.status == PackageInstaller.STATUS_FAILURE_TIMEOUT ||
+                    (finalResult.status == PackageInstaller.STATUS_FAILURE && finalResult.message == null)) &&
+                confirmInstallCompleted(apkFiles, expectedPackage, beforeInstall)
+            ) InstallResult.Success else finalResult
         } catch (_: InstallCancelledException) {
             // Code adapted from Morphe, see third-party/NOTICE for more information
             // https://github.com/MorpheApp/morphe-manager/pull/598
@@ -69,154 +82,100 @@ class SessionInstaller(
     @SuppressLint("RequestInstallPackagesPolicy")
     private suspend fun installInternal(
         apkFiles: List<File>,
+        expectedPackage: String,
         profile: ByteArray?,
         onUserActionLaunched: () -> Unit
     ): InstallResult = withContext(Dispatchers.IO) {
         require(apkFiles.isNotEmpty() && apkFiles.all { it.isFile }) { "APK files do not exist." }
 
-        suspendCancellableCoroutine { continuation ->
-            val completionClaimed = AtomicBoolean(false)
-            val installer = app.packageManager.packageInstaller
-            val params = PackageInstaller.SessionParams(
-                PackageInstaller.SessionParams.MODE_FULL_INSTALL
-            ).apply {
-                setInstallReason(PackageManager.INSTALL_REASON_USER)
-                setOriginatingUid(Process.myUid())
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    setRequestUpdateOwnership(true)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    setPackageSource(PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
-                }
+        val installer = app.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL
+        ).apply {
+            setInstallReason(PackageManager.INSTALL_REASON_USER)
+            setOriginatingUid(Process.myUid())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                setRequestUpdateOwnership(true)
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                setPackageSource(PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+            }
+        }
 
-            val sessionId = installer.createSession(params)
-            Log.d(TAG, "Created session $sessionId for ${apkFiles.size} APK(s)")
-            var registeredReceiver: BroadcastReceiver? = null
-
-            try {
-                installer.openSession(sessionId).use { session ->
-                    apkFiles.forEachIndexed { index, apkFile ->
-                        val name = if (index == 0) "base.apk" else "split-$index.apk"
-                        session.openWrite(name, 0, apkFile.length()).use { output ->
-                            apkFile.inputStream().use { input -> input.copyTo(output) }
-                            session.fsync(output)
-                        }
+        val sessionId = installer.createSession(params)
+        Log.d(TAG, "Created session $sessionId for ${apkFiles.size} APK(s)")
+        val confirmation = watchConfirmation(sessionId, expectedPackage)
+        val result = CompletableDeferred<InstallResult>()
+        val installerFinished = AtomicBoolean(false)
+        var registeredReceiver: BroadcastReceiver? = null
+        try {
+            installer.openSession(sessionId).use { session ->
+                apkFiles.forEachIndexed { index, apkFile ->
+                    ensureActive()
+                    val name = if (index == 0) "base.apk" else "split-$index.apk"
+                    session.openWrite(name, 0, apkFile.length()).use { output ->
+                        apkFile.inputStream().use { input -> input.copyInstallPayloadTo(output) }
+                        session.fsync(output)
                     }
+                }
 
-                    profile?.let { session.writeDexMetadata(it) }
-                    val statusIntent = Intent(ACTION_INSTALL_STATUS).apply {
-                        `package` = app.packageName
-                        putExtra(EXTRA_SESSION_ID, sessionId)
-                    }
-                    val pendingIntent = PendingIntent.getBroadcast(
-                        app,
-                        sessionId,
-                        statusIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-                    )
+                profile?.let { session.writeDexMetadata(it) }
+                val statusIntent = Intent(ACTION_INSTALL_STATUS).apply {
+                    `package` = app.packageName
+                    putExtra(EXTRA_SESSION_ID, sessionId)
+                }
+                val pendingIntent = PendingIntent.getBroadcast(
+                    app,
+                    sessionId,
+                    statusIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                )
 
-                    val receiver = object : BroadcastReceiver() {
-                        override fun onReceive(context: Context, intent: Intent) {
-                            if (intent.getIntExtra(EXTRA_SESSION_ID, -1) != sessionId) return
-
-                            val status = intent.getIntExtra(
-                                PackageInstaller.EXTRA_STATUS,
-                                PackageInstaller.STATUS_FAILURE
-                            )
-                            val message =
-                                intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
-                            Log.d(TAG, "Session $sessionId status=$status message=$message")
-
-                            when (status) {
-                                PackageInstaller.STATUS_SUCCESS -> {
-                                    unregisterReceiver(this)
-                                    continuation.resumeSafely(InstallResult.Success, completionClaimed)
-                                }
-
-                                PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                                    val confirmationIntent = intent.confirmationIntent()
-                                    if (confirmationIntent == null) {
-                                        unregisterReceiver(this)
-                                        continuation.resumeSafely(
-                                            InstallResult.Failure(
-                                                PackageInstaller.STATUS_FAILURE,
-                                                "Installer confirmation was unavailable"
-                                            ),
-                                            completionClaimed
-                                        )
-                                    } else {
-                                        confirmationIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        runCatching { app.startActivity(confirmationIntent) }
-                                            .onSuccess { onUserActionLaunched() }
-                                            .onFailure { error ->
-                                                unregisterReceiver(this)
-                                                continuation.resumeSafely(
-                                                    InstallResult.Failure(
-                                                        PackageInstaller.STATUS_FAILURE,
-                                                        error.message
-                                                    ),
-                                                    completionClaimed
-                                                )
-                                            }
-                                    }
-                                }
-
-                                PackageInstaller.STATUS_FAILURE_ABORTED -> {
-                                    unregisterReceiver(this)
-                                    if (message.isDeadSessionMessage()) {
-                                        continuation.resumeExceptionSafely(
-                                            SessionDeadException(message),
-                                            completionClaimed
-                                        )
-                                    } else {
-                                        continuation.resumeExceptionSafely(
-                                            InstallCancelledException(),
-                                            completionClaimed
-                                        )
-                                    }
-                                }
-
-                                PackageInstaller.STATUS_FAILURE_CONFLICT -> {
-                                    unregisterReceiver(this)
-                                    continuation.resumeSafely(InstallResult.Conflict(message), completionClaimed)
-                                }
-
-                                else -> {
-                                    unregisterReceiver(this)
-                                    if (message.isDeadSessionMessage()) {
-                                        continuation.resumeExceptionSafely(
-                                            SessionDeadException(message),
-                                            completionClaimed
-                                        )
-                                    } else {
-                                        continuation.resumeSafely(
-                                            InstallResult.Failure(status, message),
-                                            completionClaimed
-                                        )
-                                    }
-                                }
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(context: Context, intent: Intent) {
+                        if (intent.getIntExtra(EXTRA_SESSION_ID, -1) != sessionId || result.isCompleted) return
+                        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                        val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+                        Log.d(TAG, "Session $sessionId status=$status message=$message")
+                        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                            val prompt = intent.confirmationIntent()
+                            if (prompt == null) {
+                                confirmation.close()
+                                result.complete(InstallResult.Failure(PackageInstaller.STATUS_FAILURE, "Installer confirmation was unavailable"))
+                            } else {
+                                confirmation.show(
+                                    open = { prompt.launchInstallConfirmation(app) },
+                                    onCancel = { result.completeExceptionally(InstallCancelledException()) },
+                                    onError = { result.complete(InstallResult.Failure(PackageInstaller.STATUS_FAILURE, it.message)) },
+                                    onShown = onUserActionLaunched
+                                )
                             }
+                            return
                         }
+                        installerFinished.set(true)
+                        confirmation.close()
+                        result.completeFromInstallStatus(status, message)
                     }
-
-                    registerReceiver(receiver)
-                    registeredReceiver = receiver
-                    continuation.invokeOnCancellation {
-                        completionClaimed.set(true)
-                        unregisterReceiver(receiver)
-                        runCatching { installer.abandonSession(sessionId) }
-                    }
-                    session.commit(pendingIntent.intentSender)
                 }
-            } catch (error: Exception) {
-                registeredReceiver?.let(::unregisterReceiver)
-                runCatching { installer.abandonSession(sessionId) }
-                continuation.resumeExceptionSafely(error, completionClaimed)
+                registerReceiver(receiver)
+                registeredReceiver = receiver
+                confirmation.start { success ->
+                    installerFinished.set(true)
+                    result.completeFromSessionFinished(success, InstallResult.Success,
+                        InstallResult.Failure(PackageInstaller.STATUS_FAILURE, null), this)
+                }
+                ensureActive()
+                commitInstallSession(sessionId) { session.commit(pendingIntent.intentSender) }
             }
+            result.awaitInstallStatus()
+        } finally {
+            result.cancel()
+            confirmation.close()
+            registeredReceiver?.let(::unregisterReceiver)
+            if (!installerFinished.get()) runCatching { installer.abandonSession(sessionId) }
         }
     }
 
@@ -230,32 +189,9 @@ class SessionInstaller(
         afterInstall.changedSince(beforeInstall) && afterInstall.matches(apkFiles)
     }
 
-    private fun <T> CancellableContinuation<T>.resumeSafely(
-        value: T,
-        completionClaimed: AtomicBoolean
-    ) {
-        if (completionClaimed.compareAndSet(false, true)) {
-            resume(value)
-        }
-    }
-
-    private fun <T> CancellableContinuation<T>.resumeExceptionSafely(
-        error: Throwable,
-        completionClaimed: AtomicBoolean
-    ) {
-        if (completionClaimed.compareAndSet(false, true)) {
-            resumeWithException(error)
-        }
-    }
-
     private fun registerReceiver(receiver: BroadcastReceiver) {
         val filter = IntentFilter(ACTION_INSTALL_STATUS)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            app.registerReceiver(receiver, filter)
-        }
+        ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     private fun unregisterReceiver(receiver: BroadcastReceiver) {
@@ -270,14 +206,62 @@ class SessionInstaller(
             getParcelableExtra(Intent.EXTRA_INTENT)
         }
 
-    private fun String?.isDeadSessionMessage(): Boolean =
-        this?.contains("dead", ignoreCase = true) == true ||
-            this?.contains("abandoned", ignoreCase = true) == true
-
     private companion object {
         const val TAG = "UPM SessionInstaller"
         const val ACTION_INSTALL_STATUS = "app.universal.patch.manager.INSTALL_STATUS"
         const val EXTRA_SESSION_ID = "session_id"
+    }
+}
+
+internal const val INSTALL_STATUS_TIMEOUT_MS = 10 * 60 * 1000L
+
+// A failed callback has no reason. Allow late cancellation or dead-session details without
+// keeping a finished session busy for the full user-confirmation timeout.
+internal fun <T> CompletableDeferred<T>.completeFromSessionFinished(
+    success: Boolean,
+    successValue: T,
+    failureValue: T,
+    scope: CoroutineScope,
+    failureGraceMillis: Long = 8_500L // Ten seconds including the monitor's initial 1.5 seconds.
+) {
+    if (success) {
+        complete(successValue)
+        return
+    }
+    scope.launch {
+        if (withTimeoutOrNull(failureGraceMillis) { join() } == null) complete(failureValue)
+    }
+}
+
+internal fun CompletableDeferred<InstallResult>.completeFromInstallStatus(status: Int, message: String?) {
+    when {
+        status == PackageInstaller.STATUS_SUCCESS -> complete(InstallResult.Success)
+        status == PackageInstaller.STATUS_FAILURE_CONFLICT -> complete(InstallResult.Conflict(message))
+        (status == PackageInstaller.STATUS_FAILURE || status == PackageInstaller.STATUS_FAILURE_ABORTED) &&
+            message.isDeadSessionMessage() -> completeExceptionally(SessionDeadException(message))
+        status == PackageInstaller.STATUS_FAILURE_ABORTED -> completeExceptionally(InstallCancelledException())
+        else -> complete(InstallResult.Failure(status, message))
+    }
+}
+
+internal suspend fun CompletableDeferred<InstallResult>.awaitInstallStatus(timeoutMillis: Long = INSTALL_STATUS_TIMEOUT_MS) =
+    withTimeoutOrNull(timeoutMillis) { await() } ?: InstallResult.Failure(PackageInstaller.STATUS_FAILURE_TIMEOUT, null)
+
+// Match the installer reason itself, not words embedded in an APK path or an unrelated diagnostic.
+private val deadSessionMessage = Regex(
+    """(?:INSTALL_FAILED_(?:INTERNAL_ERROR|ABORTED):\s*)?""" +
+        """(?:session(?:\s+#?\d+)?\s+(?:(?:is|was|has|been|already|marked|as)\s+)*(?:dead|abandoned|destroyed)|(?:dead|abandoned)\s+session)\.?""",
+    RegexOption.IGNORE_CASE
+)
+internal fun String?.isDeadSessionMessage() = this != null && deadSessionMessage.matches(trim())
+
+/** AOSP can reject a destroyed session at commit, before it can send a status intent. */
+internal inline fun commitInstallSession(sessionId: Int, commit: () -> Unit) {
+    try {
+        commit()
+    } catch (error: SecurityException) {
+        if (error.message != "commit of session $sessionId not allowed after destruction") throw error
+        throw SessionDeadException(error.message)
     }
 }
 

@@ -36,6 +36,7 @@ class RuntimeCatalogRepository(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val cache get() = File(app.filesDir, "runtime-catalog.json")
+    private val jvmAbi get() = sharedJvmAbi(File(app.applicationInfo.nativeLibraryDir))
     private val processAbis get() =
         (if (Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS).toList()
 
@@ -58,29 +59,33 @@ class RuntimeCatalogRepository(
         prerelease: Boolean? = null,
         tag: String? = null
     ): CatalogRuntimeRelease {
-        // Filter while paginating, so frequent releases of one engine cannot hide another.
-        val releases = if (tag != null) {
-            listOf(api.getRepositoryReleaseByTag(item.repoUrl, tag).runtimeResult(R.string.runtime_catalog_saved_release_failed))
-                .filter { !it.draft }
-        } else api.getRepositoryReleaseHistory(
-            item.repoUrl, prerelease, limit = 30, tagPrefix = item.id + "-v"
-        ).runtimeResult(R.string.runtime_catalog_releases_failed)
-        var firstFailure: Throwable? = null
-        for (release in releases) {
-            val metadata = release.assets.firstOrNull { it.name == "runtime-release.json" } ?: continue
-            val asset = release.assets.firstOrNull { it.name == item.assetName } ?: continue
-            try {
+        var firstFailure: Exception? = null
+        suspend fun compatible(release: GitHubRelease): CatalogRuntimeRelease? {
+            val metadata = release.assets.firstOrNull { it.name == "runtime-release.json" } ?: return null
+            val asset = release.assets.firstOrNull { it.name == item.assetName } ?: return null
+            return try {
                 val manifest = http.request<RuntimeReleaseManifest> {
                     url(metadata.downloadUrl)
                 }.runtimeResult(R.string.runtime_catalog_metadata_failed)
-                if (manifest.isCompatible(item, Build.VERSION.SDK_INT, processAbis)) {
-                    return CatalogRuntimeRelease(item, manifest, release, asset)
-                }
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
+                if (!runtimePluginRequiresUpdate(manifest.packageName, manifest.versionCode) &&
+                    manifest.isCompatible(item, Build.VERSION.SDK_INT, processAbis, jvmAbi)
+                ) {
+                    CatalogRuntimeRelease(item, manifest, release, asset)
+                } else null
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
                 if (firstFailure == null) firstFailure = error
+                null
             }
         }
+        val match = if (tag != null) {
+            val release = api.getRepositoryReleaseByTag(item.repoUrl, tag).runtimeResult(R.string.runtime_catalog_saved_release_failed)
+            if (release.draft) null else compatible(release)
+        } else api.findInRepositoryReleases(item.repoUrl, prerelease, 30, item.id + "-v") { page ->
+            page.firstNotNullOfOrNull { compatible(it) }
+        }.runtimeResult(R.string.runtime_catalog_releases_failed)
+        if (match != null) return match
         firstFailure?.let { throw it }
         val name = if (item.runtimeKind == PatcherRuntimeKind.SHARED_SUPPORT) {
             app.getString(R.string.runtime_shared_support_name)

@@ -58,6 +58,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.livedata.observeAsState
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -74,6 +75,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import app.universal.patch.manager.patcher.logger.PatchRunWarnings
+import app.universal.patch.manager.ui.component.patcher.PatchWarningNotice
 import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.installer.InstallerManager
@@ -179,6 +182,9 @@ fun PatcherScreen(
     }
 
     val patcherSucceeded by viewModel.patcherSucceeded.observeAsState(null)
+    val patchWarnings by produceState(PatchRunWarnings(), viewModel, patcherSucceeded) {
+        value = if (patcherSucceeded == true) viewModel.readPatchWarnings() else PatchRunWarnings()
+    }
     val workerIsPatchingActive by viewModel.isPatchingActive.observeAsState(false)
     val isPatchingActive = workerIsPatchingActive || viewModel.signatureWorkflowRunning
 
@@ -207,13 +213,11 @@ fun PatcherScreen(
     }
     val showMountFallbackMenu = false
     var showDismissConfirmationDialog by rememberSaveable { mutableStateOf(false) }
-    var showInstallInProgressDialog by rememberSaveable { mutableStateOf(false) }
+    var showInstallInProgressDialog by remember { mutableStateOf(false) }
     var showSavePatchedAppDialog by rememberSaveable { mutableStateOf(false) }
     var leaveToDashboardRequested by rememberSaveable { mutableStateOf(false) }
-    var exportInProgress by rememberSaveable { mutableStateOf(false) }
     var showLogActionsDialog by rememberSaveable { mutableStateOf(false) }
     var showLogExportPicker by rememberSaveable { mutableStateOf(false) }
-    var logExportInProgress by rememberSaveable { mutableStateOf(false) }
     var showRootDiagnosticsActionsDialog by rememberSaveable { mutableStateOf(false) }
     var showRootDiagnosticsExportPicker by rememberSaveable { mutableStateOf(false) }
     val rootDiagnosticsExportInProgress = viewModel.rootMountDiagnosticsExportInProgress
@@ -376,8 +380,6 @@ fun PatcherScreen(
     }
 
     fun leaveCurrentScreen() {
-        viewModel.suppressInstallProgressToasts()
-        viewModel.onBack(cleanupLocalInput = leaveToDashboardRequested)
         if (leaveToDashboardRequested) {
             leaveToDashboardRequested = false
             onBackToDashboard()
@@ -466,7 +468,6 @@ fun PatcherScreen(
                 TextButton(
                     onClick = {
                         showInstallInProgressDialog = false
-                        viewModel.suppressInstallProgressToasts()
                         leaveCurrentScreen()
                     }
                 ) {
@@ -756,9 +757,7 @@ fun PatcherScreen(
                         fileName = trimmedName
                     )
                 } else {
-                    logExportInProgress = true
                     viewModel.exportLogsToPath(context, target) { success ->
-                        logExportInProgress = false
                         if (success) {
                             showLogExportPicker = false
                         }
@@ -775,9 +774,7 @@ fun PatcherScreen(
             },
             onConfirm = {
                 pendingLogExportConfirmation = null
-                logExportInProgress = true
                 viewModel.exportLogsToPath(context, state.directory.resolve(state.fileName)) { success ->
-                    logExportInProgress = false
                     if (success) {
                         showLogExportPicker = false
                     }
@@ -788,7 +785,7 @@ fun PatcherScreen(
             icon = Icons.Outlined.WarningAmber
         )
     }
-    if (logExportInProgress) {
+    if (viewModel.logExportInProgress) {
         AlertDialog(
             onDismissRequest = {},
             icon = {
@@ -843,9 +840,7 @@ fun PatcherScreen(
                         fileName = trimmedName
                     )
                 } else {
-                    exportInProgress = true
                     viewModel.exportToPath(target) { success ->
-                        exportInProgress = false
                         if (success) {
                             showExportPicker = false
                         }
@@ -862,9 +857,7 @@ fun PatcherScreen(
             },
             onConfirm = {
                 pendingExportConfirmation = null
-                exportInProgress = true
                 viewModel.exportToPath(state.directory.resolve(state.fileName)) { success ->
-                    exportInProgress = false
                     if (success) {
                         showExportPicker = false
                     }
@@ -875,7 +868,7 @@ fun PatcherScreen(
             icon = Icons.Outlined.WarningAmber
         )
     }
-    if (exportInProgress) {
+    if (viewModel.exportInProgress) {
         AlertDialog(
             onDismissRequest = {},
             icon = {
@@ -1007,7 +1000,7 @@ fun PatcherScreen(
         )
     }
 
-    if (viewModel.isPreparingSplitSelection) {
+    if (viewModel.isPreparingSplitSelection && !showDismissConfirmationDialog) {
         val downloadProgress = viewModel.prePatchDownloadProgress
         val downloadFraction = downloadProgress?.fraction
         TransparentLoadingDialog(
@@ -1016,6 +1009,8 @@ fun PatcherScreen(
                     R.string.patcher_downloading_apk_progress, (downloadFraction * 100).toInt()
                 ) else stringResource(R.string.patcher_downloading_apk)
             } else null,
+            cancelButtonText = stringResource(R.string.patcher_stop_confirm_title),
+            onCancel = ::onPageBack,
             progress = downloadFraction
         )
     }
@@ -1065,6 +1060,34 @@ fun PatcherScreen(
         )
     }
 
+    viewModel.engineConflict?.let { conflict ->
+        val mixedTypes = conflict == PatcherViewModel.EngineConflict.BUNDLE_TYPES
+        AlertDialog(
+            onDismissRequest = ::onPageBack,
+            title = {
+                CenteredDialogTitle(stringResource(
+                    if (mixedTypes) R.string.mixed_patch_bundles_title else R.string.mixed_revanced_patcher_versions_title
+                ))
+            },
+            text = {
+                Text(stringResource(
+                    if (mixedTypes) R.string.mixed_patch_bundles_description else R.string.mixed_revanced_patcher_versions_description
+                ))
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onReviewSelection(
+                        viewModel.currentSelectedApp, viewModel.currentSelectionSnapshot(),
+                        viewModel.reviewOptionsSnapshot(), emptyList()
+                    )
+                }) { Text(stringResource(R.string.patcher_missing_patch_review)) }
+            },
+            dismissButton = {
+                TextButton(onClick = ::onPageBack) { Text(stringResource(android.R.string.cancel)) }
+            }
+        )
+    }
+
     viewModel.missingPatchWarning?.let { state ->
         AlertDialog(
             onDismissRequest = {},
@@ -1073,7 +1096,8 @@ fun PatcherScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         stringResource(
-                            R.string.patcher_preflight_missing_patch_message,
+                            if (state.canProceed) R.string.patcher_preflight_missing_patch_message
+                            else R.string.patcher_preflight_missing_patch_required,
                             buildString {
                                 append("• ")
                                 append(state.patchNames.joinToString(separator = "\n• "))
@@ -1089,22 +1113,23 @@ fun PatcherScreen(
             },
             dismissButton = {
                 Column(horizontalAlignment = Alignment.End) {
-                    TextButton(onClick = viewModel::proceedAfterMissingPatchWarning) {
-                        Text(stringResource(R.string.patcher_preflight_missing_patch_proceed))
+                    if (state.canProceed) {
+                        TextButton(onClick = viewModel::proceedAfterMissingPatchWarning) {
+                            Text(stringResource(R.string.patcher_preflight_missing_patch_proceed))
+                        }
                     }
                     TextButton(
                         onClick = {
                             val selection = viewModel.currentSelectionSnapshot()
-                            val options = viewModel.currentOptionsSnapshot()
+                            val options = viewModel.reviewOptionsSnapshot()
                             val patches = state.patchNames
-                            viewModel.dismissMissingPatchWarning()
+                            val app = viewModel.currentSelectedApp
                             onReviewSelection(
-                                viewModel.currentSelectedApp,
+                                app,
                                 selection,
                                 options,
                                 patches
                             )
-                            onBackClick(viewModel.currentSelectedApp)
                         }
                     ) {
                         Text(stringResource(R.string.patcher_missing_patch_review))
@@ -1520,6 +1545,11 @@ fun PatcherScreen(
                         }
                     }
                     item(key = "patcher-information") {
+                        // Keep the notice in the anchored item when the result arrives asynchronously.
+                        if (patcherSucceeded == true && patchWarnings.count > 0) {
+                            PatchWarningNotice(viewModel.packageName, patchWarnings, viewModel::patchReportLog)
+                            Spacer(Modifier.size(16.dp))
+                        }
                         PatcherInformationCard(
                             information = PatcherInformation(
                                 appVersion = viewModel.informationAppVersion,

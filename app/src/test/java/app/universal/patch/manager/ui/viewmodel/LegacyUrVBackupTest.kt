@@ -23,6 +23,10 @@ class LegacyUrVBackupTest {
             is JsonObject -> {
                 val restored = actual.jsonObject
                 expected.forEach { (key, value) ->
+                    if (key == "morpheBytecodeMode") {
+                        assertFalse("Removed DEX mode was exported again", key in restored)
+                        return@forEach
+                    }
                     assertTrue("Missing legacy field: $key", key in restored)
                     assertLegacyValues(value, restored.getValue(key))
                 }
@@ -66,6 +70,14 @@ class LegacyUrVBackupTest {
         assertEquals(SearchForUpdatesBackgroundInterval.HOUR, settings.searchForUpdatesBackgroundInterval)
     }
 
+    @Test fun oldSettingsWithAnExplicitDexModeStillImport() {
+        val raw = """{"version":1,"settings":{"keystoreAlias":"fixture-key","morpheBytecodeMode":"STRIP_SAFE"}}"""
+        val backup = json.decodeFromString<ManagerSettingsExportFile>(raw)
+        val exportedSettings = json.encodeToJsonElement(backup).jsonObject.getValue("settings").jsonObject
+        assertFalse("morpheBytecodeMode" in exportedSettings)
+        assertEquals("fixture-key", normalizeImportedManagerSettings(backup.settings).keystoreAlias)
+    }
+
     @Test fun standaloneBundleAndProfileFilesRoundTripWithoutNamespaceRewrites() {
         val bundles = raw("urv_patch_bundles.json")
         assertLegacyValues(Json.parseToJsonElement(bundles),
@@ -98,6 +110,7 @@ class LegacyUrVBackupTest {
             val raw = raw(file)
             val backup = json.decodeFromString<PatchSelectionExportFile>(raw)
             assertEquals(version, backup.version)
+            assertNull(backup.bundles.single().editedBuilds)
             assertEquals(listOf("Patch"), backup.bundles.single().selection.getValue("com.example.app"))
             assertLegacyValues(Json.parseToJsonElement(raw), json.encodeToJsonElement(backup))
         }
@@ -106,8 +119,26 @@ class LegacyUrVBackupTest {
     @Test fun singleBundleAndLegacySelectionOnlyExportsRemainReadable() {
         val bundle = raw("urv_patch_selection_bundle.json")
         val decoded = json.decodeFromString<PatchSelectionBundleExport>(bundle)
-        assertEquals(Json.parseToJsonElement(bundle), json.encodeToJsonElement(decoded))
+        assertNull(decoded.editedBuilds)
+        assertEquals(Json.parseToJsonElement(bundle), Json.encodeToJsonElement(decoded))
         assertEquals(decoded.selection, json.decodeFromString<SerializedSelection>(raw("urv_legacy_selection_only.json")))
+    }
+
+    @Test fun editedBuildsRoundTripInSingleAllAndEverythingBackups() {
+        val original = json.decodeFromString<EverythingExportFile>(raw("urv_everything.json"))
+        val bundle = original.patchSelection.bundles.single().copy(
+            selection = mapOf("test.app" to listOf("Common", "MOBILE"), "other.app" to listOf("Common")),
+            editedBuilds = mapOf("test.app" to setOf("TV"), "other.app" to setOf("TV", "MOBILE"))
+        )
+        val single = Json.encodeToJsonElement(bundle)
+        assertEquals(listOf("TV"), single.jsonObject.getValue("editedBuilds").jsonObject
+            .getValue("test.app").jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(bundle, json.decodeFromJsonElement<PatchSelectionBundleExport>(single))
+
+        val all = PatchSelectionExportFile(bundles = listOf(bundle))
+        assertEquals(all, json.decodeFromJsonElement<PatchSelectionExportFile>(Json.encodeToJsonElement(all)))
+        val everything = Json.encodeToJsonElement(original.copy(patchSelection = all))
+        assertEquals(all, json.decodeFromJsonElement<EverythingExportFile>(everything).patchSelection)
     }
 
     @Test fun minimalOldSettingsUseDefaultsForMissingFields() {

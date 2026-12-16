@@ -2,7 +2,13 @@ package app.universal.patch.manager.domain.batch
 
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import app.universal.patch.manager.data.room.apps.installed.InstalledApp
+import app.universal.patch.manager.data.room.options.Option.SerializedValue
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.domain.repository.PendingPatchOptionInputOwnership
+import app.universal.patch.manager.domain.repository.collectStringValues
+import app.universal.patch.manager.domain.repository.toPayload
+import app.universal.patch.manager.ui.model.DownloadPatchScope
+import app.universal.patch.manager.ui.model.SelectedApp
 import java.io.File
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -69,6 +75,56 @@ class BatchPatchingContractTest {
     }
 
     @Test
+    fun `a missing download does not strand the other app in a two item plan`() {
+        val ready = batchItem("ready", state = BatchItemState.READY)
+        val missing = batchItem("missing", state = BatchItemState.NEEDS_APK)
+        val plan = BatchRunState(listOf(ready, missing), BatchPhase.PREFLIGHT, BatchInstallPolicy.SAVE_ONLY)
+        assertFalse(plan.canStartBatchPatch())
+        assertTrue(plan.copy(items = listOf(ready, missing.copy(batchDownloadHandled = true))).canStartBatchPatch())
+        assertFalse(plan.copy(items = listOf(missing.copy(batchDownloadHandled = true))).canStartBatchPatch())
+    }
+
+    @Test
+    fun `a retry can run the one remaining item without requeueing successful siblings`() {
+        val ready = batchItem("retry", state = BatchItemState.READY)
+        val finished = BatchRunState(
+            items = listOf(batchItem("succeeded"), ready.copy(state = BatchItemState.CANCELLED)),
+            phase = BatchPhase.FINISHED, policy = BatchInstallPolicy.SAVE_ONLY,
+        )
+        val retry = finished.copy(
+            items = listOf(finished.items.first(), ready), phase = BatchPhase.PREFLIGHT, resultBeforeRetry = finished,
+        )
+
+        assertTrue(retry.canStartBatchPatch())
+        assertEquals(listOf(ready), retry.runnable)
+        assertFalse(retry.copy(items = listOf(ready)).canStartBatchPatch())
+        assertFalse(retry.copy(items = listOf(batchItem("one"), batchItem("two"))).canStartBatchPatch())
+        assertFalse(retry.copy(phase = BatchPhase.FINISHED).canStartBatchPatch())
+    }
+
+    @Test
+    fun `save and leave in retry preflight keeps the successful output and the original cancelled result`() {
+        val output = File.createTempFile("batch-retry", ".apk")
+        try {
+            val success = batchItem("done").copy(patchedFile = output)
+            val cancelled = batchItem("pending", state = BatchItemState.CANCELLED)
+            val finished = BatchRunState(listOf(success, cancelled), BatchPhase.FINISHED, BatchInstallPolicy.SAVE_ONLY)
+            val retry = finished.copy(items = listOf(success, cancelled.copy(state = BatchItemState.READY)),
+                phase = BatchPhase.PREFLIGHT, resultBeforeRetry = finished)
+
+            val result = retry.resultForSaveAndLeave()
+            assertEquals(finished, result)
+            assertEquals(listOf(success), result.unsavedPatchedItems)
+            val state = kotlinx.coroutines.flow.MutableStateFlow<BatchRunState?>(retry)
+            state.claimBatchStart()
+            assertEquals(BatchPhase.RUNNING, state.value?.resultForSaveAndLeave()?.phase)
+            assertEquals(null, state.value?.resultBeforeRetry)
+        } finally {
+            output.delete()
+        }
+    }
+
+    @Test
     fun `old saved entry is kept when target migration fails`() {
         assertTrue(canDeleteReplacedSavedEntry(true))
         assertFalse(canDeleteReplacedSavedEntry(false))
@@ -104,6 +160,80 @@ class BatchPatchingContractTest {
     }
 
     @Test
+    fun `planned batch owns unchecked files and snapshots their source without selecting it`() {
+        val active = mutableSetOf<String>()
+        val owner = PendingPatchOptionInputOwnership(onAcquire = { active.addAll(it) }, onRelease = { active.removeAll(it) })
+        val path = "/managed/a.png"
+        val selection = mapOf(2 to setOf("B"))
+        val saved = batchItem("pkg", state = BatchItemState.READY).withPickerConfiguration(
+            selection, mapOf(1 to mapOf("A" to mapOf("path" to path))))
+        val plan = BatchRunState(listOf(saved), BatchPhase.PREFLIGHT, BatchInstallPolicy.SAVE_ONLY)
+        owner.reconcileBatchInputs(plan, ::collectStringValues)
+        assertEquals(setOf(path), active)
+        assertTrue(saved.options.isEmpty())
+        val snapshot = requireNotNull(saved.preflightSelection.toPayload(emptyList(), emptyMap(), saved.options))
+            .withBatchPreflightOptions(saved)
+        assertEquals(selection, restoreBatchSelection(snapshot))
+        assertEquals(setOf(path), collectStringValues(snapshot))
+        val reset = saved.withPickerConfiguration(selection, emptyMap(), followsDefaults = true)
+        owner.reconcileBatchInputs(plan.copy(items = listOf(reset)), ::collectStringValues)
+        assertTrue(active.isEmpty())
+        assertTrue(reset.pickerOptions.isEmpty())
+    }
+
+    @Test
+    fun `detached retry owns picker files across edits and releases only its own references`() {
+        val active = mutableSetOf<String>()
+        val owner = PendingPatchOptionInputOwnership(onAcquire = { active.addAll(it) }, onRelease = { active.removeAll(it) })
+        fun row(key: String, file: String) = batchItem(key, state = BatchItemState.READY).copy(
+            options = mapOf(1 to mapOf("Patch" to mapOf("file" to file)))
+        )
+        val first = row("one", "old")
+        val second = row("two", "shared")
+        val plan = BatchRunState(listOf(first, second), BatchPhase.PREFLIGHT, BatchInstallPolicy.SAVE_ONLY,
+            queueOrigin = BatchQueueOrigin.RESTORED_MANUAL)
+        owner.reconcileBatchInputs(plan, ::collectStringValues)
+        assertEquals(setOf("old", "shared"), active)
+        val edited = plan.copy(items = listOf(row("one", "new"), second))
+        owner.reconcileBatchInputs(edited, ::collectStringValues)
+        assertEquals(setOf("new", "shared"), active)
+        owner.reconcileBatchInputs(edited.copy(items = listOf(second), resultBeforeRetry = plan), ::collectStringValues)
+        assertEquals(setOf("old", "shared"), active)
+        owner.reconcileBatchInputs(null, ::collectStringValues)
+        assertTrue(active.isEmpty())
+        owner.reconcileBatchInputs(plan.copy(queueOrigin = BatchQueueOrigin.LIVE_MANUAL), ::collectStringValues)
+        assertTrue(active.isEmpty())
+    }
+
+    @Test
+    fun `an attachment follows its item across reorder but cannot replace a changed or running row`() {
+        val waiting = batchItem("pkg", state = BatchItemState.NEEDS_APK).copy(key = "pkg#2")
+        val ready = waiting.copy(state = BatchItemState.READY,
+            input = SelectedApp.Installed("pkg", "1.0"),
+            bundles = listOf(BatchBundleRef(1, "Bundle", null, setOf("Patch"))))
+        val done = ready.copy(key = "pkg", state = BatchItemState.SUCCEEDED)
+        val reordered = BatchRunState(listOf(done, waiting), BatchPhase.PREFLIGHT, BatchInstallPolicy.SAVE_ONLY)
+        assertEquals(listOf(done, ready), reordered.withResolvedAttachment(waiting, ready)?.items)
+        assertEquals(null, reordered.copy(phase = BatchPhase.RUNNING).withResolvedAttachment(waiting, ready))
+        assertEquals(null, reordered.copy(items = listOf(done, waiting.copy(useMount = true))).withResolvedAttachment(waiting, ready))
+        assertEquals(null, reordered.withResolvedAttachment(done, done.copy(state = BatchItemState.READY)))
+        assertFalse(done.canEditPatches)
+        assertFalse(waiting.canEditPatches)
+        assertTrue(ready.canEditPatches)
+    }
+
+    @Test
+    fun `a second start cannot claim an already dispatched batch`() {
+        val ready = listOf("one", "two").map { batchItem(it, state = BatchItemState.READY) }
+        val plan = BatchRunState(ready, BatchPhase.PREFLIGHT, BatchInstallPolicy.SAVE_ONLY)
+        val state = kotlinx.coroutines.flow.MutableStateFlow<BatchRunState?>(plan)
+        assertEquals(plan, state.claimBatchStart())
+        assertEquals(BatchPhase.RUNNING, state.value?.phase)
+        assertEquals(null, state.claimBatchStart())
+        assertEquals(plan.items, state.value?.items)
+    }
+
+    @Test
     fun `manual configuration keeps only available patches and options`() {
         val bundles = listOf(
             BatchBundleRef(
@@ -127,17 +257,131 @@ class BatchPatchingContractTest {
             )
         )
 
-        val (sanitizedSelection, sanitizedOptions) = sanitizeBatchConfiguration(
-            selection = selection,
-            options = options,
-            bundles = bundles
-        )
+        val sanitizedSelection = selection.availableBatchSelection(bundles.associate { it.uid to it.patchNames })
+        val sanitizedOptions = options.forBatchSelection(sanitizedSelection)
 
         assertEquals(mapOf(7 to setOf("Keep")), sanitizedSelection)
         assertEquals(
             mapOf(7 to mapOf("Keep" to mapOf("key" to "value"))),
             sanitizedOptions
         )
+    }
+
+    @Test
+    fun `a restored result retains the origin and selection of duplicate manual rows`() {
+        val output = File.createTempFile("manual-batch", ".apk")
+        try {
+            fun payload(uid: Int, patch: String) = PatchProfilePayload(listOf(
+                PatchProfilePayload.Bundle(bundleUid = uid, patches = listOf(patch), options = emptyMap())
+            ))
+            val first = resultItem("example.app", output.absolutePath).copy(
+                selectionPayload = payload(1, "First")
+            )
+            val second = first.copy(
+                key = "example.app#2", state = BatchItemState.FAILED.name,
+                selectionPayload = payload(2, "Second"), patchedFilePath = null
+            )
+            val snapshot = BatchResultSnapshot(
+                1L, BatchInstallPolicy.SAVE_ONLY.name, false, listOf(first, second), manualQueue = true
+            )
+            val restored = restoreBatchRunState(
+                Json.decodeFromString<BatchResultSnapshot>(Json.encodeToString(snapshot)),
+                fromManualRoute = false
+            ) { error("Both rows should be available") }
+
+            assertEquals(BatchQueueOrigin.RESTORED_MANUAL, restored.queueOrigin)
+            assertTrue(restored.items.first().needsSaveBeforeLeaving)
+            val failed = restored.items.last()
+            assertFalse(failed.preserveOnAttach)
+            val retry = requireNotNull(failed.forRestoredManualRetry())
+            assertEquals("example.app#2", retry.key)
+            assertEquals(BatchItemState.NEEDS_APK, retry.state)
+            assertEquals(mapOf(2 to setOf("Second")), retry.selection)
+        } finally {
+            output.delete()
+        }
+    }
+
+    @Test
+    fun `failed manual planning keeps the requested settings through a serialized retry`() {
+        val entry = ManualBatchPatchEntry(
+            input = SelectedApp.Search("example.app", "1.0", 1L),
+            key = "example.app#2",
+            sourceEntryKey = "saved-variant",
+            selection = mapOf(4 to setOf("Legacy")),
+            options = mapOf(4 to mapOf("Legacy" to mapOf("icon" to "/managed/icon.png"))),
+            useMount = true,
+            signatureWorkflow = PatchProfilePayload.SignatureWorkflow(enabled = true, remembered = true),
+            downloadScope = DownloadPatchScope(editedBuilds = mapOf(4 to setOf("tv")), allowUniversal = false)
+        )
+        val failed = entry.failedPlanItem("Unable to prepare batch patch")
+        assertEquals(BatchItemState.FAILED, failed.state)
+        assertEquals(entry, failed.toManualRetryEntry())
+
+        val payload = requireNotNull(failed.selection.toPayload(emptyList(), emptyMap(), failed.options))
+            .copy(signatureWorkflow = failed.signatureWorkflow)
+            .withBatchPreflightOptions(failed)
+        val row = resultItem(failed.packageName, null).copy(
+            key = failed.key, state = failed.state.name, selectionPayload = payload,
+            preserveOnAttach = failed.preserveOnAttach, useMount = failed.useMount,
+            sourceEntryKey = failed.sourceEntryKey, downloadScope = failed.downloadScope
+        )
+        val snapshot = BatchResultSnapshot(
+            1L, BatchInstallPolicy.SAVE_ONLY.name, false, listOf(row), manualQueue = true
+        )
+        val restored = restoreBatchRunState(
+            Json.decodeFromString<BatchResultSnapshot>(Json.encodeToString(snapshot)),
+            fromManualRoute = false
+        ) { error("A failed plan has no output to restore") }
+        assertEquals(BatchQueueOrigin.RESTORED_MANUAL, restored.queueOrigin)
+        val retry = requireNotNull(restored.items.single().forRestoredManualRetry())
+        assertEquals(BatchItemState.NEEDS_APK, retry.state)
+        assertEquals(
+            entry.copy(options = emptyMap(), pendingMorpheOptions = payload),
+            retry.copy(input = entry.input).toManualRetryEntry()
+        )
+    }
+
+    @Test fun restoredManualRetryNeverAcquiresOwnershipOfTheLiveQueue() {
+        val row = resultItem("example.app", "old.apk")
+        val old = BatchResultSnapshot(1L, BatchInstallPolicy.SAVE_ONLY.name, false, listOf(row))
+        assertEquals(BatchQueueOrigin.PLANNED, old.restoredQueueOrigin(false))
+        assertEquals(BatchQueueOrigin.RESTORED_MANUAL, old.restoredQueueOrigin(true))
+        assertEquals(BatchQueueOrigin.RESTORED_MANUAL, old.copy(items = listOf(row.copy(key = "example.app#2"))).restoredQueueOrigin(false))
+        assertEquals(BatchQueueOrigin.PLANNED, old.copy(manualQueue = false).restoredQueueOrigin(true))
+        val recorded = Json.decodeFromString<BatchResultSnapshot>(Json.encodeToString(old.copy(manualQueue = true)))
+        assertEquals(BatchQueueOrigin.RESTORED_MANUAL, recorded.restoredQueueOrigin(false))
+        assertEquals(BatchQueueOrigin.PLANNED, recorded.copy(scheduled = true).restoredQueueOrigin(true))
+
+        val detached = batchItem("example.app").copy(key = "example.app#2", selection = mapOf(4 to setOf("chosen")))
+        assertEquals(null, detached.toManualRetryEntry())
+        val attached = detached.copy(input = SelectedApp.Search("example.app", "1.0"), preserveOnAttach = true)
+        val retry = requireNotNull(attached.toManualRetryEntry())
+        assertEquals(attached.key, retry.key)
+        assertEquals(attached.input, retry.input)
+        assertEquals(attached.selection, retry.selection)
+        assertTrue(retry.preserveOnAttach)
+    }
+
+    @Test
+    fun `a restored manual retry keeps its exact queue request and waits for an APK`() {
+        val payload = PatchProfilePayload(listOf(PatchProfilePayload.Bundle(
+            bundleUid = 4, patches = listOf("Legacy"),
+            options = mapOf("Legacy" to mapOf("color" to SerializedValue.fromValue("blue"))),
+        )))
+        val old = batchItem("example.app", state = BatchItemState.CANCELLED).copy(
+            key = "example.app#2", sourceEntryKey = "saved-variant", useMount = true,
+            selection = restoreBatchSelection(payload), selectionPayload = payload,
+        )
+        val retry = requireNotNull(old.forRestoredManualRetry())
+        assertEquals(BatchItemState.NEEDS_APK, retry.state)
+        assertEquals(null, retry.input)
+        assertEquals(old.key, retry.key)
+        assertEquals(old.sourceEntryKey, retry.sourceEntryKey)
+        assertEquals(old.selection, retry.selection)
+        assertEquals(payload, retry.pendingMorpheOptions)
+        assertTrue(retry.preserveOnAttach && retry.useMount)
+        assertEquals(null, old.copy(selectionPayload = null).forRestoredManualRetry())
     }
 
     @Test
@@ -235,24 +479,61 @@ class BatchPatchingContractTest {
         assertFalse(userResult.matchesBatchPlanRequest(nextUserResult))
         assertFalse(
             canOpenBatchPlan(
-                currentPhase = BatchPhase.RUNNING,
+                current = BatchRunState(emptyList(), BatchPhase.RUNNING, BatchInstallPolicy.SAVE_ONLY),
                 currentRequestKey = userResult,
-                currentPackageNames = userResult.packageNames,
-                currentScheduled = false,
                 requestedKey = automaticResult
             )
         )
         assertTrue(
             canOpenBatchPlan(
-                currentPhase = BatchPhase.FINISHED,
+                current = BatchRunState(emptyList(), BatchPhase.FINISHED, BatchInstallPolicy.SAVE_ONLY),
                 currentRequestKey = userResult,
-                currentPackageNames = userResult.packageNames,
-                currentScheduled = false,
                 requestedKey = automaticResult
             )
         )
         assertEquals(BatchResultStore.USER, batchResultStore(false))
         assertEquals(BatchResultStore.AUTOMATIC, batchResultStore(true))
+    }
+
+    @Test
+    fun `planned restore uses exact request targets while result notifications and manual routes use input packages`() {
+        val pkg = "example.app"
+        val variant = "example.app__saved_a"
+        val sibling = "example.app__saved_b"
+        val row = resultItem(pkg, "missing.apk").copy(key = variant, sourceEntryKey = sibling,
+            state = BatchItemState.FAILED.name)
+        val snapshot = BatchResultSnapshot(1L, BatchInstallPolicy.SAVE_ONLY.name, false, listOf(row),
+            requestId = "plan", manualQueue = false)
+        val route = batchPlanRequestKey(listOf(variant), requestId = "plan")
+        fun restored(s: BatchResultSnapshot, r: BatchPlanRequestKey): BatchRunState? =
+            restoreBatchRunState(s.forRequest(r), r.manualQueue) { "missing" }.takeIf { it.matchesRequest(r) }
+
+        val live = requireNotNull(restored(snapshot, route)).copy(phase = BatchPhase.PREFLIGHT)
+        assertTrue(canOpenBatchPlan(live, null, route))
+        assertFalse(canOpenBatchPlan(live, null, route.copy(requestId = "different")))
+        assertEquals(null, restored(snapshot, route.copy(packageNames = listOf(pkg))))
+        assertEquals(null, restored(snapshot, route.copy(packageNames = listOf(sibling))))
+        assertEquals(null, restored(snapshot, route.copy(requestId = "different")))
+        assertEquals(null, restored(snapshot, route.copy(scheduled = true)))
+        val notification = route.copy(packageNames = listOf(pkg), showExistingResult = true, requestId = "new-screen")
+        assertTrue(restored(snapshot, notification) != null)
+        assertTrue(restored(snapshot.copy(scheduled = true), notification.copy(scheduled = true)) != null)
+
+        val manual = snapshot.copy(manualQueue = true, items = listOf(row.copy(key = pkg), row.copy(key = pkg + "#2")))
+        val manualRoute = route.copy(packageNames = listOf(pkg), manualQueue = true)
+        assertTrue(restored(manual, manualRoute) != null)
+        assertTrue(restored(manual, notification) != null)
+        assertEquals(null, restored(manual, manualRoute.copy(manualQueue = false)))
+        assertEquals(null, restored(manual, manualRoute.copy(requestId = "different")))
+        assertEquals(null, restored(snapshot, manualRoute))
+
+        for (legacyKey in listOf(null, pkg)) {
+            val old = snapshot.copy(manualQueue = null, items = listOf(row.copy(key = legacyKey, sourceEntryKey = variant)))
+            assertEquals(variant, restored(old, route)?.items?.single()?.key)
+            assertEquals(pkg, restored(old, route.copy(packageNames = listOf(pkg)))?.items?.single()?.key)
+            assertEquals(null, restored(old, route.copy(packageNames = listOf(sibling))))
+            assertEquals(null, restored(old, route.copy(requestId = "different")))
+        }
     }
 
     @Test
@@ -457,7 +738,7 @@ class BatchPatchingContractTest {
         )
     }
 
-    private fun resultItem(packageName: String, path: String) = BatchResultItemSnapshot(
+    private fun resultItem(packageName: String, path: String?) = BatchResultItemSnapshot(
         packageName = packageName,
         appName = packageName,
         version = "1.0",

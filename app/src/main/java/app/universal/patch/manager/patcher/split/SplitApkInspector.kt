@@ -1,14 +1,12 @@
 package app.universal.patch.manager.patcher.split
 
 import java.io.File
-import java.io.FileInputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.util.Locale
 import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
-import java.util.zip.ZipInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -17,23 +15,24 @@ object SplitApkInspector {
         source: File,
         workspace: File,
         maxExtractedBytes: Long = Long.MAX_VALUE,
-        maxArchiveEntries: Int = Int.MAX_VALUE,
+        maxArchiveEntries: Int = SplitApkPreparer.MAX_ARCHIVE_ENTRIES,
         validateEntryName: (String) -> Unit = {},
         validateEntry: (ZipEntry) -> Unit = {},
-        requireBase: Boolean = false,
+        requireBase: Boolean = true,
         checkCancelled: () -> Unit = {}
     ): ExtractedApk? {
         require(maxExtractedBytes >= 0L) { "Invalid extracted APK size limit." }
         require(maxArchiveEntries >= 0) { "Invalid archive entry limit." }
-        if (
-            !SplitApkPreparer.isSplitArchive(
-                file = source,
-                maxArchiveEntries = maxArchiveEntries,
-                checkCancelled = checkCancelled
-            )
-        ) {
-            return null
+        val selectedEntries = withContext(Dispatchers.IO) {
+            try {
+                SplitApkPreparer.splitApkEntryNames(source, maxArchiveEntries, checkCancelled = checkCancelled)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                emptySet()
+            }
         }
+        if (selectedEntries.isEmpty()) return null
 
         val temp = File(
             workspace,
@@ -43,16 +42,12 @@ object SplitApkInspector {
         return try {
             withContext(Dispatchers.IO) {
                 checkCancelled()
-                val selectedEntries = SplitApkPreparer.splitApkEntryNames(
-                    file = source,
-                    maxArchiveEntries = maxArchiveEntries,
-                    checkCancelled = checkCancelled
-                )
                 var verifiedBaseEntry: String? = null
                 try {
                     ZipFile(source).use { zip ->
                         validateArchiveEntries(
                             entries = zip.entries().asSequence(),
+                            selectedEntries = selectedEntries,
                             maxArchiveEntries = maxArchiveEntries,
                             validateEntryName = validateEntryName,
                             validateEntry = validateEntry,
@@ -77,16 +72,14 @@ object SplitApkInspector {
                         }
                     }
                 } catch (error: IOException) {
-                    val message = error.message?.lowercase(Locale.ROOT).orEmpty()
-                    if ((requireBase && verifiedBaseEntry == null) ||
-                        (!message.contains("no such device") && !message.contains("enodev"))
-                    ) {
+                    if (!error.isZipDeviceUnavailable()) {
                         throw error
                     }
                     extractWithStream(
                         source = source,
                         temp = temp,
                         selectedEntries = verifiedBaseEntry?.let { setOf(it) } ?: selectedEntries,
+                        inspectManifests = requireBase && verifiedBaseEntry == null,
                         maxExtractedBytes = maxExtractedBytes,
                         maxArchiveEntries = maxArchiveEntries,
                         validateEntryName = validateEntryName,
@@ -147,9 +140,11 @@ object SplitApkInspector {
         validateEntryName: (String) -> Unit,
         validateEntry: (ZipEntry) -> Unit,
         checkCancelled: () -> Unit,
-        selectedEntries: Set<String>
+        selectedEntries: Set<String>,
+        inspectManifests: Boolean,
     ) {
         val entryName = selectBestEntryName(
+            inspectManifests = inspectManifests,
             checkCancelled = checkCancelled,
             maxArchiveEntries = maxArchiveEntries,
             source = source,
@@ -158,7 +153,7 @@ object SplitApkInspector {
             validateEntry = validateEntry
         )
             ?: throw IOException("Split archive does not contain any APK entries.")
-        ZipInputStream(FileInputStream(source)).use { zip ->
+        BoundedSplitZipStream(source, checkCancelled).use { zip ->
             var entry = zip.nextEntry
             while (entry != null) {
                 checkCancelled()
@@ -179,7 +174,8 @@ object SplitApkInspector {
         throw IOException("Split archive entry not found: $entryName")
     }
 
-    private fun selectBestEntryName(
+    internal fun selectBestEntryName(
+        inspectManifests: Boolean,
         maxArchiveEntries: Int,
         validateEntryName: (String) -> Unit,
         validateEntry: (ZipEntry) -> Unit,
@@ -190,7 +186,7 @@ object SplitApkInspector {
         val exactNames = HashSet<String>()
         val apkNames = HashSet<String>()
         var baseEntry: ZipEntry? = null
-        var primaryEntry: ZipEntry? = null
+        val unchecked = if (inspectManifests) selectedEntries.toMutableSet() else null
         var largestNonConfig: ZipEntry? = null
         var bestFallback: ZipEntry? = null
         var entryCount = 0
@@ -218,7 +214,7 @@ object SplitApkInspector {
             }
         }
 
-        ZipInputStream(FileInputStream(source)).use { zip ->
+        BoundedSplitZipStream(source, checkCancelled).use { zip ->
             var entry = zip.nextEntry
             while (entry != null) {
                 checkCancelled()
@@ -227,22 +223,26 @@ object SplitApkInspector {
                     "Archive contains more than $maxArchiveEntries ZIP entries."
                 }
                 validateEntryName(entry.name)
-                validateEntry(entry)
+                val sizeInDescriptor = entry.size < 0 || entry.compressedSize < 0
+                if (!sizeInDescriptor) validateEntry(entry)
                 require(exactNames.add(entry.name)) {
                     "Duplicate ZIP entry: ${entry.name}"
                 }
-                if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
+                if (!entry.isDirectory && entry.name in selectedEntries) {
                     require(apkNames.add(entry.name.substringAfterLast('/').uppercase(Locale.ROOT))) {
                         "Duplicate APK entry: ${entry.name}"
                     }
                 }
-                if (!entry.isDirectory && entry.name in selectedEntries) {
+                if (!entry.isDirectory && entry.name in selectedEntries && inspectManifests) {
+                    unchecked?.remove(entry.name)
+                    if (!SplitManifestInspector.isSplitApk(zip, entry.name, checkCancelled)) {
+                        require(baseEntry == null) { "Split archive must contain exactly one base APK." }
+                        baseEntry = entry
+                    }
+                } else if (!entry.isDirectory && entry.name in selectedEntries) {
                     val lower = entry.name.lowercase(Locale.ROOT)
                     if (baseEntry == null && SplitApkPreparer.isExplicitBaseApkEntryName(lower)) {
                         baseEntry = entry
-                    }
-                    if (primaryEntry == null && ("main" in lower || "master" in lower)) {
-                        primaryEntry = entry
                     }
                     if (!isConfigApkEntryName(lower)) {
                         if (entry.size >= 0 && (largestNonConfig == null || entry.size > (largestNonConfig?.size ?: -1))) {
@@ -251,10 +251,18 @@ object SplitApkInspector {
                     }
                     updateFallback(entry)
                 }
+                if (sizeInDescriptor) {
+                    zip.closeEntry() // Populate the actual ZIP sizes before invoking the caller's validator.
+                    validateEntry(entry)
+                }
                 entry = zip.nextEntry
             }
         }
 
+        if (inspectManifests) {
+            require(unchecked.isNullOrEmpty()) { "Missing split APK entries." }
+            return baseEntry?.name
+        }
         return baseEntry?.name
             ?: largestNonConfig?.name
             ?: bestFallback?.name
@@ -270,6 +278,7 @@ object SplitApkInspector {
 
     private fun validateArchiveEntries(
         entries: Sequence<ZipEntry>,
+        selectedEntries: Set<String>,
         maxArchiveEntries: Int,
         validateEntryName: (String) -> Unit,
         validateEntry: (ZipEntry) -> Unit,
@@ -289,7 +298,7 @@ object SplitApkInspector {
             require(exactNames.add(entry.name)) {
                 "Duplicate ZIP entry: ${entry.name}"
             }
-            if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
+            if (!entry.isDirectory && entry.name in selectedEntries) {
                 require(apkNames.add(entry.name.substringAfterLast('/').uppercase(Locale.ROOT))) {
                     "Duplicate APK entry: ${entry.name}"
                 }

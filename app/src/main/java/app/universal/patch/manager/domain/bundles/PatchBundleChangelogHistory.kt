@@ -16,6 +16,10 @@ internal fun PatchBundleChangelogEntry.isSameRelease(other: PatchBundleChangelog
         description.trim() == other.description.trim()
 }
 
+// A shared release key is not enough. The public row must match every field except visibility.
+internal fun PatchBundleChangelogEntry.matchesPublicEntry(other: PatchBundleChangelogEntry): Boolean =
+    other.gitLabNotesPublic == true && copy(gitLabNotesPublic = true) == other
+
 internal fun mergePatchBundleChangelogs(
     current: List<PatchBundleChangelogEntry>,
     incoming: List<PatchBundleChangelogEntry>,
@@ -30,13 +34,17 @@ internal fun mergePatchBundleChangelogs(
             val previous = merged[index]
             val useIncomingDescription = candidate.description.isNotBlank() &&
                 (candidate.hasReleaseBody || !previous.hasReleaseBody || previous.description.isBlank())
-            merged[index] = candidate.copy(
-                version = candidate.version.ifBlank { previous.version },
-                description = if (useIncomingDescription) candidate.description else previous.description,
-                hasReleaseBody = if (useIncomingDescription) candidate.hasReleaseBody else previous.hasReleaseBody,
-                publishedAtMillis = candidate.publishedAtMillis ?: previous.publishedAtMillis,
-                pageUrl = candidate.pageUrl?.takeIf { it.isNotBlank() } ?: previous.pageUrl
-            )
+            val notes = if (useIncomingDescription) candidate else previous
+            val other = if (useIncomingDescription) previous else candidate
+            merged[index] = when {
+                previous.gitLabNotesPublic == candidate.gitLabNotesPublic -> notes.copy(
+                    version = candidate.version.ifBlank { previous.version },
+                    publishedAtMillis = candidate.publishedAtMillis ?: previous.publishedAtMillis,
+                    pageUrl = candidate.pageUrl?.takeIf { it.isNotBlank() } ?: previous.pageUrl
+                )
+                notes.matchesPublicEntry(other) -> other
+                else -> notes
+            }
         }
     }
     return merged.sortedByDescending { it.publishedAtMillis ?: Long.MIN_VALUE }

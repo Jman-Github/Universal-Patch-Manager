@@ -1,10 +1,28 @@
 package app.universal.patch.manager.network.runtime
 
 import kotlinx.serialization.Serializable
+import java.io.File
 import java.net.URI
 
 const val RUNTIME_HOST_PROTOCOL = 1
 const val RUNTIME_SETUP_VERSION = 2
+
+private const val SHARED_JVM_HOST_PROTOCOL = 3
+// Android's supported ABI list can include native-bridge translations. Match the directory
+// of the installed launcher, not the first JVM-capable ABI advertised by the device.
+internal fun sharedJvmAbi(nativeLibraryDir: File): String? = when (nativeLibraryDir.name) {
+    "arm64" -> "arm64-v8a"
+    "arm" -> "armeabi-v7a"
+    "x86_64" -> "x86_64"
+    else -> null
+}
+
+/** Engines still use protocol 1. Only the support pack supplies the launcher-specific JVM. */
+internal fun PatcherRuntimeKind.acceptsHostProtocol(protocols: IntRange, jvmAbi: String?): Boolean =
+    if (this == PatcherRuntimeKind.SHARED_SUPPORT) {
+        SHARED_JVM_HOST_PROTOCOL in protocols ||
+            (jvmAbi == null && (RUNTIME_HOST_PROTOCOL in protocols || 2 in protocols))
+    } else RUNTIME_HOST_PROTOCOL in protocols
 
 @Serializable
 data class RuntimeCatalog(val schemaVersion: Int, val plugins: List<RuntimeCatalogItem>) {
@@ -87,12 +105,16 @@ data class RuntimeReleaseManifest(
     val abis: List<String> = emptyList(),
     val executionModes: List<String> = emptyList()
 ) {
-    fun isCompatible(item: RuntimeCatalogItem, sdk: Int, processAbis: List<String>): Boolean =
+    fun isCompatible(item: RuntimeCatalogItem, sdk: Int, processAbis: List<String>, jvmAbi: String?): Boolean =
         schemaVersion == 1 && id == item.id && kind == item.kind &&
             packageName == item.packageName && assetName == item.assetName &&
             versionCode > 0 && size > 0 && sha256.matches(Regex("[a-fA-F0-9]{64}")) &&
-            RUNTIME_HOST_PROTOCOL in minHostProtocol..maxHostProtocol &&
-            sdk >= minSdk && (abis.isEmpty() || abis.any { it in processAbis })
+            item.runtimeKind.acceptsHostProtocol(minHostProtocol..maxHostProtocol, jvmAbi) &&
+            sdk >= minSdk && (abis.isEmpty() || when {
+            // Translation can make a native library loadable, but cannot replace the JVM image.
+            item.runtimeKind == PatcherRuntimeKind.SHARED_SUPPORT && jvmAbi != null -> jvmAbi in abis && jvmAbi in processAbis
+            else -> abis.any { it in processAbis }
+        })
 }
 
 /** Null means the initial runtime scan has not finished; neither destination is ready. */

@@ -7,9 +7,9 @@ import app.universal.patch.manager.network.dto.*
 import app.universal.patch.manager.network.service.HttpService
 import app.universal.patch.manager.network.utils.APIResponse
 import app.universal.patch.manager.network.utils.APIFailure
-import app.universal.patch.manager.network.utils.getOrNull
+import app.universal.patch.manager.network.utils.getOrThrow
+import app.universal.patch.manager.network.utils.transform
 import app.universal.patch.manager.BuildConfig
-import app.universal.patch.manager.util.isManagerReleaseAfter
 import app.universal.patch.manager.util.managerReleaseRequiresMigration
 import app.universal.patch.manager.util.parseManagerReleaseAssetName
 import app.universal.patch.manager.util.pickManagerReleaseAssetName
@@ -115,35 +115,12 @@ class UpmAPI(
             assets.firstOrNull()
         },
         publishedAfter: Instant? = null
-    ): APIResponse<ReVancedAsset> {
-        return when (val releasesResponse = githubRequest<List<GitHubRelease>>(config, "releases")) {
-            is APIResponse.Success -> {
-                val mapped = runCatching {
-                    val releaseAndAsset = releasesResponse.data
-                        .asSequence()
-                        .filter { release -> !release.draft && (includePrerelease || !release.prerelease) }
-                        .filter { release ->
-                            isManagerReleaseAfter(release.publishedAt, publishedAfter?.toEpochMilliseconds())
-                        }
-                        .mapNotNull { release ->
-                            val matchingAssets = release.assets.filter(matcher)
-                            pickAsset(matchingAssets)?.let { asset -> release to asset }
-                        }
-                        .firstOrNull()
-                        ?: throw IllegalStateException("No compatible manager release asset found for this device ABI")
-                    val (release, asset) = releaseAndAsset
-                    mapReleaseToAsset(config, release, asset)
-                }
-
-                mapped.fold(
-                    onSuccess = { APIResponse.Success(it) },
-                    onFailure = { APIResponse.Failure(APIFailure(it, null)) }
-                )
-            }
-
-            is APIResponse.Error -> APIResponse.Error(releasesResponse.error)
-            is APIResponse.Failure -> APIResponse.Failure(releasesResponse.error)
-        }
+    ): APIResponse<ReVancedAsset> = findManagerReleaseAsset(
+        includePrerelease = includePrerelease,
+        publishedAfterMillis = publishedAfter?.toEpochMilliseconds(),
+        fetch = { path -> githubRequest(config, path) },
+    ) { release ->
+        pickAsset(release.assets.filter(matcher))?.let { asset -> mapReleaseToAsset(config, release, asset) }
     }
 
     private fun mapReleaseToAsset(
@@ -187,31 +164,24 @@ class UpmAPI(
         return assets.firstOrNull { it.name == name }
     }
 
-    suspend fun getLatestAppInfo(publishedAfter: Instant? = null): APIResponse<ReVancedAsset> {
+    suspend fun getLatestAppInfo(
+        publishedAfter: Instant? = null,
+        prereleases: Boolean? = null,
+    ): APIResponse<ReVancedAsset> {
         val config = repoConfig()
-        val includePrerelease =
-            prefs.useManagerPrereleasesForVersion(BuildConfig.VERSION_NAME)
+        val includePrerelease = prereleases ?: prefs.useManagerPrereleasesForVersion(BuildConfig.VERSION_NAME)
         return fetchReleaseAsset(config, includePrerelease, ::isManagerAsset, ::pickManagerAsset, publishedAfter)
     }
 
-    suspend fun getAppUpdate(): ReVancedAsset? {
+    suspend fun getAppUpdate(prereleases: Boolean? = null): ReVancedAsset? {
         // PR and release builds now use separate storage profiles.
-        return getLatestAppInfo()
-            .getOrNull()
-            ?.takeIf {
+        return getLatestAppInfo(prereleases = prereleases)
+            .getOrThrow()
+            .takeIf {
                 BuildConfig.IS_PR_TEST_BUILD ||
                     managerReleaseRequiresMigration(BuildConfig.APPLICATION_ID, it.downloadUrl) ||
-                    normalizeManagerVersion(it.version) != normalizeManagerVersion(BuildConfig.VERSION_NAME)
+                    isManagerVersionUpdate(BuildConfig.VERSION_NAME, it.version)
             }
-    }
-
-    private fun normalizeManagerVersion(version: String): String {
-        val withoutPrefix = version.removePrefix("v")
-        return LEGACY_MANAGER_BUILD_PROFILES.firstOrNull { profile ->
-            withoutPrefix.endsWith("-$profile", ignoreCase = true)
-        }?.let { profile ->
-            withoutPrefix.removeSuffix("-$profile")
-        } ?: withoutPrefix
     }
 
     suspend fun getPatchesUpdate(prerelease: Boolean): APIResponse<ReVancedAsset> {
@@ -237,30 +207,23 @@ class UpmAPI(
         limit: Int = 20,
         tagPrefix: String? = null
     ): APIResponse<List<GitHubRelease>> {
+        val target = limit.coerceAtLeast(1)
+        val history = mutableListOf<GitHubRelease>()
+        return findInRepositoryReleases(repoUrl, prerelease, target.coerceIn(20, 100), tagPrefix) { page ->
+            history += page.take(target - history.size)
+            Unit.takeIf { history.size == target }
+        }.transform { history.toList() }
+    }
+
+    internal suspend fun <T : Any> findInRepositoryReleases(
+        repoUrl: String, prerelease: Boolean?, pageSize: Int, tagPrefix: String? = null,
+        select: suspend (List<GitHubRelease>) -> T?,
+    ): APIResponse<T?> {
         val config = runCatching { parseRepoUrl(repoUrl) }
             .getOrElse { return APIResponse.Failure(APIFailure(it, null)) }
-        val targetLimit = limit.coerceAtLeast(1)
-        val perPage = targetLimit.coerceIn(20, 100)
-        val releases = mutableListOf<GitHubRelease>()
-        var page = 1
-
-        while (releases.size < targetLimit) {
-            when (val response = githubRequest<List<GitHubRelease>>(config, "releases?per_page=$perPage&page=$page")) {
-                is APIResponse.Success -> {
-                    val batch = response.data
-                    releases += batch.filter { release ->
-                        !release.draft && (prerelease == null || release.prerelease == prerelease) &&
-                            (tagPrefix == null || release.tagName.startsWith(tagPrefix))
-                    }
-                    if (batch.size < perPage) break
-                    page += 1
-                }
-                is APIResponse.Error -> return APIResponse.Error(response.error)
-                is APIResponse.Failure -> return APIResponse.Failure(response.error)
-            }
-        }
-
-        return APIResponse.Success(releases.take(targetLimit))
+        return scanRepositoryReleasePages(pageSize, prerelease, tagPrefix, fetch = { page ->
+            githubRequest(config, "releases?per_page=$pageSize&page=$page")
+        }, select = select)
     }
 
     suspend fun getRepositoryReleaseByTag(
@@ -360,4 +323,3 @@ fun <T> APIResponse<T>.successOrThrow(context: String): T {
 }
 
 private const val MANAGER_REPO_URL = "https://github.com/Jman-Github/Universal-Patch-Manager"
-private val LEGACY_MANAGER_BUILD_PROFILES = listOf("LITE", "FULL")

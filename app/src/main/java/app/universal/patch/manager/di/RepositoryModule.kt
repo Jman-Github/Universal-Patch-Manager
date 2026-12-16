@@ -3,6 +3,7 @@ package app.universal.patch.manager.di
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.data.platform.NetworkInfo
 import app.universal.patch.manager.domain.lsposed.LsposedRepository
+import app.universal.patch.manager.domain.batch.BatchApkDownloader
 import app.universal.patch.manager.domain.batch.BatchExecutionGate
 import app.universal.patch.manager.domain.batch.BatchPatchCoordinator
 import app.universal.patch.manager.domain.batch.BatchPlanResolver
@@ -16,11 +17,13 @@ import app.universal.patch.manager.domain.bundles.BundleDiscoveryState
 import app.universal.patch.manager.domain.bundles.BundleDiscoveryStateStore
 import app.universal.patch.manager.domain.bundles.BundleIconRepository
 import app.universal.patch.manager.domain.bundles.BundleReleasePageRepository
+import app.universal.patch.manager.domain.bundles.GitLabBundleIcons
 import app.universal.patch.manager.network.api.ExternalBundlesApi
 import app.universal.patch.manager.network.api.UpmAPI
 import org.koin.core.module.dsl.createdAtStart
 import org.koin.core.module.dsl.factoryOf
 import org.koin.core.module.dsl.singleOf
+import org.koin.core.qualifier.named
 import org.koin.dsl.module
 
 val repositoryModule = module {
@@ -34,6 +37,7 @@ val repositoryModule = module {
             onWriteError = { android.util.Log.w("BundleDiscovery", "Could not save browsing preferences", it) }
         )
     }
+    single { GitLabBundleIcons(get(), get(named("gitlab-bundle-client")), get()) }
     singleOf(::BundleIconRepository)
     singleOf(::BundleReleasePageRepository)
     singleOf(::UpmAPI)
@@ -61,10 +65,12 @@ val repositoryModule = module {
     singleOf(::WorkerRepository)
     singleOf(::DownloadedAppRepository)
     singleOf(::InstalledAppRepository)
+    singleOf(::AppEntryArchive)
     singleOf(::RepatchSourceCleanup)
-    singleOf(::ManualBatchPatchQueue)
+    single { ManualBatchPatchQueue(get(), get()) }
     singleOf(::BatchPlanResolver)
     singleOf(::BatchExecutionGate)
+    factoryOf(::BatchApkDownloader)
     factoryOf(::BatchPatchCoordinator)
     singleOf(::LsposedRepository)
 }

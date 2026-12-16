@@ -5,6 +5,7 @@ import app.universal.patch.manager.util.managerStorageContext
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
@@ -80,6 +81,24 @@ class InstallerFileProvider : ContentProvider() {
         ?: throw IllegalStateException("Context unavailable for InstallerFileProvider")
 
     companion object {
+        private const val SHARE_DIR = "installer_share"
+        private const val ABANDONED_SHARE_MAX_AGE_MS = 24 * 60 * 60 * 1000L
+
+        // Installer activities may open the URI after UPM or Android has cleared the cache.
+        internal fun shareDirectory(context: Context): File =
+            File(context.managerStorageContext.noBackupFilesDir, SHARE_DIR)
+
+        internal fun pruneAbandonedShares(context: Context) {
+            val cutoff = System.currentTimeMillis() - ABANDONED_SHARE_MAX_AGE_MS
+            shareDirectory(context).listFiles()?.forEach { file ->
+                if (file.isFile && file.lastModified() in 1 until cutoff && file.delete()) {
+                    runCatching {
+                        context.revokeUriPermission(buildUri(context, file), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+            }
+        }
+
         fun authority(context: Context): String = "${context.packageName}.installerfileprovider"
 
         fun buildUri(context: Context, file: File): Uri = buildUri(context, file.name)
@@ -100,16 +119,25 @@ class InstallerFileProvider : ContentProvider() {
                 throw IllegalArgumentException("Unexpected path: ${uri.path}")
             }
             val fileName = segments.first()
-            require(".." !in fileName) { "Path traversal is not allowed." }
+            require(fileName != "." && ".." !in fileName && '/' !in fileName) {
+                "Path traversal is not allowed."
+            }
 
-            val dir = File(context.managerStorageContext.cacheDir, InstallerManager.SHARE_DIR)
-            val target = File(dir, fileName)
-            val canonicalDir = dir.canonicalFile
-            val canonicalTarget = target.canonicalFile
-            if (!canonicalTarget.path.startsWith(canonicalDir.path)) {
+            val target = resolveShareFile(shareDirectory(context), fileName)
+            if (target.isFile) return target
+
+            // Continue to honor URIs that were already granted before the staging location changed.
+            val legacyDir = File(context.managerStorageContext.cacheDir, SHARE_DIR)
+            return resolveShareFile(legacyDir, fileName).takeIf { it.isFile } ?: target
+        }
+
+        private fun resolveShareFile(directory: File, fileName: String): File {
+            val canonicalDir = directory.canonicalFile
+            val target = File(canonicalDir, fileName).canonicalFile
+            if (target.parentFile != canonicalDir) {
                 throw SecurityException("Resolved path escapes share directory.")
             }
-            return canonicalTarget
+            return target
         }
     }
 }

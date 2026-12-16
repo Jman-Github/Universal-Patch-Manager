@@ -9,7 +9,7 @@ package app.universal.patch.manager.patcher.runtime.jvm
 // https://github.com/MorpheApp/morphe-manager/pull/1202
 // https://github.com/MorpheApp/morphe-manager/pull/1212
 // https://github.com/MorpheApp/morphe-manager/pull/1215
-// https://github.com/MorpheApp/morphe-manager/pull/1474
+// https://github.com/MorpheApp/morphe-manager/pull/1565
 
 import app.universal.patch.manager.util.managerStorageContext
 import android.app.Application
@@ -17,6 +17,10 @@ import android.os.Build
 import android.util.Log
 import app.universal.patch.manager.BuildConfig
 import app.universal.patch.manager.network.runtime.PatcherRuntimeKind
+import app.universal.patch.manager.network.runtime.SHARED_JVM_IMAGE_DIRECTORY
+import app.universal.patch.manager.network.runtime.sharedJvmAbi
+import app.universal.patch.manager.network.runtime.sharedJvmImageAssets
+import app.universal.patch.manager.network.runtime.sharedJvmModuleDeltaAsset
 import app.universal.patch.manager.patcher.runtime.PatcherRuntimePluginRegistry
 import java.util.zip.ZipFile
 import java.io.InputStream
@@ -30,9 +34,6 @@ import kotlinx.coroutines.withContext
 import org.tukaani.xz.XZInputStream
 import java.io.File
 import java.io.IOException
-import android.system.ErrnoException
-import android.system.Os
-import android.system.OsConstants
 import java.io.RandomAccessFile
 import java.util.zip.ZipInputStream
 
@@ -53,13 +54,13 @@ class JvmInstallation(private val app: Application) {
         get() = PatcherRuntimePluginRegistry.runtimeFor(PatcherRuntimeKind.SHARED_SUPPORT)?.apkFile
             ?: throw JvmUnavailableException("UPM runtime support plugin is missing")
     private val nativeDirectory = File(app.applicationInfo.nativeLibraryDir)
-    private val loader = nativeDirectory.resolve("libglibc_loader.so")
+    private val launcher = nativeDirectory.resolve("libjava_exec.so")
 
     private fun abi(pack: File): String? {
-        val target = ABIS_BY_INSTRUCTION_SET[nativeDirectory.name] ?: return null
-        if (!loader.canExecute()) return null
+        val target = sharedJvmAbi(nativeDirectory) ?: return null
+        if (!launcher.canExecute()) return null
         return ZipFile(pack).use { zip ->
-            target.takeIf { zip.getEntry("assets/$RUNTIME_DIR/$it.zip.xz") != null }
+            target.takeIf { sharedJvmImageAssets(it).all { asset -> (zip.getEntry("assets/$asset")?.size ?: 0L) > 0L } }
         }
     }
 
@@ -92,7 +93,7 @@ class JvmInstallation(private val app: Application) {
     }
 
     private fun runtimeHome(pack: File): File {
-        val abi = abi(pack) ?: throw JvmUnavailableException("No compatible Liberica JVM for ${Build.SUPPORTED_ABIS.joinToString()}")
+        val abi = abi(pack) ?: throw JvmUnavailableException("No compatible OpenJDK runtime for ${Build.SUPPORTED_ABIS.joinToString()}")
         if (!root.isDirectory && !root.mkdirs()) throw IOException("Could not create $root")
         val home = root.resolve("runtime-$abi-${contentHash(pack)}")
         if (!home.isDirectory) unpackRuntime(pack, abi, home)
@@ -126,7 +127,7 @@ class JvmInstallation(private val app: Application) {
                 if (!hostJar.isFile) unpackHost(host, hostJar, source)
 
                 // Previous images and hosts remain valid for jobs using an older plugin.
-                Installed(home, hostJar, loader)
+                Installed(home, hostJar, launcher)
             } catch (e: IOException) {
                 throw JvmUnavailableException("Could not unpack the patcher JVM", e)
             }
@@ -156,14 +157,9 @@ class JvmInstallation(private val app: Application) {
 
         unpackImage(pack, abi, staging.resolve("lib/modules"))
 
-        // The installed loader opens the launcher directly as an ELF object. It needs its
-        // execute bit, but the file remains in app-private storage and is not execve'd.
-        val launcher = staging.resolve("bin/java")
-        if (!launcher.isFile) throw IOException("The patcher JVM has no launcher")
-        try {
-            Os.chmod(launcher.path, OsConstants.S_IRUSR or OsConstants.S_IXUSR)
-        } catch (error: ErrnoException) {
-            throw IOException("Could not make the patcher JVM launcher executable", error)
+        if (!staging.resolve("lib/libjli.so").isFile ||
+            !staging.resolve("lib/server/libjvm.so").isFile) {
+            throw IOException("The patcher JVM is missing its launcher or VM library")
         }
 
         if (!staging.renameTo(home)) throw IOException("Could not move the runtime into $home")
@@ -173,8 +169,8 @@ class JvmInstallation(private val app: Application) {
     // Ship the module image once; rebuild ABI-specific differences before publishing the runtime.
     private fun unpackImage(pack: File, abi: String, image: File) {
         image.parentFile?.mkdirs()
-        val delta = "$abi.modules.delta.xz"
-        if (ZipFile(pack).use { it.getEntry("assets/$ASSETS_DIR/$delta") } == null) {
+        val delta = sharedJvmModuleDeltaAsset(abi)
+        if (delta == null) {
             unpackXz(pack, "modules.xz", image)
             return
         }
@@ -182,7 +178,7 @@ class JvmInstallation(private val app: Application) {
         try {
             unpackXz(pack, "modules.xz", base)
             RandomAccessFile(base, "r").use { baseImage ->
-                XZInputStream(openAsset(pack, "$ASSETS_DIR/$delta").buffered()).use { input ->
+                XZInputStream(openAsset(pack, delta).buffered()).use { input ->
                     image.outputStream().buffered().use { JvmImageDelta.apply(baseImage, input, it) }
                 }
             }
@@ -212,21 +208,18 @@ class JvmInstallation(private val app: Application) {
         } finally { staging.delete() }
     }
 
-    class Installed(val home: File, val hostJar: File, private val loader: File) {
-        val command: List<String>
-            get() {
-                val libraries = listOf("glibc", "lib", "lib/server").joinToString(":") { home.resolve(it).path }
-                return listOf(loader.path, "--library-path", libraries, home.resolve("bin/java").path)
-            }
+    class Installed(val home: File, val hostJar: File, private val launcher: File) {
+        val command get() = listOf(launcher.path)
+        // The launcher discovers its home through libjli. Adding lib/server here would make
+        // it try to re-exec itself, which Android does not allow from the runtime directory.
+        val libraryDirectory get() = home.resolve("lib").path
     }
 
     private companion object {
         const val ROOT_DIR = "jvm"
         const val ASSETS_DIR = "jvm"
-        // Keep the loader and the support APK on the same glibc build. Older managers look
-        // for the ABI archives directly in assets/jvm and continue with ART on new packs.
-        const val RUNTIME_DIR = "$ASSETS_DIR/liberica-gpkg-3"
+        // The installed launcher and support image must use the same OpenJDK build.
+        const val RUNTIME_DIR = SHARED_JVM_IMAGE_DIRECTORY
         const val STAGING_SUFFIX = ".staging"
-        val ABIS_BY_INSTRUCTION_SET = mapOf("arm" to "armeabi-v7a", "arm64" to "arm64-v8a", "x86_64" to "x86_64")
     }
 }

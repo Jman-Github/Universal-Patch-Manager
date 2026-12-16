@@ -44,19 +44,25 @@ import org.koin.compose.koinInject
 @Composable
 fun BundleChangelogDialog(
     src: RemotePatchBundle,
+    title: String = stringResource(R.string.bundle_changelog),
+    forAvailableUpdate: Boolean = false,
+    sourceSelector: @Composable () -> Unit = {},
     onDismissRequest: () -> Unit,
 ) {
     val bundleRepo = koinInject<PatchBundleRepository>()
     var refreshKey by remember { mutableStateOf(0) }
-    var state: BundleChangelogState by remember { mutableStateOf(BundleChangelogState.Loading) }
+    var state: BundleChangelogState by remember(src.uid, src.endpoint, forAvailableUpdate) {
+        mutableStateOf(BundleChangelogState.Loading)
+    }
 
-    LaunchedEffect(src, refreshKey) {
+    LaunchedEffect(src, refreshKey, forAvailableUpdate) {
         state = BundleChangelogState.Loading
         state = try {
-            val result = src.fetchLatestChangelog()
+            val historyIdentity = src.changelogHistoryIdentity()
+            val result = src.fetchLatestChangelog(forAvailableUpdate)
             try {
                 bundleRepo.recordChangelog(
-                    src, result.asset, hasReleaseBody = result.hasReleaseBody
+                    src, result.asset, historyIdentity, hasReleaseBody = result.hasReleaseBody
                 )
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
@@ -78,16 +84,19 @@ fun BundleChangelogDialog(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.surface,
             topBar = {
-                BundleTopBar(
-                    title = stringResource(R.string.bundle_changelog),
-                    onBackClick = onDismissRequest,
-                    backIcon = {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.back)
-                        )
-                    }
-                )
+                Column {
+                    BundleTopBar(
+                        title = title,
+                        onBackClick = onDismissRequest,
+                        backIcon = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.back)
+                            )
+                        }
+                    )
+                    sourceSelector()
+                }
             }
         ) { paddingValues ->
             when (val current = state) {

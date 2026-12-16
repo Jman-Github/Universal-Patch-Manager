@@ -10,10 +10,12 @@ import android.content.Intent
 import android.os.PowerManager
 import android.util.Log
 import androidx.work.WorkerParameters
+import app.universal.patch.manager.BuildConfig
 import app.universal.patch.manager.R
 import app.universal.patch.manager.MainActivity
 import app.universal.patch.manager.data.platform.NetworkInfo
 import app.universal.patch.manager.domain.manager.PreferencesManager
+import app.universal.patch.manager.domain.manager.PreferencesManager.Companion.MANAGER_NOTIFICATION_ID
 import app.universal.patch.manager.domain.worker.Worker
 import app.universal.patch.manager.network.api.UpmAPI
 import app.universal.patch.manager.util.ManagerUpdateDeepLinkIntent
@@ -54,7 +56,7 @@ class ManagerUpdateNotificationWorker(
             notificationManager.createNotificationChannel(managerNotificationChannel)
 
             if (!prefs.managerAutoUpdates.get()) {
-                clearPendingState(notificationManager)
+                prefs.edit { if (!prefs.managerAutoUpdates.value) prefs.clearPendingManagerUpdate(this) }
                 return Result.success()
             }
 
@@ -62,33 +64,29 @@ class ManagerUpdateNotificationWorker(
                 return Result.success()
             }
 
-            val update = reVancedAPI.getAppUpdate()
-            if (update == null) {
-                clearPendingState(notificationManager)
-                return Result.success()
+            val channel = prefs.useManagerPrereleasesForVersion(BuildConfig.VERSION_NAME)
+            val update = reVancedAPI.getAppUpdate(channel)
+            // Serialize the visible notification and its marker with channel/enablement changes.
+            // Never suspend between revalidating the settings and posting or clearing the result.
+            prefs.edit {
+                if (!prefs.managerAutoUpdates.value || prefs.useManagerPrereleases.value != channel) return@edit
+                if (update == null || !applicationContext.hasNotificationPermission()) {
+                    prefs.clearPendingManagerUpdate(this)
+                    return@edit
+                }
+                val versionMarker = update.version.trim().lowercase().hashCode()
+                if (prefs.pendingManagerUpdateVersionCode.value == versionMarker) return@edit
+                val notification = buildNotification(
+                    title = applicationContext.getString(R.string.manager_updates_notification_title),
+                    description = applicationContext.getString(R.string.manager_updates_notification_available, update.version),
+                    pendingIntent = buildManagerUpdatePendingIntent()
+                )
+                notificationManager.notify(MANAGER_NOTIFICATION_ID, notification)
+                prefs.pendingManagerUpdateVersionCode.value = versionMarker
             }
-
-            if (!applicationContext.hasNotificationPermission()) {
-                clearPendingState(notificationManager)
-                return Result.success()
-            }
-
-            val versionMarker = update.version.trim().lowercase().hashCode()
-            if (prefs.pendingManagerUpdateVersionCode.get() == versionMarker) {
-                return Result.success()
-            }
-
-            val notification = buildNotification(
-                title = applicationContext.getString(R.string.manager_updates_notification_title),
-                description = applicationContext.getString(
-                    R.string.manager_updates_notification_available,
-                    update.version
-                ),
-                pendingIntent = buildManagerUpdatePendingIntent()
-            )
-            notificationManager.notify(MANAGER_NOTIFICATION_ID, notification)
-            prefs.pendingManagerUpdateVersionCode.update(versionMarker)
             Result.success()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Log.d("ManagerUpdateWorker", "Error during manager update check: ${e.message}")
             Result.failure()
@@ -97,13 +95,6 @@ class ManagerUpdateNotificationWorker(
                 if (wakeLock?.isHeld == true) wakeLock.release()
             }
         }
-    }
-
-    private suspend fun clearPendingState(notificationManager: NotificationManager) {
-        if (prefs.pendingManagerUpdateVersionCode.get() != -1) {
-            prefs.pendingManagerUpdateVersionCode.update(-1)
-        }
-        notificationManager.cancel(MANAGER_NOTIFICATION_ID)
     }
 
     private fun buildManagerUpdatePendingIntent(): PendingIntent {
@@ -135,7 +126,6 @@ class ManagerUpdateNotificationWorker(
     }
 
     private companion object {
-        private const val MANAGER_NOTIFICATION_ID = 9003
         private const val WAKE_LOCK_TAG = "upm:manager_update_worker"
         private const val WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1000L
     }

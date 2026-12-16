@@ -1,7 +1,5 @@
 package app.universal.patch.manager.ui.viewmodel
 
-import app.universal.patch.manager.domain.bundles.toLegacyAwareBundleIndex
-
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -18,13 +16,10 @@ import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import app.universal.patch.manager.data.room.apps.installed.InstalledApp
-import app.universal.patch.manager.data.room.profile.PatchProfilePayload
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.bundles.PatchBundleSource
-import app.universal.patch.manager.domain.bundles.compareBundleVersions
-import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
+import app.universal.patch.manager.domain.bundles.isBundleUpdateAvailable
 import app.universal.patch.manager.domain.installer.RootInstaller
-import app.universal.patch.manager.domain.installer.RootServiceException
 import app.universal.patch.manager.domain.installer.usesPersistedPlayStoreMountMode
 import app.universal.patch.manager.domain.installer.root.RootMountOperation
 import app.universal.patch.manager.domain.installer.root.RootMountRequest
@@ -32,9 +27,10 @@ import app.universal.patch.manager.domain.installer.root.RootMountTransactionCoo
 import app.universal.patch.manager.domain.installer.root.requireSuccess
 import app.universal.patch.manager.domain.repository.InstalledAppRepository
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
-import app.universal.patch.manager.domain.repository.mergeWithRemappedSelection
-import app.universal.patch.manager.domain.repository.remapAndExtractSelection
-import app.universal.patch.manager.domain.repository.remapLocalBundles
+import app.universal.patch.manager.domain.repository.ProfileBundleSignature
+import app.universal.patch.manager.domain.repository.recordedSourceRows
+import app.universal.patch.manager.domain.repository.recordedSourceTitle
+import app.universal.patch.manager.domain.repository.resolveSavedSelection
 import app.universal.patch.manager.domain.repository.toSignatureMap
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.PatchSelection
@@ -152,26 +148,15 @@ class InstalledAppsViewModel(
             ) { installedApps, bundleInfo, sources ->
                 Triple(installedApps, bundleInfo, sources)
             }.collect { (installedApps, bundleInfo, sources) ->
-                val sourceMap = sources.associateBy { it.uid }
-                val signatures = bundleInfo.toSignatureMap().toMutableMap().apply {
-                    sources
-                        .filter { it.asRemoteOrNull == null }
-                        .forEach { source -> putIfAbsent(source.uid, emptySet()) }
-                }
+                val signatures = bundleInfo.toSignatureMap(noRuntimeInspection = sources)
+                val fallbackName = pm.application.getString(R.string.patches_name_fallback)
                 val packageNames = installedApps.map { it.currentPackageName }.toSet()
 
                 installedApps.forEach { app ->
-                    val selection = loadAppliedPatches(app.currentPackageName)
-                    val remappedPayload = app.selectionPayload?.remapLocalBundles(
-                        sources = sources,
-                        signatures = signatures
-                    )
-                    val summaryApp = if (remappedPayload != null && remappedPayload != app.selectionPayload) {
-                        app.copy(selectionPayload = remappedPayload)
-                    } else {
-                        app
+                    val summaries = withContext(Dispatchers.IO) {
+                        val stored = installedAppsRepository.getAppliedPatches(app.currentPackageName)
+                        installedAppBundleSummaries(app, stored, sources, bundleInfo, fallbackName, signatures)
                     }
-                    val summaries = buildBundleSummaries(summaryApp, selection, bundleInfo, sourceMap)
                     if (summaries.isEmpty()) {
                         bundleSummaries.remove(app.currentPackageName)
                     } else {
@@ -232,35 +217,14 @@ class InstalledAppsViewModel(
             if (targetEntries.isEmpty()) return
 
             viewModelScope.launch {
-                val installedAppsByPackage = apps.first().associateBy(InstalledApp::currentPackageName)
-                val installedInfoAndInstallerLabels = withContext(Dispatchers.IO) {
-                    val installedInfo = pm.getPackageInfo(packageName)
-                    val installerLabels = targetEntries.associateWith { key ->
-                        installedAppsByPackage[key]
-                            ?.takeIf { it.installType == InstallType.CUSTOM && installedInfo != null }
-                            ?.let { installedApp ->
-                                pm.getInstallerLabel(
-                                    packageName,
-                                    installedApp.customInstallerPackageName
-                                )
-                            }
-                    }
-                    installedInfo to installerLabels
-                }
-                val (installedInfo, installerLabels) = installedInfoAndInstallerLabels
-                targetEntries.forEach { key ->
-                    val installerLabel = installerLabels[key]
-                    installedOnDeviceMap[key] = installedInfo != null
-                    if (installedInfo != null) {
-                        packageInfoMap[key] = installedInfo
-                    }
-                    if (
-                        installedAppsByPackage[key]?.installType == InstallType.CUSTOM &&
-                        !installerLabel.isNullOrBlank()
-                    ) {
-                        customInstallerLabelMap[key] = installerLabel
+                apps.first().filter { it.currentPackageName in targetEntries }.forEach { entry ->
+                    val info = resolvePackageInfo(entry, reconcileRecord = false)
+                    val key = entry.currentPackageName
+                    packageInfoMap[key] = info
+                    if (info == null && entry.installType != InstallType.SAVED) {
+                        missingPackages.add(key)
                     } else {
-                        customInstallerLabelMap.remove(key)
+                        missingPackages.remove(key)
                     }
                 }
             }
@@ -306,29 +270,8 @@ class InstalledAppsViewModel(
         val storedSelection = loadAppliedPatches(app.currentPackageName)
         val payload = app.selectionPayload ?: return@withContext storedSelection.takeIf { it.isNotEmpty() }
         val sources = patchBundleRepository.sources.first()
-        val sourceIds = sources.map { it.uid }.toSet()
         val signatures = patchBundleRepository.allBundlesInfoFlow.first().toSignatureMap()
-        val (remappedPayload, remappedSelection) = payload.remapAndExtractSelection(sources, signatures)
-        val mergedSelection = storedSelection.mergeWithRemappedSelection(
-            originalPayload = payload,
-            remappedPayload = remappedPayload,
-            remappedSelection = remappedSelection,
-            sources = sources
-        )
-        val persistableSelection = mergedSelection.filterKeys { it in sourceIds }
-        if (persistableSelection.isNotEmpty() &&
-            (persistableSelection != storedSelection || remappedPayload != payload)
-        ) {
-            installedAppsRepository.addOrUpdate(
-                app.currentPackageName,
-                app.originalPackageName,
-                app.version,
-                app.installType,
-                persistableSelection,
-                remappedPayload
-            )
-        }
-        mergedSelection.takeIf { it.isNotEmpty() }
+        payload.resolveSavedSelection(storedSelection, sources, signatures).second.takeIf { it.isNotEmpty() }
     }
 
     override fun onCleared() {
@@ -464,11 +407,21 @@ class InstalledAppsViewModel(
         }
     }
 
-    private suspend fun resolvePackageInfo(installedApp: InstalledApp): PackageInfo? =
+    private suspend fun resolvePackageInfo(
+        installedApp: InstalledApp,
+        reconcileRecord: Boolean = true
+    ): PackageInfo? =
         withContext(Dispatchers.IO) {
             val packageName = installedApp.currentPackageName
             val savedCopy = savedApkFile(installedApp)
-            val savedPackageInfo = savedCopy?.let(pm::getPackageInfo)
+            val savedPackageInfo = try {
+                savedCopy?.let(pm::getPackageInfo)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("InstalledAppsViewModel", "Could not read the saved APK for $packageName", error)
+                null
+            }
             val savedArchiveLabel = savedCopy?.let { pm.getArchiveLabel(it, savedPackageInfo) }
             val supportsRootMount = installedApp.supportsRootMount(savedPackageInfo?.packageName)
             val hasSavedCopy = savedCopy != null
@@ -479,21 +432,28 @@ class InstalledAppsViewModel(
             } else {
                 savedApkAbiLabelMap[packageName] = savedAbiLabel
             }
+            var removedMount = false
             try {
                 if (
-                    installedApp.installType == InstallType.MOUNT &&
-                    supportsRootMount &&
-                    !rootInstaller.isAppInstalled(packageName)
+                    reconcileRecord && installedApp.installType == InstallType.MOUNT &&
+                    supportsRootMount && !rootInstaller.isAppInstalled(packageName) &&
+                    installedAppsRepository.get(packageName) == installedApp
                 ) {
-                    if (clearSavedData(installedApp, deleteRecord = true)) {
-                        return@withContext null
+                    if (savedCopy == null) {
+                        if (clearSavedData(installedApp, deleteRecord = true)) return@withContext null
+                    } else {
+                        removeRootMountModule(installedApp)
+                        removedMount = true
                     }
                 }
-            } catch (_: RootServiceException) {
-                // Ignore root service availability issues for mounted apps and fall back to package info lookup.
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("InstalledAppsViewModel", "Could not reconcile the mount for $packageName", error)
             }
 
-            val mounted = if (installedApp.installType == InstallType.MOUNT && supportsRootMount) {
+            val activeMountEntry = installedApp.installType == InstallType.MOUNT && supportsRootMount && !removedMount
+            val mounted = if (activeMountEntry) {
                 runCatching { rootInstaller.isAppMounted(packageName) }.getOrDefault(false).also {
                     mountedOnDeviceMap[packageName] = it
                 }
@@ -502,11 +462,7 @@ class InstalledAppsViewModel(
                 false
             }
 
-            if (
-                installedApp.installType == InstallType.MOUNT &&
-                supportsRootMount &&
-                pm.getPackageInfo(packageName) != null
-            ) {
+            if (activeMountEntry && pm.getPackageInfo(packageName) != null) {
                 playStoreInstallerSourceMap[packageName] =
                     usesPersistedPlayStoreMountMode(
                         installedApp.installType,
@@ -517,9 +473,10 @@ class InstalledAppsViewModel(
             }
 
             var resolvedLabel = savedArchiveLabel
+            val showAsSaved = installedApp.installType == InstallType.SAVED ||
+                (installedApp.installType == InstallType.MOUNT && !activeMountEntry)
             val resolvedPackageInfo = when {
-                installedApp.installType == InstallType.SAVED ||
-                    (installedApp.installType == InstallType.MOUNT && !supportsRootMount) -> {
+                showAsSaved -> {
                     if (savedCopy == null) return@withContext null
                     val archivePackageInfo = savedPackageInfo
                     val devicePackageName = archivePackageInfo?.packageName
@@ -537,24 +494,18 @@ class InstalledAppsViewModel(
                     }
                     val archiveVersion = archivePackageInfo?.versionName?.takeIf { it.isNotBlank() }
                     val archiveVersionCode = archivePackageInfo?.versionCodeFor(archiveVersion ?: installedApp.version)
-                    val resolvedInstallType = if (
-                        installedApp.installType == InstallType.MOUNT && !supportsRootMount
-                    ) {
-                        InstallType.SAVED
-                    } else {
-                        installedApp.installType
-                    }
-                    if (
-                        resolvedInstallType != installedApp.installType ||
-                        (archiveVersion != null && archiveVersion != installedApp.version) ||
-                        (archiveVersionCode != null && archiveVersionCode != installedApp.versionCode)
+                    if (reconcileRecord && (
+                            installedApp.installType != InstallType.SAVED ||
+                                (archiveVersion != null && archiveVersion != installedApp.version) ||
+                                (archiveVersionCode != null && archiveVersionCode != installedApp.versionCode)
+                        ) && installedAppsRepository.get(packageName) == installedApp
                     ) {
                         val selection = installedAppsRepository.getAppliedPatches(packageName)
                         installedAppsRepository.addOrUpdate(
                             currentPackageName = installedApp.currentPackageName,
                             originalPackageName = installedApp.originalPackageName,
                             version = archiveVersion ?: installedApp.version,
-                            installType = resolvedInstallType,
+                            installType = InstallType.SAVED,
                             patchSelection = selection,
                             selectionPayload = installedApp.selectionPayload,
                             useMount = installedApp.useMount,
@@ -576,17 +527,11 @@ class InstalledAppsViewModel(
                             runCatching { with(pm) { info.label() } }.getOrNull()
                         }
                     }
-                    installedInfo ?: run {
-                        val savedFile = filesystem.getPatchedAppFile(packageName, installedApp.version)
-                        if (savedFile.exists()) pm.getPackageInfo(savedFile) else null
-                    }
+                    savedPackageInfo ?: installedInfo
                 }
             }
 
-            val fallbackLabel = if (
-                installedApp.installType == InstallType.SAVED ||
-                (installedApp.installType == InstallType.MOUNT && !supportsRootMount)
-            ) {
+            val fallbackLabel = if (showAsSaved) {
                 installedApp.originalPackageName.takeIf { it.isNotBlank() }
                     ?: savedAppBasePackage(packageName)
             } else {
@@ -775,9 +720,10 @@ class InstalledAppsViewModel(
             val duplicates = mutableListOf<InstalledApp>()
             installedApps
                 .groupBy(::appsBasePackage)
-                .values
-                .forEach { entries ->
-                    val installedEntries = entries.filter { it.installType != InstallType.SAVED }
+                .forEach { (packageName, entries) ->
+                    val installedEntries = entries.filter { entry ->
+                        entry.installType != InstallType.SAVED && savedApkFile(entry) != null
+                    }
                     if (installedEntries.isEmpty()) return@forEach
                     val installedIdentities = installedEntries.mapTo(mutableSetOf()) { app ->
                         savedEntryIdentity(app)
@@ -785,7 +731,9 @@ class InstalledAppsViewModel(
                     entries
                         .filter { it.installType == InstallType.SAVED }
                         .forEach { savedEntry ->
-                            if (savedEntryIdentity(savedEntry) in installedIdentities) {
+                            if (savedEntryIdentity(savedEntry) in installedIdentities &&
+                                installedAppsRepository.savedApkMatchesPackage(savedEntry, packageName)
+                            ) {
                                 duplicates += savedEntry
                             }
                         }
@@ -821,118 +769,46 @@ class InstalledAppsViewModel(
 
     private fun appsBasePackage(app: InstalledApp): String =
         if (app.installType == InstallType.SAVED) {
-            app.originalPackageName.takeIf { it.isNotBlank() }
-                ?: savedAppBasePackage(app.currentPackageName)
+            savedAppBasePackage(app.currentPackageName)
         } else {
             app.currentPackageName
         }
+}
 
-    private fun buildBundleSummaries(
-        app: InstalledApp,
-        selection: PatchSelection,
-        bundleInfo: Map<Int, PatchBundleInfo.Global>,
-        sourceMap: Map<Int, PatchBundleSource>
-    ): List<AppBundleSummary> {
-        val payloadBundles = app.selectionPayload?.bundles.orEmpty()
-        val sourceByEndpoint = sourceMap.values.mapNotNull { source ->
-            source.asRemoteOrNull?.endpoint
-                ?.normalizedBundleEndpoint()
-                ?.let { it to source }
-        }.toLegacyAwareBundleIndex()
-        val payloadBundlesByUid = buildMap<Int, PatchProfilePayload.Bundle> {
-            payloadBundles.forEach { bundle ->
-                if (sourceMap.containsKey(bundle.bundleUid)) {
-                    put(bundle.bundleUid, bundle)
-                }
-            }
-            payloadBundles.forEach { bundle ->
-                if (sourceMap.containsKey(bundle.bundleUid)) return@forEach
-                val resolvedUid = bundle.sourceEndpoint
-                    ?.normalizedBundleEndpoint()
-                    ?.let(sourceByEndpoint::get)
-                    ?.uid
-                    ?: bundle.bundleUid
-                putIfAbsent(resolvedUid, bundle)
-            }
-        }
-        val summaries = mutableListOf<AppBundleSummary>()
-        val processed = mutableSetOf<Int>()
-
-        selection.keys.forEach { uid ->
-            processed += uid
-            buildSummaryEntry(uid, payloadBundlesByUid, bundleInfo, sourceMap, sourceByEndpoint)
-                ?.let(summaries::add)
-        }
-
-        payloadBundlesByUid.keys.forEach { uid ->
-            if (uid in processed) return@forEach
-            processed += uid
-            buildSummaryEntry(uid, payloadBundlesByUid, bundleInfo, sourceMap, sourceByEndpoint)
-                ?.let(summaries::add)
-        }
-
-        return summaries
-    }
-
-    private fun buildSummaryEntry(
-        uid: Int,
-        payloadBundlesByUid: Map<Int, PatchProfilePayload.Bundle>,
-        bundleInfo: Map<Int, PatchBundleInfo.Global>,
-        sourceMap: Map<Int, PatchBundleSource>,
-        sourceByEndpoint: Map<String, PatchBundleSource>
-    ): AppBundleSummary? {
-        val payloadBundle = payloadBundlesByUid[uid]
-        val payloadEndpoint = payloadBundle?.sourceEndpoint
-            ?.normalizedBundleEndpoint()
-        val source = sourceMap[uid] ?: payloadEndpoint?.let(sourceByEndpoint::get)
-        val info = bundleInfo[source?.uid ?: uid] ?: bundleInfo[uid]
-
-        val title = source?.displayTitle
-            ?: payloadBundle?.displayName
-            ?: payloadBundle?.sourceName
-            ?: info?.name
-            ?: return null
-
-        val payloadVersion = payloadBundle?.version?.takeUnless { it.isBlank() }
-        val currentVersion = info?.version?.takeUnless { it.isBlank() }
-            ?: source?.version?.takeUnless { it.isBlank() }
-        val version = payloadVersion ?: currentVersion
-        val hasUpdate = payloadVersion != null &&
-            currentVersion != null &&
-            isBundleUpdateAvailable(currentVersion, payloadVersion)
-
-        return AppBundleSummary(
+internal fun installedAppBundleSummaries(
+    app: InstalledApp,
+    stored: PatchSelection,
+    sources: List<PatchBundleSource>,
+    bundleInfo: Map<Int, PatchBundleInfo.Global>,
+    fallbackName: String,
+    signatures: Map<Int, ProfileBundleSignature> = bundleInfo.toSignatureMap(noRuntimeInspection = sources),
+): List<InstalledAppsViewModel.AppBundleSummary> {
+    val (payload, selection) = app.selectionPayload?.resolveSavedSelection(stored, sources, signatures)
+        ?: (null to stored)
+    val rows = payload.recordedSourceRows(sources)
+    val patchedAt = payload?.patchedAt ?: app.createdAt
+    val summaries = selection.mapNotNull { (uid, patches) ->
+        if (patches.isEmpty()) return@mapNotNull null
+        val saved = rows.byId[uid]
+        val source = rows.sourcesForAppliedRows[uid]
+        val info = source?.let { bundleInfo[it.uid] }
+        val title = source?.displayTitle ?: saved?.recordedSourceTitle ?: info?.name
+            ?: saved?.let { "$fallbackName (#$uid)" } ?: return@mapNotNull null
+        val savedVersion = saved?.version?.takeIf(String::isNotBlank)
+        val currentVersion = info?.version?.takeIf(String::isNotBlank) ?: source?.version?.takeIf(String::isNotBlank)
+        InstalledAppsViewModel.AppBundleSummary(
             title = title,
-            version = version,
-            hasUpdate = hasUpdate
+            version = savedVersion ?: currentVersion,
+            hasUpdate = isBundleUpdateAvailable(
+                currentVersion, savedVersion, info?.archiveSha256, saved?.archiveSha256,
+                info?.archiveUpdatedAt ?: source?.updatedAt, patchedAt
+            )
         )
     }
-
-}
-
-private fun String.normalizedBundleEndpoint(): String? =
-    app.universal.patch.manager.domain.bundles.bundleEndpointIdentity(this).trimEnd('/').takeIf(String::isNotBlank)
-
-internal fun isBundleUpdateAvailable(currentVersion: String, appliedVersion: String): Boolean =
-    compareBundleVersionStrings(currentVersion, appliedVersion) > 0
-
-private fun compareBundleVersionStrings(first: String, second: String): Int {
-    return compareBundleVersions(first, second)
-        ?: compareLooseBundleVersionStrings(first, second)
-}
-
-private fun compareLooseBundleVersionStrings(first: String, second: String): Int {
-    val aParts = first.split(Regex("[^0-9]+"))
-        .filter { it.isNotBlank() }
-        .map { it.toIntOrNull() ?: 0 }
-    val bParts = second.split(Regex("[^0-9]+"))
-        .filter { it.isNotBlank() }
-        .map { it.toIntOrNull() ?: 0 }
-    val max = maxOf(aParts.size, bParts.size)
-    for (index in 0 until max) {
-        val a = aParts.getOrElse(index) { 0 }
-        val b = bParts.getOrElse(index) { 0 }
-        if (a != b) return a.compareTo(b)
+    // A displaced snapshot can share its number with a live source, but never its name or revision.
+    return summaries + rows.displaced.mapNotNull { saved ->
+        if (saved.patches.none(String::isNotBlank)) return@mapNotNull null
+        val title = saved.recordedSourceTitle ?: "$fallbackName (#${saved.bundleUid})"
+        InstalledAppsViewModel.AppBundleSummary(title, saved.version?.takeIf(String::isNotBlank), hasUpdate = false)
     }
-    return first.compareTo(second, ignoreCase = true)
 }

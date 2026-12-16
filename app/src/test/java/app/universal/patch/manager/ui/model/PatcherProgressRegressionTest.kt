@@ -38,6 +38,16 @@ class PatcherProgressRegressionTest {
     }
 
     @Test
+    fun legacyMorpheDexProgressUsesOneModeIndependentGroup() {
+        val fixture = fixture("MORPHE")
+        fixture.start()
+        fixture.progress("Compiling DEX files: SAFE")
+        fixture.progress("Processing 300 classes")
+        assertEquals("Compiling DEX files", fixture.dexGroup().title)
+        assertEquals(listOf("Processing 300 classes"), fixture.dexGroup().children.map { it.title })
+    }
+
+    @Test
     fun morpheLogsKeepGenericResultDexEntriesOutOfTheChip() {
         val fixture = fixture("MORPHE")
         fixture.start()
@@ -151,8 +161,7 @@ class PatcherProgressRegressionTest {
                 Step(StepId.SignAPK, "Signing APK", StepCategory.SAVING)
             ),
             stepSubSteps = mutableMapOf(),
-            isMorpheSelection = { session.bundleType == "MORPHE" },
-            morpheBytecodeMode = { "STRIP_FAST" }
+            isMorpheSelection = { session.bundleType == "MORPHE" }
         )
         return Fixture(tracker, runtime)
     }

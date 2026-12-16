@@ -21,6 +21,7 @@ import app.universal.patch.manager.domain.bundles.PatchBundleSource
 import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
 import app.universal.patch.manager.ui.component.ColumnWithScrollbar
 import app.universal.patch.manager.ui.component.ScrollableBottomSheet
+import app.universal.patch.manager.ui.component.prefixedVersionLabel
 import app.universal.patch.manager.R
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -71,9 +72,9 @@ fun BundleSelector(sources: List<PatchBundleSource>, onFinish: (PatchBundleSourc
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        source.version?.let { versionLabel ->
+                        source.version?.takeIf { it.isNotBlank() }?.let { version ->
                             Text(
-                                versionLabel,
+                                prefixedVersionLabel(version),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

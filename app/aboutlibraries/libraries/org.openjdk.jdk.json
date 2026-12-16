@@ -1,8 +1,8 @@
 {
   "uniqueId": "org.openjdk:jdk",
-  "name": "Liberica JRE (OpenJDK)",
-  "description": "The patcher JVM, built by BellSoft. Source: https://github.com/bell-sw/Liberica and https://github.com/openjdk/jdk25u",
-  "website": "https://github.com/bell-sw/Liberica",
+  "name": "OpenJDK",
+  "description": "The patcher JVM for Android, built from Termux with Morphe changes. Sources: https://github.com/openjdk/jdk25u, https://github.com/termux/termux-packages and https://github.com/MorpheApp/morphe-jvm",
+  "website": "https://openjdk.org/",
   "licenses": [
     "GPL-2.0-with-classpath-exception"
   ]

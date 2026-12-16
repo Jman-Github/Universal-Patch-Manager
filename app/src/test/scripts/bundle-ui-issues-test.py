@@ -25,18 +25,29 @@ compiler = [artifact("org.jetbrains.kotlin", name, kotlin) for name in
             ("kotlin-compiler-embeddable", "kotlin-stdlib", "kotlin-reflect", "kotlin-script-runtime")]
 compiler += [artifact("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm"), artifact("org.jetbrains", "annotations")]
 deps = [artifact("org.jetbrains.kotlin", "kotlin-stdlib", kotlin),
+        artifact("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", "1.10.2"),
         artifact("junit", "junit", "4.13.2"), artifact("org.hamcrest", "hamcrest-core"),
         artifact("org.jetbrains", "annotations")]
 base = "app/universal/patch/manager/"
 sources = [ROOT / ("app/src/main/java/" + base + path) for path in (
     "network/runtime/LoadedPatcherRuntimePlugin.kt", "network/runtime/PatcherRuntimeKind.kt",
     "patcher/patch/PatchBundleType.kt", "domain/repository/BundleUpdateNetworkPolicy.kt",
-    "util/ScrollDirectionTracker.kt")]
+    "domain/bundles/LegacyDiscoveryMigration.kt", "network/api/ExternalBundlesEndpoints.kt",
+    "ui/viewmodel/ManagerUpdateChannel.kt", "util/ScrollDirectionTracker.kt")]
 sources += [ROOT / ("app/src/test/java/" + base + path) for path in (
     "network/runtime/LoadedPatcherRuntimePluginTest.kt", "domain/repository/BundleUpdateNetworkPolicyTest.kt",
-    "util/ScrollDirectionTrackerTest.kt")]
+    "ui/viewmodel/ManagerUpdateChannelTest.kt", "util/ScrollDirectionTrackerTest.kt")]
 (ROOT / "build").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="bundle-ui-issues-", dir=ROOT / "build") as work:
+    # Use the production badge's equality without compiling its Android repository.
+    repository = (ROOT / "app/src/main/java" / base / "domain/repository/PatchBundleRepository.kt").read_text(encoding="utf-8")
+    badge = next(block for block in repository.split("\n\n") if "class ManualBundleUpdateInfo(" in block)
+    fixture = Path(work) / "PatchBundleRepository.kt"
+    fixture.write_text(
+        "package app.universal.patch.manager.domain.repository\nclass PatchBundleRepository {\n" + badge + "\n}\n",
+        encoding="utf-8",
+    )
+    sources.append(fixture)
     classes = Path(work) / "classes"
     subprocess.run(list(map(str, [JAVA, "-cp", cp(compiler),
         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect",
@@ -45,5 +56,6 @@ with tempfile.TemporaryDirectory(prefix="bundle-ui-issues-", dir=ROOT / "build")
     subprocess.run(list(map(str, [JAVA, "-cp", cp([classes] + deps), "org.junit.runner.JUnitCore",
         "app.universal.patch.manager.network.runtime.LoadedPatcherRuntimePluginTest",
         "app.universal.patch.manager.domain.repository.BundleUpdateNetworkPolicyTest",
+        "app.universal.patch.manager.ui.viewmodel.ManagerUpdateChannelTest",
         "app.universal.patch.manager.util.ScrollDirectionTrackerTest"])),
         check=True, timeout=90)

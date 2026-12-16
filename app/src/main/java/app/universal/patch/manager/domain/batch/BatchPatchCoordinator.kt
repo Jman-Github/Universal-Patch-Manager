@@ -18,9 +18,13 @@ import androidx.compose.runtime.toMutableStateList
 import androidx.work.WorkInfo
 import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
+import app.universal.patch.manager.data.platform.patchedSelectionFile
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.patcher.worker.forOutputWithoutRevisionRecord
+import app.universal.patch.manager.patcher.worker.readPatchedSelection
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import app.universal.patch.manager.data.room.apps.installed.InstalledApp
+import app.universal.patch.manager.domain.installer.InstallCancelledException
 import app.universal.patch.manager.domain.installer.InstallResult
 import app.universal.patch.manager.domain.installer.InstallerManager
 import app.universal.patch.manager.domain.installer.installerTokenMatchesPatchMode
@@ -56,15 +60,19 @@ import app.universal.patch.manager.domain.manager.SignatureMetadataInjectorManag
 import app.universal.patch.manager.domain.manager.SignatureMetadataWorkflowProgress
 import app.universal.patch.manager.domain.manager.SignatureMetadataSigningMode
 import app.universal.patch.manager.domain.storage.CacheCleanupGuard
+import app.universal.patch.manager.domain.storage.PatcherWorkspaceGate
 import app.universal.patch.manager.domain.repository.InstalledAppRepository
 import app.universal.patch.manager.domain.repository.PendingHistoricalSavedEntry
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
+import app.universal.patch.manager.domain.repository.PatchOptionInputManager
+import app.universal.patch.manager.domain.repository.PendingPatchOptionInputOwnership
 import app.universal.patch.manager.domain.worker.UniqueWorkAlreadyRunningException
 import app.universal.patch.manager.domain.worker.WorkerRepository
 import app.universal.patch.manager.patcher.StepId
 import app.universal.patch.manager.patcher.PatcherSessionInfo
 import app.universal.patch.manager.patcher.updatedFromLog
 import app.universal.patch.manager.patcher.logger.LogLevel
+import app.universal.patch.manager.patcher.logger.PatchRunWarnings
 import app.universal.patch.manager.patcher.logger.Logger
 import app.universal.patch.manager.patcher.logger.isVerbosePatcherExportLog
 import app.universal.patch.manager.patcher.patch.PatchBundleType
@@ -73,6 +81,8 @@ import app.universal.patch.manager.patcher.patch.isCompatibleWithInstallerRules
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
 import app.universal.patch.manager.patcher.worker.PatcherWorker
 import app.universal.patch.manager.ui.model.PatcherProgressTracker
+import app.universal.patch.manager.ui.model.forPreflight
+import app.universal.patch.manager.ui.model.morpheStepLabels
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.ui.model.StepDetail
 import app.universal.patch.manager.ui.viewmodel.PatcherViewModel
@@ -82,7 +92,7 @@ import app.universal.patch.manager.util.buildSavedAppEntryKey
 import app.universal.patch.manager.util.buildSavedAppVariantIdentity
 import app.universal.patch.manager.util.isSavedAppEntryForPackage
 import app.universal.patch.manager.util.simpleMessage
-import app.universal.patch.manager.util.toastHandle
+import app.universal.patch.manager.util.showInstallProgressToast
 import app.universal.patch.manager.util.versionCodeFor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -136,12 +146,17 @@ internal data class BatchFallbackInstallRequest(
     val completion: CompletableDeferred<Boolean>
 )
 
-private data class BatchInstallAttempt(
+internal data class BatchInstallAttempt(
     val failure: String? = null,
     val allowFallback: Boolean = true,
     val warning: String? = null,
     val playStoreAttributionFailed: Boolean = false
 ) {
+    constructor(error: Exception) : this(
+        failure = error.message ?: "Install failed",
+        allowFallback = error !is InstallCancelledException
+    )
+
     val succeeded: Boolean get() = failure == null
 }
 
@@ -150,7 +165,8 @@ private data class BatchPatchWorkerResult(
     val inputVersionName: String? = null,
     val inputVersionCode: Long? = null,
     val repatchSourcePath: String? = null,
-    val hadPatchFailures: Boolean = false
+    val hadPatchFailures: Boolean = false,
+    val patchWarnings: PatchRunWarnings = PatchRunWarnings()
 )
 
 private data class PersistedBatchPatchedItem(
@@ -166,6 +182,18 @@ private class PendingExternalInstallerLease(
 ) {
     val timedOut = AtomicBoolean(false)
     val released = CompletableDeferred<Unit>()
+}
+
+// The live queue has its own owner. Other plans must acquire files before the picker is popped.
+internal fun PendingPatchOptionInputOwnership.reconcileBatchInputs(
+    state: BatchRunState?, paths: (Any?) -> Set<String>,
+) {
+    if (state == null || state.queueOrigin == BatchQueueOrigin.LIVE_MANUAL) {
+        releaseAll()
+        return
+    }
+    val rows = state.items + state.resultBeforeRetry?.items.orEmpty()
+    reconcile(paths(rows.map { listOf(it.requestOptions, it.pendingMorpheOptions, it.patchReview?.options) }))
 }
 
 internal fun canLaunchExternalBatchInstaller(pending: Boolean): Boolean = !pending
@@ -247,11 +275,14 @@ class BatchPatchCoordinator(
     private val sessionInstaller: SessionInstaller,
     private val installedAppRepository: InstalledAppRepository,
     private val patchBundleRepository: PatchBundleRepository,
+    private val patchOptionInputManager: PatchOptionInputManager,
     private val executionGate: BatchExecutionGate,
+    private val apkDownloader: BatchApkDownloader,
     private val json: Json
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val executionOwner = Any()
+    private val optionInputs = patchOptionInputManager.pendingInputOwnership()
     private val closed = AtomicBoolean(false)
     private val mutableState = MutableStateFlow<BatchRunState?>(null)
     val state = mutableState.asStateFlow()
@@ -265,15 +296,14 @@ class BatchPatchCoordinator(
     private var installJob: Job? = null
     private var installProgressToastJob: Job? = null
     private var installProgressToast: Toast? = null
-    @Volatile
-    private var activeWorkerId: UUID? = null
+    private var cancellation: CompletableDeferred<Unit>? = null
     private val pendingExternalInstaller =
         AtomicReference<PendingExternalInstallerLease?>(null)
     @Volatile
     private var liveScheduledExecution = false
 
     private fun tryAcquireExecution(): Boolean =
-        !closed.get() && executionGate.tryAcquire(executionOwner)
+        !closed.get() && cancellation == null && executionGate.tryAcquire(executionOwner)
 
     private fun releaseExecution() {
         executionGate.release(executionOwner)
@@ -292,23 +322,25 @@ class BatchPatchCoordinator(
             !tryAcquireExecution()
         ) return false
         liveScheduledExecution = scheduled
+        mutableState.value = BatchRunState(
+            items = emptyList(),
+            phase = BatchPhase.PLANNING,
+            policy = policy,
+            scheduled = scheduled,
+            requestId = requestId
+        )
         job = scope.launch {
-            mutableState.value = BatchRunState(
-                items = emptyList(),
-                phase = BatchPhase.PLANNING,
-                policy = policy,
-                scheduled = scheduled,
-                requestId = requestId
-            )
             var nextPhase = BatchPhase.PREFLIGHT
             val items = try {
-                resolver.resolve(
-                    packageNames,
-                    forcedUseMount = batchForcedUseMount(
-                        scheduled,
-                        prefs.autoPatchInstallWithShizuku.get()
-                    )
-                )
+                val forcedMount = batchForcedUseMount(scheduled, prefs.autoPatchInstallWithShizuku.get())
+                val enabled = prefs.downloadMissingBatchApks.get()
+                resolver.resolve(packageNames, forcedUseMount = forcedMount, planDownloads = enabled)
+                    .fillMissingBatchApks(enabled) { item ->
+                        apkDownloader.fetch(item) { file ->
+                            resolver.resolve(item.key, attachedFile = file, forcedUseMount = forcedMount)
+                                .copy(key = item.key)
+                        }
+                    }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -338,7 +370,7 @@ class BatchPatchCoordinator(
             if (nextPhase == BatchPhase.FINISHED) {
                 finish(plannedState)
             } else {
-                mutableState.value = plannedState
+                publishPlan(plannedState)
             }
         }
         return true
@@ -356,13 +388,14 @@ class BatchPatchCoordinator(
             !tryAcquireExecution()
         ) return false
         liveScheduledExecution = false
+        mutableState.value = BatchRunState(
+            items = emptyList(),
+            phase = BatchPhase.PLANNING,
+            policy = policy,
+            queueOrigin = BatchQueueOrigin.LIVE_MANUAL,
+            requestId = requestId
+        )
         job = scope.launch {
-            mutableState.value = BatchRunState(
-                items = emptyList(),
-                phase = BatchPhase.PLANNING,
-                policy = policy,
-                requestId = requestId
-            )
             var nextPhase = BatchPhase.PREFLIGHT
             val items = try {
                 resolver.resolveManual(entries)
@@ -370,121 +403,109 @@ class BatchPatchCoordinator(
                 throw cancelled
             } catch (error: Exception) {
                 nextPhase = BatchPhase.FINISHED
-                entries.distinctBy { it.key }.map { entry ->
-                    BatchPatchItem(
-                        key = entry.key,
-                        packageName = entry.input.packageName,
-                        appName = entry.input.packageName,
-                        version = entry.input.version,
-                        versionCode = entry.input.versionCode,
-                        input = entry.input,
-                        selection = entry.selection,
-                        options = entry.options,
-                        bundles = emptyList(),
-                        state = BatchItemState.FAILED,
-                        message = error.message ?: "Unable to prepare batch patch"
-                    )
-                }
+                val message = error.message ?: "Unable to prepare batch patch"
+                entries.distinctBy { it.key }.map { it.failedPlanItem(message) }
             }
             val plannedState = BatchRunState(
                 items = items,
                 phase = nextPhase,
                 policy = policy,
+                queueOrigin = BatchQueueOrigin.LIVE_MANUAL,
                 requestId = requestId
             )
             if (nextPhase == BatchPhase.FINISHED) {
                 finish(plannedState)
             } else {
-                mutableState.value = plannedState
+                publishPlan(plannedState)
             }
         }
         return true
     }
 
     @Synchronized
+    private fun publishPlan(state: BatchRunState) {
+        if (cancellation == null) mutableState.value = state
+    }
+
+    @Synchronized
     fun retryFailed(
         manualEntries: List<ManualBatchPatchEntry>? = null
     ): Boolean {
-        val snapshot = mutableState.value ?: return false
-        if (
-            snapshot.phase != BatchPhase.FINISHED ||
-            job?.isActive == true ||
-            installJob?.isActive == true
-        ) return false
-
+        if (closed.get() || cancellation != null || job?.isActive == true || installJob?.isActive == true) return false
+        val snapshot = executionGate.claimRetry(executionOwner, mutableState) ?: return false
         val retryKeys = snapshot.items.filter {
             it.state == BatchItemState.FAILED || it.state == BatchItemState.CANCELLED
-        }.map { it.key }.distinct()
-        if (retryKeys.isEmpty() || !tryAcquireExecution()) return false
+        }.mapTo(mutableSetOf()) { it.key }
 
         job = scope.launch {
-            mutableState.value = snapshot.copy(
-                phase = BatchPhase.PLANNING,
-                activeIndex = null,
-                progress = 0f,
-                detail = null,
-                restored = false
-            )
             val replacements = try {
-                if (manualEntries == null) {
-                    // Planned batches key each app by its package name.
-                    resolver.resolve(
-                        retryKeys,
+                if (snapshot.queueOrigin == BatchQueueOrigin.PLANNED) {
+                    // Keep the exact planned target, including a saved variant identifier.
+                    resolver.resolveRetry(
+                        snapshot.items.filter { it.key in retryKeys },
+                        retry = snapshot,
                         forcedUseMount = batchForcedUseMount(
                             snapshot.scheduled,
                             prefs.autoPatchInstallWithShizuku.get()
                         )
                     )
+                } else if (snapshot.queueOrigin == BatchQueueOrigin.RESTORED_MANUAL || manualEntries == null) {
+                    // Detached results never own the live queue. A later retry may already have an attached APK.
+                    val rows = snapshot.items.filter { it.key in retryKeys }
+                    resolver.resolveManual(rows.mapNotNull { it.toManualRetryEntry() }, retry = snapshot) +
+                        rows.filter { it.input == null }.mapNotNull { it.forRestoredManualRetry() }
                 } else {
-                    val retrySet = retryKeys.toSet()
                     resolver.resolveManual(
-                        manualEntries.filter { it.key in retrySet }
+                        manualEntries.filter { it.key in retryKeys },
+                        retry = snapshot,
                     )
                 }
             } catch (cancelled: CancellationException) {
+                publishFinished(snapshot)
                 throw cancelled
             } catch (error: Exception) {
-                retryKeys.map { key ->
-                    snapshot.items.first { it.key == key }.copy(
-                        state = BatchItemState.FAILED,
-                        message = error.message ?: "Unable to prepare retry",
-                        progressEvents = emptyList(),
-                        patcherProgress = null,
-                        memoryUsageSamples = emptyList()
-                    )
-                }
+                Log.w(TAG, "Unable to prepare retry", error)
+                emptyList()
             }.associateBy { it.key }
+
+            // A retry that never reached preflight must not overwrite the completed result.
+            if (retryKeys.none { replacements[it]?.canAttachInput == true }) {
+                publishFinished(snapshot)
+                return@launch
+            }
 
             val items = snapshot.items.map { item ->
                 if (item.key !in retryKeys) {
-                    item
+                    item.forRetryPreflight()
                 } else {
                     replacements[item.key] ?: item.copy(
                         state = BatchItemState.FAILED,
-                        message = "The retry source is no longer available",
-                        progressEvents = emptyList(),
-                        patcherProgress = null,
-                        memoryUsageSamples = emptyList()
+                        message = "The retry source is no longer available"
                     )
                 }
             }
-            mutableState.value = snapshot.copy(
+            publishPlan(snapshot.copy(
                 items = items,
                 phase = BatchPhase.PREFLIGHT,
+                resultBeforeRetry = snapshot.copy(resultBeforeRetry = null),
+                // A result link can reuse live outputs without owning the queue or its picker files.
+                queueOrigin = if (manualEntries == null && snapshot.queueOrigin == BatchQueueOrigin.LIVE_MANUAL) {
+                    BatchQueueOrigin.RESTORED_MANUAL
+                } else snapshot.queueOrigin,
                 activeIndex = null,
                 progress = 0f,
                 detail = null,
                 restored = false
-            )
+            ))
         }
         return true
     }
 
+    @Synchronized
     fun start() {
-        val snapshot = mutableState.value ?: return
-        if (!snapshot.canStartBatchPatch() || !tryAcquireExecution()) return
-        if (job?.isActive == true) job?.cancel()
-        job = scope.launch { runQueue() }
+        if (mutableState.value?.canStartBatchPatch() != true || !tryAcquireExecution()) return
+        val initial = mutableState.claimBatchStart() ?: return
+        job = scope.launch { runQueue(initial) }
     }
 
     fun reorder(keys: List<String>) {
@@ -495,9 +516,7 @@ class BatchPatchCoordinator(
         }
     }
 
-    private suspend fun runQueue() {
-        val initial = mutableState.value ?: return
-        mutableState.value = initial.copy(phase = BatchPhase.RUNNING, progress = 0f)
+    private suspend fun runQueue(initial: BatchRunState) {
         val indexes = initial.items.indices.filter { initial.items[it].state == BatchItemState.READY }
 
         try {
@@ -514,6 +533,7 @@ class BatchPatchCoordinator(
                         patcherProgress = null,
                         memoryUsageSamples = emptyList(),
                         logLines = emptyList(),
+                        patchWarnings = PatchRunWarnings(),
                         signatureInjection = SignatureMetadataWorkflowProgress(
                             logSessionId = it.signatureInjection.logSessionId + 1L
                         )
@@ -535,6 +555,7 @@ class BatchPatchCoordinator(
                     var keepOutput = false
                     var repatchSourcePath: String? = null
                     var keepRepatchSource = false
+                    var enqueueRejected = false
                     try {
                         val patchResult = runPatcher(
                             item,
@@ -542,13 +563,16 @@ class BatchPatchCoordinator(
                             itemIndex,
                             queueIndex,
                             indexes.size,
-                            signatureMetadataSource
+                            signatureMetadataSource,
+                            onEnqueueRejected = { enqueueRejected = true }
                         )
                         repatchSourcePath = patchResult.repatchSourcePath
                         if (patchResult.succeeded) {
                             var resolvedItem = item.copy(
                                 version = patchResult.inputVersionName ?: item.version,
                                 versionCode = patchResult.inputVersionCode ?: item.versionCode,
+                                selectionPayload = output.readPatchedSelection()
+                                    ?: item.selectionPayload?.forOutputWithoutRevisionRecord(output),
                                 repatchSourcePath = patchResult.repatchSourcePath,
                                 hadPatchFailures = patchResult.hadPatchFailures
                             )
@@ -602,12 +626,14 @@ class BatchPatchCoordinator(
                                     state = BatchItemState.SUCCEEDED,
                                     version = resolvedItem.version,
                                     versionCode = resolvedItem.versionCode,
+                                    selectionPayload = resolvedItem.selectionPayload,
                                     repatchSourcePath = persistedItem.repatchSourcePath,
                                     sourceEntryKey = persistedItem.sourceEntryKey,
                                     patchedFile = persistedItem.file,
                                     savedForLater = savedForLater,
                                     signatureWorkflow = resolvedItem.signatureWorkflow,
                                     hadPatchFailures = resolvedItem.hadPatchFailures,
+                                    patchWarnings = patchResult.patchWarnings,
                                     message = saveError
                                 )
                             }
@@ -621,10 +647,16 @@ class BatchPatchCoordinator(
                             }
                         }
                     } finally {
-                        signatureMetadataSource?.delete()
-                        if (!keepOutput) output.delete()
-                        if (!keepRepatchSource) {
-                            fs.deleteRepatchInputStagingFile(repatchSourcePath)
+                        // WorkManager can report cancellation while the worker is still publishing files.
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            fun cleanup() {
+                                signatureMetadataSource?.delete()
+                                output.patchedSelectionFile().delete()
+                                if (!keepOutput) output.delete()
+                                if (!keepRepatchSource) fs.deleteRepatchInputStagingFile(repatchSourcePath)
+                            }
+                            // Only a definitive rejection excludes a worker writing these unique paths.
+                            if (enqueueRejected) cleanup() else PatcherWorkspaceGate.withWorkspace { cleanup() }
                         }
                     }
                 } catch (cancelled: CancellationException) {
@@ -680,18 +712,7 @@ class BatchPatchCoordinator(
                 finishInterruptedInstall(cancelled)
             } else {
                 mutableState.update { current ->
-                    current?.copy(
-                        items = current.items.map {
-                            if (it.state == BatchItemState.RUNNING || it.state == BatchItemState.READY) {
-                                it.copy(state = BatchItemState.CANCELLED)
-                            } else {
-                                it.copy(installing = false)
-                            }
-                        },
-                        phase = BatchPhase.FINISHED,
-                        activeIndex = null,
-                        detail = null
-                    )
+                    if (current?.phase == BatchPhase.CANCELLING) current else current?.cancelledResult()
                 }
             }
             throw cancelled
@@ -823,18 +844,27 @@ class BatchPatchCoordinator(
         itemIndex: Int,
         queueIndex: Int,
         queueSize: Int,
-        signatureMetadataSource: File?
+        signatureMetadataSource: File?,
+        onEnqueueRejected: () -> Unit
     ): BatchPatchWorkerResult {
+        if (!item.state.isRunnable || item.selection.requiresBatchApk(item.apkRequiredPatchKeys)) {
+            return BatchPatchWorkerResult(succeeded = false)
+        }
         val input = item.input ?: return BatchPatchWorkerResult(succeeded = false)
         val backgroundExecution = mutableState.value?.scheduled == true
         val skipSigning = prefs.skipApkSigning.get()
-        val preserveSplitApks = patchBundleRepository.selectionBundleType(item.selection) == PatchBundleType.RESEAM
+        val bundleType = patchBundleRepository.selectionBundleType(item.selection)
+        val preserveSplitApks = bundleType == PatchBundleType.RESEAM
+        val patchLabels = if (bundleType == PatchBundleType.MORPHE) {
+            item.selection.morpheStepLabels(patchBundleRepository.allBundlesInfoFlow.first())
+        } else emptyMap()
         val progressSteps = PatcherViewModel.generateSteps(
             app, input, item.selection,
             splitStepActive = false,
             skipApkSigning = skipSigning,
             injectSignatureMetadata = item.signatureWorkflow.enabled,
-            preserveSplitApks = preserveSplitApks
+            preserveSplitApks = preserveSplitApks,
+            patchLabels = patchLabels
         ).toMutableStateList()
         val progressLock = Any()
         val visualProgress = PatcherProgressTracker(
@@ -845,15 +875,13 @@ class BatchPatchCoordinator(
                     ?.let { it == PatchBundleType.MORPHE.name }
                     ?: item.patcherEngine?.contains("Morphe", ignoreCase = true) == true
             },
-            morpheBytecodeMode = {
-                mutableState.value?.items?.getOrNull(itemIndex)?.patcherSessionInfo?.morpheBytecodeMode
-            },
             onSplitStepRequired = {
                 val splitStep = PatcherViewModel.generateSteps(
                     app, input, item.selection, splitStepActive = true,
                     skipApkSigning = skipSigning,
                     injectSignatureMetadata = item.signatureWorkflow.enabled,
-                    preserveSplitApks = preserveSplitApks
+                    preserveSplitApks = preserveSplitApks,
+                    patchLabels = patchLabels
                 ).first { it.id == StepId.PrepareSplitApk }
                 val loadIndex = progressSteps.indexOfFirst { it.id == StepId.LoadPatches }
                 val insertIndex = if (loadIndex >= 0) {
@@ -894,6 +922,9 @@ class BatchPatchCoordinator(
                 }
             }
         }
+        // A cancelled worker can finish unwinding after its queue entry has been retried.
+        // Keep its callback local; publish only with this worker's confirmed success.
+        val report = AtomicReference(PatchRunWarnings())
         val args = PatcherWorker.Args(
             input = input,
             output = output.path,
@@ -901,6 +932,7 @@ class BatchPatchCoordinator(
             options = item.options,
             skipApkSigning = skipSigning,
             logger = logger,
+            onPatchWarnings = report::set,
             preparedInput = null,
             splitSelection = null,
             signatureMetadataOutput = signatureMetadataSource?.path,
@@ -980,6 +1012,7 @@ class BatchPatchCoordinator(
                 args
             )
         } catch (error: UniqueWorkAlreadyRunningException) {
+            onEnqueueRejected()
             if (backgroundExecution) {
                 PatcherWorker.clearBackgroundExecutionRequested()
             }
@@ -993,14 +1026,13 @@ class BatchPatchCoordinator(
             }
             throw error
         }
-        activeWorkerId = id
-        PatcherWorker.showInitialNotification(
-            context = app,
-            appName = item.appName,
-            queuePosition = queueIndex + 1,
-            queueSize = queueSize
-        )
         return try {
+            PatcherWorker.showInitialNotification(
+                context = app,
+                appName = item.appName,
+                queuePosition = queueIndex + 1,
+                queueSize = queueSize
+            )
             var info: WorkInfo? = null
             while (info?.state?.isFinished != true) {
                 info = withContext(Dispatchers.IO) {
@@ -1027,10 +1059,16 @@ class BatchPatchCoordinator(
                     ?.takeIf(String::isNotBlank),
                 hadPatchFailures = info.outputData
                     .getIntArray(PatcherWorker.FAILED_PATCH_INDEXES_KEY)
-                    ?.isNotEmpty() == true
+                    ?.isNotEmpty() == true,
+                patchWarnings = report.get()
             )
+        } catch (error: Throwable) {
+            // The observer owns the exact ID, even if cancellation raced enqueue completion.
+            if (workerRepository.cancelUniqueWork(PatcherWorker.UNIQUE_WORK_NAME, expectedId = id)) {
+                PatcherWorker.clearNotification(app)
+            }
+            throw error
         } finally {
-            if (activeWorkerId == id) activeWorkerId = null
             if (backgroundExecution) {
                 PatcherWorker.clearBackgroundExecutionRequested()
             }
@@ -1084,30 +1122,31 @@ class BatchPatchCoordinator(
             ?: item.version
             ?: "unknown"
         val finalPackageName = info?.packageName ?: item.packageName
-        val selectionPayload = (item.selectionPayload
-            ?: patchBundleRepository.snapshotSelection(
-                item.selection,
-                item.options
-            ))?.copy(signatureWorkflow = item.signatureWorkflow)
+        val selectionPayload = persistedSelectionPayload(item, output)
         val identity = buildSavedAppVariantIdentity(
             version,
             selectionPayload,
             item.selection,
             item.useMount
         )
+        val batch = mutableState.value?.resultForSaveAndLeave()
         // Automatic repatching updates its source entry even when manual saves keep variants.
-        val overwriteDisabled = mutableState.value?.scheduled != true &&
+        val overwriteDisabled = batch?.scheduled != true &&
             prefs.enableSavedApps.get() && prefs.disableSavedAppOverwrite.get()
         val sourceEntry = item.sourceEntryKey?.let { installedAppRepository.get(it) }
+        val retainedEntry = if (overwriteDisabled) null else {
+            installedAppRepository.retainedCopyAfterUninstall(installedAppRepository.get(finalPackageName))
+        }
         val automaticSourceIdentity = sourceEntry
-            ?.takeIf { mutableState.value?.scheduled == true }
+            ?.takeIf { batch?.scheduled == true }
             ?.let { savedVariantIdentity(it) }
         val sourceSavedEntry = sourceEntry
             // The same app queued with several bundle sets shares one source entry; each output
             // then keeps its own saved entry instead of replacing that source in turn.
-            ?.takeUnless { sharesBatchSourceEntry(mutableState.value?.items.orEmpty(), item) }
+            ?.takeUnless { sharesBatchSourceEntry(batch?.items.orEmpty(), item) }
             ?.takeIf { sourceEntry ->
-                sourceEntry.installType == InstallType.SAVED &&
+                (sourceEntry.installType == InstallType.SAVED ||
+                    sourceEntry.currentPackageName == retainedEntry?.currentPackageName) &&
                     (
                         isSavedAppEntryForPackage(
                             sourceEntry.currentPackageName,
@@ -1122,24 +1161,31 @@ class BatchPatchCoordinator(
         val matchingEntryKey = if (overwriteDisabled) {
             null
         } else {
+            val candidates = (installedAppRepository.getByInstallType(InstallType.SAVED)
+                .filter { isSavedAppEntryForPackage(it.currentPackageName, finalPackageName) } + listOfNotNull(retainedEntry))
+                .sortedByDescending { it.createdAt }
+            val configuration = buildSavedAppVariantIdentity(
+                version, selectionPayload, item.selection, item.useMount, includeVersions = false
+            )
             replacementSourceSavedEntry?.currentPackageName
-                ?: installedAppRepository.getByInstallType(InstallType.SAVED)
-                    .firstOrNull { savedEntry ->
-                        isSavedAppEntryForPackage(
-                            savedEntry.currentPackageName,
-                            finalPackageName
-                        ) && savedVariantIdentity(savedEntry) in
-                            setOfNotNull(identity, automaticSourceIdentity)
-                    }
+                ?: candidates.firstOrNull {
+                    savedVariantIdentity(it) in setOfNotNull(identity, automaticSourceIdentity) &&
+                        installedAppRepository.savedApkMatchesPackage(it, finalPackageName)
+                }?.currentPackageName
+                ?: findSavedEntryWithMatchingConfiguration(item, candidates, finalPackageName, configuration)
                     ?.currentPackageName
         }
-        val savedEntryKey = selectBatchSavedEntryKey(
+        val candidateEntryKey = selectBatchSavedEntryKey(
             packageName = finalPackageName,
             variantIdentity = identity,
             overwriteDisabled = overwriteDisabled,
             matchingEntryKey = matchingEntryKey,
             uniqueSuffix = UUID.randomUUID().toString().replace("-", "").take(8)
         )
+        val savedEntryKey = matchingEntryKey
+            ?: installedAppRepository.availableSavedEntryKey(candidateEntryKey)
+        val replacedSavedEntry = replacementSourceSavedEntry
+            ?: matchingEntryKey?.let { installedAppRepository.get(it) }
         val savedOutput = fs.getPatchedAppFile(savedEntryKey, version)
         val savedOutputDirectory = requireNotNull(savedOutput.parentFile)
         val copiedOutput = output.absolutePath != savedOutput.absolutePath
@@ -1243,8 +1289,8 @@ class BatchPatchCoordinator(
                     )
                 }
             }
-        replacementSourceSavedEntry
-            ?.takeUnless { preserveSourceSavedEntry }
+        replacedSavedEntry
+            ?.takeUnless { preserveSourceSavedEntry && it == sourceSavedEntry }
             ?.takeIf { canDeleteReplacedSavedEntry(sourceMigrationSucceeded) }
             ?.let { sourceEntry ->
                 runPostCommitStep(
@@ -1282,9 +1328,7 @@ class BatchPatchCoordinator(
             ?: persistedSavedEntry
         if (copiedOutput) {
             runPostCommitStep("Failed to remove the temporary batch patched APK") {
-                check(output.delete() || !output.exists()) {
-                    "The temporary batch patched APK could not be removed"
-                }
+                fs.deleteTemporaryBatchPatchOutput(output)
             }
         }
         return PersistedBatchPatchedItem(
@@ -1294,83 +1338,59 @@ class BatchPatchCoordinator(
         )
     }
 
-    suspend fun saveForLater(key: String): Boolean =
-        saveForLater(setOf(key))
+    suspend fun saveForLater(key: String): Boolean = saveResult(key)
 
-    suspend fun saveAllForLater(): Boolean {
-        val keys = mutableState.value?.unsavedPatchedItems
-            .orEmpty()
-            .mapTo(mutableSetOf()) { it.key }
-        return keys.isEmpty() || saveForLater(keys)
+    suspend fun saveAllForLater(): Boolean = saveResult(null)
+
+    private suspend fun saveResult(key: String?): Boolean {
+        val claim = synchronized(this) {
+            if (closed.get() || cancellation != null || installJob?.isActive == true) return false
+            executionGate.claimResultSave(executionOwner, mutableState, key, liveScheduledExecution) ?: return false
+        }
+        return try {
+            claim.persist(::saveAndPersistResult)
+        } finally {
+            // Shutdown can race a cancelled save that would otherwise retain the retry lease.
+            if (closed.get()) releaseExecution()
+        }
     }
 
-    private suspend fun saveForLater(keys: Set<String>): Boolean {
-        val snapshot = mutableState.value ?: return false
-        if (
-            snapshot.phase != BatchPhase.FINISHED ||
-            installJob?.isActive == true ||
-            snapshot.items.any { it.saving } ||
-            keys.isEmpty() ||
-            !tryAcquireExecution()
-        ) return false
-
-        mutableState.update { current ->
-            current?.copy(
-                items = current.items.map { item ->
-                    item.copy(saving = item.key in keys && item.needsSaveBeforeLeaving)
-                }
-            )
-        }
+    private suspend fun saveAndPersistResult(keys: Set<String>): Boolean {
         var allSaved = true
-        try {
-            keys.forEach { key ->
-                val currentItem = mutableState.value?.items
-                    ?.firstOrNull { it.key == key }
-                    ?: return@forEach
-                if (!currentItem.needsSaveBeforeLeaving) return@forEach
-                val sourceFile = currentItem.patchedFile?.takeIf(File::isFile)
-                if (sourceFile == null) {
-                    allSaved = false
-                    updateItemByKey(key) { it.copy(saving = false) }
-                    return@forEach
+        keys.forEach { key ->
+            val currentItem = mutableState.value?.resultForSaveAndLeave()?.items
+                ?.firstOrNull { it.key == key }
+                ?: return@forEach
+            if (!currentItem.needsSaveBeforeLeaving) return@forEach
+            val sourceFile = currentItem.patchedFile?.takeIf(File::isFile)
+            if (sourceFile == null) {
+                allSaved = false
+                return@forEach
+            }
+            try {
+                val persistedItem = persistPatchedItem(currentItem, sourceFile)
+                updateSavedItem(key) {
+                    it.copy(
+                        patchedFile = persistedItem.file,
+                        repatchSourcePath = persistedItem.repatchSourcePath,
+                        sourceEntryKey = persistedItem.sourceEntryKey,
+                        savedForLater = true,
+                        message = null
+                    )
                 }
-                try {
-                    val persistedItem = persistPatchedItem(currentItem, sourceFile)
-                    fs.deleteRepatchInputStagingFile(currentItem.repatchSourcePath)
-                    updateItemByKey(key) {
-                        it.copy(
-                            patchedFile = persistedItem.file,
-                            repatchSourcePath = persistedItem.repatchSourcePath,
-                            sourceEntryKey = persistedItem.sourceEntryKey,
-                            savedForLater = true,
-                            saving = false,
-                            message = null
-                        )
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    allSaved = false
-                    Log.e(TAG, "Failed to save batch patched APK for ${currentItem.packageName}", error)
-                    updateItemByKey(key) {
-                        it.copy(
-                            saving = false,
-                            message = error.message ?: "Unable to save the patched APK"
-                        )
-                    }
+                fs.deleteRepatchInputStagingFile(currentItem.repatchSourcePath)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                allSaved = false
+                Log.e(TAG, "Failed to save batch patched APK for ${currentItem.packageName}", error)
+                updateSavedItem(key) {
+                    it.copy(message = error.message ?: "Unable to save the patched APK")
                 }
             }
-            mutableState.value?.let { persistResult(it) }
-            return allSaved
-        } finally {
-            mutableState.update { current ->
-                current?.copy(items = current.items.map { it.copy(saving = false) })
-            }
-            if (!shouldRetainBatchExecutionAfterFinish(
-                    snapshot.scheduled, liveScheduledExecution
-                )
-            ) releaseExecution()
         }
+        mutableState.value?.resultForSaveAndLeave()?.let { persistResult(it) }
+        return allSaved
     }
 
     fun discardUnsavedPatchedFiles() {
@@ -1402,6 +1422,7 @@ class BatchPatchCoordinator(
 
     fun toggleExcluded(key: String) {
         mutableState.update { state ->
+            if (state?.phase != BatchPhase.PREFLIGHT) return@update state
             state?.copy(items = state.items.map { item ->
                 if (item.key != key) item
                 else if (item.state == BatchItemState.EXCLUDED) {
@@ -1418,98 +1439,61 @@ class BatchPatchCoordinator(
 
     fun forceVersion(key: String) {
         mutableState.update { state ->
+            if (state?.phase != BatchPhase.PREFLIGHT) return@update state
             state?.copy(items = state.items.map { item ->
-                if (item.key == key &&
-                    item.state == BatchItemState.VERSION_MISMATCH
-                ) {
-                    item.copy(
-                        state = if (item.selection.values.any { it.isNotEmpty() }) {
-                            BatchItemState.READY
-                        } else {
-                            BatchItemState.NO_PATCHES
-                        },
-                        forceVersionMismatch = true
-                    )
-                } else item
+                if (item.key == key) item.withVersionOverride() else item
             })
         }
     }
 
+    @Synchronized
     fun updateConfiguration(
         key: String,
         selection: app.universal.patch.manager.util.PatchSelection,
-        options: app.universal.patch.manager.util.Options
+        options: app.universal.patch.manager.util.Options,
+        followsDefaults: Boolean,
+        pendingOptions: PatchProfilePayload?,
+        reviewed: BatchPatchReview?,
+        allowUniversal: Boolean,
     ) {
         val normalizedSelection = selection.filterValues { it.isNotEmpty() }
         mutableState.update { state ->
-            state?.copy(items = state.items.map { item ->
-                if (item.key != key) item
-                else item.copy(
-                    selection = normalizedSelection,
-                    options = options,
-                    selectionPayload = null,
-                    patcherEngine = null,
-                    patcherSessionInfo = PatcherSessionInfo(),
-                    message = null,
-                    hadPatchFailures = false,
-                    progressEvents = emptyList(),
-                    patcherProgress = null,
-                    memoryUsageSamples = emptyList(),
-                    logLines = emptyList(),
-                    state = if (
-                        item.state == BatchItemState.VERSION_MISMATCH &&
-                        !item.forceVersionMismatch
-                    ) {
-                        BatchItemState.VERSION_MISMATCH
-                    } else if (normalizedSelection.isEmpty()) {
-                        BatchItemState.NO_PATCHES
-                    } else {
-                        BatchItemState.READY
-                    }
-                )
+            if (state?.phase != BatchPhase.PREFLIGHT) return@update state
+            state.copy(items = state.items.map { item ->
+                if (item.key != key || !item.canEditPatches || item.patchReview !== reviewed) item
+                else item.withPickerConfiguration(normalizedSelection, options, followsDefaults, pendingOptions,
+                    reviewed, allowUniversal)
             })
         }
-        scope.launch {
-            val patcherEngine = runCatching {
-                resolver.resolvePatcherEngine(normalizedSelection)
-            }.getOrNull()
-            mutableState.update { state ->
-                state?.copy(items = state.items.map { item ->
-                    if (
-                        item.key == key &&
-                        item.selection == normalizedSelection
-                    ) {
-                        item.copy(patcherEngine = patcherEngine)
-                    } else {
-                        item
-                    }
-                })
+        reconcileOptionInputs()
+    }
+
+    @Synchronized
+    private fun reconcileOptionInputs() {
+        if (!closed.get()) optionInputs.reconcileBatchInputs(mutableState.value, patchOptionInputManager::pendingInputsIn)
+    }
+
+    suspend fun attachApk(target: BatchPatchItem, file: File): BatchPatchItem? =
+        attach(target) { resolver.reattach(target, file) }
+
+    suspend fun attachSource(target: BatchPatchItem, input: app.universal.patch.manager.ui.model.SelectedApp): BatchPatchItem? =
+        attach(target) { resolver.reattach(target, input).takeIf { it.acceptsAttachment(input) } }
+
+    private suspend fun attach(target: BatchPatchItem, resolve: suspend () -> BatchPatchItem?): BatchPatchItem? {
+        val initial = mutableState.value ?: return null
+        if (initial.phase != BatchPhase.PREFLIGHT || !target.canAttachInput || initial.items.none { it === target }) return null
+        return resolve()?.takeIf { replacePreflightAttachment(target, it) }
+    }
+
+    internal fun replacePreflightAttachment(target: BatchPatchItem, replacement: BatchPatchItem): Boolean {
+        while (true) {
+            val current = mutableState.value ?: return false
+            val next = current.withResolvedAttachment(target, replacement) ?: return false
+            if (mutableState.compareAndSet(current, next)) {
+                reconcileOptionInputs()
+                return true
             }
         }
-    }
-
-    suspend fun attachApk(
-        key: String,
-        file: File
-    ): BatchPatchItem? {
-        val current = mutableState.value ?: return null
-        val index = current.items.indexOfFirst { it.key == key }
-        if (index < 0) return null
-        val resolved = resolver.reattach(current.items[index], file)
-        updateItem(index) { resolved }
-        return resolved
-    }
-
-    suspend fun attachSource(
-        key: String,
-        input: app.universal.patch.manager.ui.model.SelectedApp
-    ): BatchPatchItem? {
-        val current = mutableState.value ?: return null
-        val index = current.items.indexOfFirst { it.key == key }
-        if (index < 0) return null
-        val resolved = resolver.reattach(current.items[index], input)
-        updateItem(index) { resolved }
-        return resolved
     }
 
     @Synchronized
@@ -1545,14 +1529,17 @@ class BatchPatchCoordinator(
         val keys = snapshot.patchedItems
             .filter { it.installOutcome != BatchInstallOutcome.INSTALLED }
             .map { it.key }
-        mutableState.value = snapshot.copy(
-            phase = BatchPhase.INSTALLING,
-            activeIndex = null,
-            detail = null,
-            items = snapshot.items.map { item ->
-                item.copy(installing = item.key in keys)
-            }
-        )
+        synchronized(this) {
+            if (cancellation != null) return
+            mutableState.value = snapshot.copy(
+                phase = BatchPhase.INSTALLING,
+                activeIndex = null,
+                detail = null,
+                items = snapshot.items.map { item ->
+                    item.copy(installing = item.key in keys)
+                }
+            )
+        }
         for (key in keys) {
             installOne(key, forceShizuku = forceShizuku)
         }
@@ -1651,7 +1638,7 @@ class BatchPatchCoordinator(
             val messageRes = if (mounting) R.string.mounting_ellipsis else R.string.installing_ellipsis
             while (true) {
                 installProgressToast?.cancel()
-                installProgressToast = app.toastHandle(app.getString(messageRes))
+                installProgressToast = app.showInstallProgressToast(app.getString(messageRes))
                 delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
             }
         }
@@ -1827,10 +1814,11 @@ class BatchPatchCoordinator(
             item.versionCode, item.input
         ).first()
         if (item.selection.isNotEmpty() && bundles.isEmpty()) return false
+        val allowUniversal = prefs.disableUniversalPatchCheck.get()
         val selectableByBundle = item.bundles.associate { it.uid to it.patchNames }
         val patchesByBundle = bundles.associate { bundle ->
             val selectable = selectableByBundle[bundle.uid].orEmpty()
-            bundle.uid to bundle.patches
+            bundle.uid to bundle.forPreflight(allowUniversal, item.downloadScope).patches
                 .filter { it.name in selectable }
                 .associateBy { it.name }
         }
@@ -2222,7 +2210,7 @@ class BatchPatchCoordinator(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            BatchInstallAttempt(error.message ?: "Install failed")
+            BatchInstallAttempt(error)
         } finally {
             stopInstallProgressToasts()
         }
@@ -2757,6 +2745,16 @@ class BatchPatchCoordinator(
         return pm.getPackageInfo(packageName) == null
     }
 
+    private suspend fun persistedSelectionPayload(
+        item: BatchPatchItem, output: File?, preflight: Boolean = false,
+    ): PatchProfilePayload? {
+        val selection = if (preflight) item.preflightSelection else item.selection
+        val payload = item.selectionPayload ?: patchBundleRepository.snapshotSelection(selection, item.options)
+            ?.let { if (output == null) it else it.forOutputWithoutRevisionRecord(output) }
+        return payload?.withPatchTimeIfMissing(output?.lastModified() ?: 0L)
+            ?.copy(signatureWorkflow = item.signatureWorkflow)
+    }
+
     private suspend fun persistInstalledPatchedItem(
         item: BatchPatchItem,
         sourceFile: File,
@@ -2768,11 +2766,7 @@ class BatchPatchCoordinator(
         val version = info?.versionName?.takeIf(String::isNotBlank)
             ?: item.version
             ?: "unknown"
-        val selectionPayload = (item.selectionPayload
-            ?: patchBundleRepository.snapshotSelection(
-                item.selection,
-                item.options
-            ))?.copy(signatureWorkflow = item.signatureWorkflow)
+        val selectionPayload = persistedSelectionPayload(item, sourceFile)
         val variantIdentity = buildSavedAppVariantIdentity(
             version,
             selectionPayload,
@@ -2791,30 +2785,57 @@ class BatchPatchCoordinator(
                         ) || sourceEntry.originalPackageName == item.packageName
                     )
             }
-        val matchingSavedEntries = (
-            findMatchingSavedEntriesForInstalledVariant(
-                targetPackage = targetPackage,
-                originalPackageName = item.packageName,
-                variantIdentity = variantIdentity
-            ) + listOfNotNull(sourceSavedEntry)
-        ).distinctBy(InstalledApp::currentPackageName)
+        val overwriteDisabled = mutableState.value?.scheduled != true &&
+            prefs.enableSavedApps.get() && prefs.disableSavedAppOverwrite.get()
+        val matchingSavedEntries = if (overwriteDisabled) {
+            listOfNotNull(sourceSavedEntry?.takeIf { savedEntry ->
+                item.savedForLater && fs.getPatchedAppFile(
+                    savedEntry.currentPackageName, savedEntry.version
+                ).absolutePath == sourceFile.absolutePath
+            })
+        } else {
+            val candidates = installedAppRepository.getByInstallType(InstallType.SAVED)
+                .filter { savedEntry ->
+                    isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) ||
+                        savedEntry.originalPackageName == item.packageName ||
+                        savedEntry.originalPackageName == targetPackage
+                }
+            val exactMatches = candidates.filter {
+                savedVariantIdentity(it) == variantIdentity &&
+                    installedAppRepository.savedApkMatchesPackage(it, targetPackage)
+            }
+            val matches = (exactMatches + listOfNotNull(sourceSavedEntry))
+                .distinctBy(InstalledApp::currentPackageName)
+            matches.ifEmpty {
+                val configuration = buildSavedAppVariantIdentity(
+                    version, selectionPayload, item.selection, item.useMount, includeVersions = false
+                )
+                val candidatesForPackage = candidates
+                    .filter { isSavedAppEntryForPackage(it.currentPackageName, targetPackage) }
+                    .sortedByDescending { it.createdAt }
+                listOfNotNull(
+                    findSavedEntryWithMatchingConfiguration(item, candidatesForPackage, targetPackage, configuration)
+                )
+            }
+        }
         val existingTargetEntry = installedAppRepository.get(targetPackage)
         val replacementSortOrder = existingTargetEntry?.sortOrder
             ?: matchingSavedEntries.minByOrNull(InstalledApp::sortOrder)?.sortOrder
-
-        val pendingHistoricalEntry = if (mutableState.value?.scheduled == true) null else {
-            prepareReplacedInstalledVariant(
-                targetPackage = targetPackage,
-                originalPackageName = item.packageName,
-                newVariantIdentity = variantIdentity
-            )
-        }
 
         val installedCopy = fs.getPatchedAppFile(targetPackage, version)
         val copiedInstalledOutput = !sourceFile.absolutePath.equals(
             installedCopy.absolutePath,
             ignoreCase = true
         )
+        val pendingHistoricalEntry = if (
+            existingTargetEntry != null && mutableState.value?.scheduled != true &&
+            (copiedInstalledOutput || existingTargetEntry.version != version) &&
+            matchingSavedEntries.none { it.currentPackageName == targetPackage }
+        ) {
+            prepareReplacedInstalledVariant(existingTargetEntry, item.packageName, variantIdentity, overwriteDisabled)
+        } else {
+            null
+        }
         val installedCopyDirectory = requireNotNull(installedCopy.parentFile)
         val stagingInstalledCopy = installedCopyDirectory.resolve(
             ".${installedCopy.name}.${UUID.randomUUID()}.tmp"
@@ -2949,14 +2970,13 @@ class BatchPatchCoordinator(
                     savedEntryCleanupTarget
                 )
             }
-            if (
-                migrationSucceeded &&
-                savedEntry.currentPackageName != targetPackage
-            ) {
+            if (migrationSucceeded) {
                 runPostCommitStep(
                     "Failed to clean up installed saved entry ${savedEntry.currentPackageName}"
                 ) {
-                    installedAppRepository.delete(savedEntry)
+                    if (savedEntry.currentPackageName != targetPackage) {
+                        installedAppRepository.delete(savedEntry)
+                    }
                     fs.getPatchedAppFile(
                         savedEntry.currentPackageName,
                         savedEntry.version
@@ -2975,19 +2995,9 @@ class BatchPatchCoordinator(
             }
         }
 
-        val preservedSavedFile = preservedSavedEntry?.let { savedEntry ->
-            fs.getPatchedAppFile(savedEntry.currentPackageName, savedEntry.version)
-        }
-        val sourceFileBelongsToPreservedEntry = preservedSavedFile?.absolutePath
-            ?.equals(sourceFile.absolutePath, ignoreCase = true) == true
-        if (
-            !sourceFileBelongsToPreservedEntry &&
-            !sourceFile.absolutePath.equals(installedCopy.absolutePath, ignoreCase = true)
-        ) {
+        if (copiedInstalledOutput) {
             runPostCommitStep("Failed to remove the temporary installed batch APK") {
-                check(sourceFile.delete() || !sourceFile.exists()) {
-                    "The temporary installed batch APK could not be removed"
-                }
+                fs.deleteTemporaryBatchPatchOutput(sourceFile)
             }
         }
         runPostCommitStep("Failed to prune retained original APKs") {
@@ -3001,93 +3011,63 @@ class BatchPatchCoordinator(
     }
 
     private suspend fun prepareReplacedInstalledVariant(
-        targetPackage: String,
+        existingTargetEntry: InstalledApp,
         originalPackageName: String,
-        newVariantIdentity: String
+        newVariantIdentity: String,
+        keepPreviousCopy: Boolean
     ): PendingHistoricalSavedEntry? {
-        val savedEntriesForPackage = installedAppRepository
-            .getByInstallType(InstallType.SAVED)
-            .filter { savedEntry ->
-                isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) ||
-                    savedEntry.originalPackageName == originalPackageName ||
-                    savedEntry.originalPackageName == targetPackage
-            }
-        val savedEntryIdentities = mutableMapOf<String, String>()
-        savedEntriesForPackage.forEach { savedEntry ->
-            savedEntryIdentities[savedEntry.currentPackageName] = savedVariantIdentity(savedEntry)
+        val targetPackage = existingTargetEntry.currentPackageName
+        val previousIdentity = savedVariantIdentity(existingTargetEntry)
+        if (!keepPreviousCopy) {
+            if (previousIdentity == newVariantIdentity &&
+                installedAppRepository.savedApkMatchesPackage(existingTargetEntry, targetPackage)
+            ) return null
+            val previousVariantIsSaved = installedAppRepository.getByInstallType(InstallType.SAVED)
+                .any { savedEntry ->
+                    savedEntry.currentPackageName != targetPackage &&
+                        (isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) ||
+                            savedEntry.originalPackageName == originalPackageName ||
+                            savedEntry.originalPackageName == targetPackage) &&
+                        savedVariantIdentity(savedEntry) == previousIdentity &&
+                        installedAppRepository.savedApkMatchesPackage(savedEntry, targetPackage)
+                }
+            if (previousVariantIsSaved) return null
         }
+        return installedAppRepository.prepareHistoricalSavedEntry(
+            sourceApp = existingTargetEntry,
+            targetPackageName = buildSavedAppEntryKey(targetPackage, previousIdentity)
+        )
+    }
 
-        val existingTargetEntry = installedAppRepository.get(targetPackage) ?: return null
-        val existingInstalledEntry = existingTargetEntry.takeIf {
-            it.installType != InstallType.SAVED
-        }
-        val existingInstalledIdentity = existingInstalledEntry?.let {
-            savedVariantIdentity(it)
-        }
-        if (
-            existingInstalledEntry != null &&
-            existingInstalledIdentity != null &&
-            existingInstalledIdentity != newVariantIdentity &&
-            existingInstalledIdentity !in savedEntryIdentities.values
-        ) {
-            return installedAppRepository.prepareHistoricalSavedEntry(
-                sourceApp = existingInstalledEntry,
-                targetPackageName = buildSavedAppEntryKey(
-                    targetPackage,
-                    existingInstalledIdentity
-                )
-            )
-        }
-
-        val existingSavedEntryAtBaseKey = existingTargetEntry.takeIf {
-            it.installType == InstallType.SAVED
-        }
-        val existingSavedEntryIdentity = existingSavedEntryAtBaseKey?.let {
-            savedVariantIdentity(it)
-        }
-        return if (
-            existingSavedEntryAtBaseKey != null &&
-            existingSavedEntryIdentity != null &&
-            existingSavedEntryIdentity != newVariantIdentity &&
-            existingSavedEntryIdentity !in savedEntryIdentities
-                .filterKeys { it != existingSavedEntryAtBaseKey.currentPackageName }
-                .values
-        ) {
-            installedAppRepository.prepareHistoricalSavedEntry(
-                sourceApp = existingSavedEntryAtBaseKey,
-                targetPackageName = buildSavedAppEntryKey(
-                    targetPackage,
-                    existingSavedEntryIdentity
-                )
-            )
-        } else {
-            null
+    private suspend fun findSavedEntryWithMatchingConfiguration(
+        item: BatchPatchItem,
+        candidates: List<InstalledApp>,
+        packageName: String,
+        configuration: String
+    ): InstalledApp? {
+        // Another item can still refer to this APK even when its patch configuration matches.
+        val otherOutputPaths = mutableState.value?.items.orEmpty()
+            .asSequence()
+            .filter { it.key != item.key && it.hasAvailablePatchedFile }
+            .mapNotNull { it.patchedFile?.absolutePath }
+            .toSet()
+        return candidates.firstOrNull { entry ->
+            fs.getPatchedAppFile(entry.currentPackageName, entry.version).absolutePath !in otherOutputPaths &&
+                savedVariantIdentity(entry, includeVersions = false) == configuration &&
+                installedAppRepository.savedApkMatchesPackage(entry, packageName)
         }
     }
 
-    private suspend fun savedVariantIdentity(savedApp: InstalledApp): String =
+    private suspend fun savedVariantIdentity(savedApp: InstalledApp, includeVersions: Boolean = true): String =
         buildSavedAppVariantIdentity(
             appVersion = savedApp.version,
             selectionPayload = savedApp.selectionPayload,
             patchSelection = installedAppRepository.getAppliedPatches(
                 savedApp.currentPackageName
             ),
-            useMount = savedApp.useMount
+            useMount = savedApp.useMount,
+            includeVersions = includeVersions
         )
-
-    private suspend fun findMatchingSavedEntriesForInstalledVariant(
-        targetPackage: String,
-        originalPackageName: String,
-        variantIdentity: String
-    ): List<InstalledApp> = installedAppRepository
-        .getByInstallType(InstallType.SAVED)
-        .filter { savedEntry ->
-            val belongsToInstalledApp =
-                isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) ||
-                    savedEntry.originalPackageName == originalPackageName ||
-                    savedEntry.originalPackageName == targetPackage
-            belongsToInstalledApp && savedVariantIdentity(savedEntry) == variantIdentity
-        }
 
     private suspend fun runPostCommitStep(
         description: String,
@@ -3114,60 +3094,67 @@ class BatchPatchCoordinator(
     }
 
     suspend fun cancel() {
-        try {
-            mutableState.update { current ->
-                current?.copy(phase = BatchPhase.CANCELLING)
+        val done = CompletableDeferred<Unit>()
+        val pending = synchronized(this) {
+            if (executionGate.isSavingFor(executionOwner)) return
+            val previous = cancellation
+            if (previous == null) {
+                cancellation = done
+                mutableState.update { current -> current?.copy(phase = BatchPhase.CANCELLING) }
             }
-            val workerId = activeWorkerId
-            if (workerId != null) {
-                workerRepository.cancelUniqueWork(
-                    PatcherWorker.UNIQUE_WORK_NAME,
-                    expectedId = workerId
-                )
-            }
-            job?.cancelAndJoin()
-            installJob?.cancelAndJoin()
-            if (workerId != null) {
-                PatcherWorker.clearNotification(app)
-            }
-            if (activeWorkerId == workerId) activeWorkerId = null
+            previous
+        }
+        if (pending != null) return pending.await()
 
-            val cancelled = mutableState.value?.copy(
-                phase = BatchPhase.FINISHED,
-                activeIndex = null,
-                activeInstallKey = null,
-                detail = null,
-                items = mutableState.value?.items.orEmpty().map { item ->
-                    if (
-                        item.state == BatchItemState.RUNNING ||
-                        item.state == BatchItemState.READY
-                    ) {
-                        item.copy(state = BatchItemState.CANCELLED, installing = false)
-                    } else {
-                        item.copy(installing = false)
-                    }
+        withContext(NonCancellable) {
+            var result: BatchRunState? = null
+            try {
+                job?.cancelAndJoin()
+                installJob?.cancelAndJoin()
+                result = mutableState.value?.cancelledResult()
+                if (result != null) persistResult(result)
+            } finally {
+                synchronized(this@BatchPatchCoordinator) {
+                    // A retry can reuse this owner's lease as soon as FINISHED is visible.
+                    releaseExecution()
+                    cancellation = null
+                    if (result != null) mutableState.value = result
                 }
-            )
-            if (cancelled != null) finish(cancelled)
-        } finally {
-            releaseExecution()
+                done.complete(Unit)
+            }
         }
     }
 
-    fun clear() {
-        if (
-            job?.isActive == true ||
-            installJob?.isActive == true ||
-            mutableState.value?.items?.any { it.saving } == true
-        ) return
+    private fun BatchRunState.cancelledResult() = copy(
+        phase = BatchPhase.FINISHED,
+        activeIndex = null,
+        activeInstallKey = null,
+        detail = null,
+        items = items.map { item ->
+            if (item.state == BatchItemState.RUNNING || item.state == BatchItemState.READY) {
+                item.copy(state = BatchItemState.CANCELLED, installing = false)
+            } else {
+                item.copy(installing = false)
+            }
+        }
+    )
+
+    @Synchronized
+    fun clear(): Boolean {
+        if (cancellation != null || job?.isActive == true || installJob?.isActive == true ||
+            executionGate.isSavingFor(executionOwner) ||
+            mutableState.value?.items?.any { it.saving } == true) return false
         val snapshot = mutableState.value
         discardUnsavedPatchedFiles()
         snapshot?.items?.forEach { item ->
             fs.deleteRepatchInputStagingFile(item.repatchSourcePath)
         }
         mutableState.value = null
+        apkDownloader.clear()
+        optionInputs.releaseAll()
         liveScheduledExecution = false
         releaseExecution()
+        return true
     }
 
     suspend fun finishPreflight(): BatchRunState? {
@@ -3185,129 +3172,48 @@ class BatchPatchCoordinator(
     }
 
     @Synchronized
-    fun restoreLastResult(
-        packageNames: List<String>,
-        scheduled: Boolean = false,
-        requestId: String? = null
-    ): Boolean {
-        val serialized = when (batchResultStore(scheduled)) {
+    internal fun restoreLastResult(request: BatchPlanRequestKey): Boolean {
+        if (cancellation != null) return false
+        val serialized = when (batchResultStore(request.scheduled)) {
             BatchResultStore.USER -> prefs.lastBatchPatchResult.getBlocking()
             BatchResultStore.AUTOMATIC -> prefs.lastAutoPatchResult.getBlocking()
         }
         val snapshot = runCatching {
             json.decodeFromString<BatchResultSnapshot>(serialized)
         }.getOrNull() ?: return false
-        if (snapshot.scheduled != scheduled) return false
-        if (!matchesBatchResultSession(snapshot.requestId, requestId)) return false
-        val requestedPackages = packageNames.toSet()
-        if (
-            requestedPackages.isNotEmpty() &&
-            snapshot.items.mapTo(mutableSetOf()) { it.packageName } != requestedPackages
-        ) return false
-
+        val restored = restoreBatchRunState(snapshot.forRequest(request), request.manualQueue) {
+            app.getString(R.string.batch_patch_result_unavailable)
+        }
+        if (!restored.matchesRequest(request)) return false
         liveScheduledExecution = false
-        mutableState.value = BatchRunState(
-            items = snapshot.items.map { item ->
-                val restoredState = runCatching { BatchItemState.valueOf(item.state) }
-                    .getOrDefault(BatchItemState.FAILED)
-                val installOutcome = item.installOutcome?.let { outcome ->
-                    runCatching { BatchInstallOutcome.valueOf(outcome) }.getOrNull()
-                }
-                val patchedFile = item.patchedFilePath?.let(::File)
-                val restoredSelection = restoreBatchSelection(item.selectionPayload)
-                val patchedFileMissing = restoredState == BatchItemState.SUCCEEDED &&
-                    installOutcome != BatchInstallOutcome.INSTALLED &&
-                    patchedFile?.isFile != true
-                val metadataMissing = restoredState == BatchItemState.SUCCEEDED &&
-                    installOutcome != BatchInstallOutcome.INSTALLED &&
-                    item.selectionPayload == null
-                BatchPatchItem(
-                    key = item.key ?: item.packageName,
-                    packageName = item.packageName,
-                    appName = item.appName,
-                    version = item.version,
-                    versionCode = item.versionCode,
-                    input = null,
-                    selection = restoredSelection,
-                    options = emptyMap(),
-                    selectionPayload = item.selectionPayload,
-                    signatureWorkflow = item.selectionPayload?.signatureWorkflow
-                        ?: PatchProfilePayload.SignatureWorkflow(),
-                    bundles = item.bundles.ifEmpty {
-                        restoreBatchBundleRefs(item.selectionPayload)
-                    },
-                    state = if (patchedFileMissing || metadataMissing) {
-                        BatchItemState.FAILED
-                    } else {
-                        restoredState
-                    },
-                    patcherEngine = item.patcherEngine,
-                    patcherSessionInfo = item.patcherSessionInfo,
-                    message = if (patchedFileMissing || metadataMissing) {
-                        app.getString(R.string.batch_patch_result_unavailable)
-                    } else {
-                        item.message
-                    },
-                    patchedFile = patchedFile?.takeIf(File::isFile),
-                    installOutcome = installOutcome,
-                    installMessage = item.installMessage,
-                    installedPackageName = item.installedPackageName,
-                    savedForLater = item.savedForLater,
-                    repatchSourcePath = item.repatchSourcePath,
-                    sourceEntryKey = item.sourceEntryKey,
-                    profileInstallerToken = item.profileInstallerToken,
-                    useMount = item.useMount,
-                    hadPatchFailures = item.hadPatchFailures,
-                    logLines = item.logLines.takeLast(MAX_LOG_LINES)
-                )
-            },
-            phase = BatchPhase.FINISHED,
-            policy = runCatching { BatchInstallPolicy.valueOf(snapshot.policy) }
-                .getOrDefault(BatchInstallPolicy.SAVE_ONLY),
-            scheduled = snapshot.scheduled,
-            requestId = snapshot.requestId,
-            progress = 1f,
-            restored = true
-        )
+        mutableState.value = restored
         return true
     }
 
+    @Synchronized
     fun showUnavailableResult(packageNames: List<String>, message: String) {
+        if (cancellation != null) return
         liveScheduledExecution = false
-        mutableState.value = BatchRunState(
-            items = packageNames.distinct().map { packageName ->
-                BatchPatchItem(
-                    packageName = packageName,
-                    appName = packageName,
-                    version = null,
-                    versionCode = null,
-                    input = null,
-                    selection = emptyMap(),
-                    options = emptyMap(),
-                    bundles = emptyList(),
-                    state = BatchItemState.FAILED,
-                    message = message
-                )
-            },
-            phase = BatchPhase.FINISHED,
-            policy = BatchInstallPolicy.SAVE_ONLY,
-            restored = true
-        )
+        mutableState.value = unavailableBatchResult(packageNames, message)
     }
 
     private suspend fun finish(state: BatchRunState) {
         persistResult(state)
-        synchronized(this) {
-            // A finished state admits new installs; release the old lease before publishing it.
-            if (!shouldRetainBatchExecutionAfterFinish(
-                    scheduled = state.scheduled,
-                    liveScheduledExecution = liveScheduledExecution
-                )
-            ) {
-                releaseExecution()
-            }
-            mutableState.value = state
+        publishFinished(state)
+    }
+
+    @Synchronized
+    private fun publishFinished(state: BatchRunState) {
+        if (cancellation != null) return
+        // A finished state admits new installs; release the old lease before publishing it.
+        if (!shouldRetainBatchExecutionAfterFinish(
+                scheduled = state.scheduled,
+                liveScheduledExecution = liveScheduledExecution
+            )
+        ) {
+            releaseExecution()
         }
+        mutableState.value = state
     }
 
     private suspend fun persistResult(state: BatchRunState) {
@@ -3318,23 +3224,30 @@ class BatchPatchCoordinator(
             policy = state.policy.name,
             scheduled = state.scheduled,
             items = state.items.map { item ->
+                val warnings = item.patchWarnings.withinBudget(perItemLogBudget / 2)
                 BatchResultItemSnapshot(
                     key = item.key,
                     packageName = item.packageName,
                     appName = item.appName,
                     version = item.version,
                     versionCode = item.versionCode,
-                    selectionPayload = (item.selectionPayload
-                        ?: item.selection.takeIf { it.isNotEmpty() }?.let {
-                            runCatching {
-                                patchBundleRepository.snapshotSelection(
-                                    item.selection,
-                                    item.options
-                                )
-                            }.getOrNull()
-                        })?.copy(signatureWorkflow = item.signatureWorkflow),
+                    selectionPayload = try {
+                        val preflight = item.state != BatchItemState.SUCCEEDED &&
+                            (item.preserveOnAttach || item.followsPickerDefaults)
+                        persistedSelectionPayload(item, item.patchedFile, preflight)?.let { payload ->
+                            if (preflight) payload.withBatchPreflightOptions(item) else payload
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Failed to retain the applied batch selection for ${item.key}", error)
+                        null
+                    },
                     bundles = item.bundles,
                     state = item.state.name,
+                    preserveOnAttach = item.preserveOnAttach,
+                    followsPickerDefaults = item.followsPickerDefaults,
+                    downloadScope = item.downloadScope,
                     message = item.message?.take(MAX_RESULT_MESSAGE_LENGTH),
                     patchedFilePath = item.patchedFile?.absolutePath,
                     installOutcome = item.installOutcome?.name,
@@ -3348,13 +3261,15 @@ class BatchPatchCoordinator(
                     hadPatchFailures = item.hadPatchFailures,
                     patcherEngine = item.patcherEngine,
                     patcherSessionInfo = item.patcherSessionInfo,
+                    patchWarnings = warnings,
                     logLines = takeLastWithinCharacterBudget(
                         item.logLines.takeLast(MAX_LOG_LINES),
-                        perItemLogBudget
+                        perItemLogBudget - warnings.details.sumOf(String::length)
                     )
                 )
             },
-            requestId = state.requestId
+            requestId = state.requestId,
+            manualQueue = state.queueOrigin != BatchQueueOrigin.PLANNED
         )
         var serialized = try {
             json.encodeToString(snapshot)
@@ -3377,6 +3292,7 @@ class BatchPatchCoordinator(
             snapshot = snapshot.copy(
                 items = snapshot.items.map { item ->
                     item.copy(
+                        patchWarnings = item.patchWarnings.copy(details = emptyList()),
                         bundles = item.bundles.map { bundle ->
                             bundle.copy(patchNames = emptySet())
                         }
@@ -3398,9 +3314,11 @@ class BatchPatchCoordinator(
             return
         }
         try {
-            when (batchResultStore(state.scheduled)) {
-                BatchResultStore.USER -> prefs.lastBatchPatchResult.update(serialized)
-                BatchResultStore.AUTOMATIC -> prefs.lastAutoPatchResult.update(serialized)
+            patchOptionInputManager.updateReferences {
+                when (batchResultStore(state.scheduled)) {
+                    BatchResultStore.USER -> prefs.lastBatchPatchResult.update(serialized)
+                    BatchResultStore.AUTOMATIC -> prefs.lastAutoPatchResult.update(serialized)
+                }
             }
         } catch (error: Exception) {
             Log.e(TAG, "Failed to persist the batch patch result", error)
@@ -3433,14 +3351,17 @@ class BatchPatchCoordinator(
         }
     }
 
-    private fun updateItemByKey(
+    private fun updateSavedItem(
         key: String,
         transform: (BatchPatchItem) -> BatchPatchItem
     ) {
+        // A saved output may already have moved when the next sibling fails or is cancelled.
+        fun List<BatchPatchItem>.updated() = map { item -> if (item.key == key) transform(item) else item }
         mutableState.update { state ->
-            state?.copy(items = state.items.map { item ->
-                if (item.key == key) transform(item) else item
-            })
+            state?.copy(
+                items = state.items.updated(),
+                resultBeforeRetry = state.resultBeforeRetry?.let { it.copy(items = it.items.updated()) }
+            )
         }
     }
 
@@ -3473,6 +3394,8 @@ class BatchPatchCoordinator(
                     )
                 }
             }
+            apkDownloader.clear()
+            synchronized(this) { optionInputs.releaseAll() }
             activityRequestChannel.close()
             rootDowngradeRequestChannel.close()
             fallbackInstallRequestChannel.close()
@@ -3484,7 +3407,6 @@ class BatchPatchCoordinator(
         const val TAG = "BatchPatchCoordinator"
         const val MAX_PROGRESS_EVENTS = 2_000
         const val MAX_MEMORY_SAMPLES = 2_000
-        const val MAX_LOG_LINES = 2_000
         const val MAX_RESULT_MESSAGE_LENGTH = 2_000
         const val MAX_RESULT_LOG_CHARACTERS = 250_000
         const val MAX_RESULT_SERIALIZED_BYTES = 512_000
@@ -3500,6 +3422,83 @@ class BatchPatchCoordinator(
         const val SHIZUKU_UNINSTALL_VERIFY_POLL_MS = 250L
     }
 }
+
+private const val MAX_LOG_LINES = 2_000
+
+internal fun restoreBatchRunState(
+    snapshot: BatchResultSnapshot,
+    fromManualRoute: Boolean,
+    unavailableMessage: () -> String
+): BatchRunState = BatchRunState(
+    items = snapshot.items.map { item ->
+        val restoredState = runCatching { BatchItemState.valueOf(item.state) }
+            .getOrDefault(BatchItemState.FAILED)
+        val installOutcome = item.installOutcome?.let { outcome ->
+            runCatching { BatchInstallOutcome.valueOf(outcome) }.getOrNull()
+        }
+        val patchedFile = item.patchedFilePath?.let(::File)
+        val restoredSelection = restoreBatchSelection(item.selectionPayload)
+        val patchedFileMissing = restoredState == BatchItemState.SUCCEEDED &&
+            installOutcome != BatchInstallOutcome.INSTALLED &&
+            patchedFile?.isFile != true
+        val metadataMissing = restoredState == BatchItemState.SUCCEEDED &&
+            installOutcome != BatchInstallOutcome.INSTALLED &&
+            item.selectionPayload == null
+        BatchPatchItem(
+            key = item.key ?: item.packageName,
+            packageName = item.packageName,
+            appName = item.appName,
+            version = item.version,
+            versionCode = item.versionCode,
+            input = null,
+            selection = restoredSelection,
+            options = emptyMap(),
+            // No APK is restored. Resolve raw options on the next actual attachment.
+            pendingMorpheOptions = item.selectionPayload.takeIf { !restoredState.isTerminal || item.preserveOnAttach || item.followsPickerDefaults },
+            preserveOnAttach = item.preserveOnAttach,
+            followsPickerDefaults = item.followsPickerDefaults,
+            downloadScope = item.downloadScope,
+            selectionPayload = item.selectionPayload,
+            signatureWorkflow = item.selectionPayload?.signatureWorkflow
+                ?: PatchProfilePayload.SignatureWorkflow(),
+            bundles = item.bundles.ifEmpty {
+                restoreBatchBundleRefs(item.selectionPayload)
+            },
+            state = if (patchedFileMissing || metadataMissing) {
+                BatchItemState.FAILED
+            } else {
+                restoredState
+            },
+            patcherEngine = item.patcherEngine,
+            patcherSessionInfo = item.patcherSessionInfo,
+            message = if (patchedFileMissing || metadataMissing) {
+                unavailableMessage()
+            } else {
+                item.message
+            },
+            patchedFile = patchedFile?.takeIf(File::isFile),
+            installOutcome = installOutcome,
+            installMessage = item.installMessage,
+            installedPackageName = item.installedPackageName,
+            savedForLater = item.savedForLater,
+            repatchSourcePath = item.repatchSourcePath,
+            sourceEntryKey = item.sourceEntryKey,
+            profileInstallerToken = item.profileInstallerToken,
+            useMount = item.useMount,
+            hadPatchFailures = item.hadPatchFailures,
+            patchWarnings = item.patchWarnings,
+            logLines = item.logLines.takeLast(MAX_LOG_LINES)
+        )
+    },
+    phase = BatchPhase.FINISHED,
+    policy = runCatching { BatchInstallPolicy.valueOf(snapshot.policy) }
+        .getOrDefault(BatchInstallPolicy.SAVE_ONLY),
+    scheduled = snapshot.scheduled,
+    queueOrigin = snapshot.restoredQueueOrigin(fromManualRoute),
+    requestId = snapshot.requestId,
+    progress = 1f,
+    restored = true
+)
 
 internal fun selectBatchSavedEntryKey(
     packageName: String,

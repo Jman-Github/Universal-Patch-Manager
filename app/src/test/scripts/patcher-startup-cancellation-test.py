@@ -10,7 +10,23 @@ exec(Path(namespace["__file__"]).read_text().split('(ROOT / "build").mkdir')[0],
 compiler, deps, JAVA = namespace["compiler"], namespace["deps"], namespace["JAVA"]
 deps = deps + [namespace["artifact"]("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", "1.10.2")]
 cp = namespace["cp"]
-source = (ROOT / "app/src/main/java/app/universal/patch/manager/ui/viewmodel/PatcherViewModel.kt").read_text(encoding="utf-8")
+manager = ROOT / "app/src/main/java/app/universal/patch/manager"
+source = (manager / "ui/viewmodel/PatcherViewModel.kt").read_text(encoding="utf-8")
+screen = (manager / "ui/screen/PatcherScreen.kt").read_text(encoding="utf-8")
+# The loading window consumes Back. Both entry points must ask before stopping the job.
+loading = screen[screen.index("    if (viewModel.isPreparingSplitSelection"):screen.index("    viewModel.splitSelectionPreparationError")]
+assert "&& !showDismissConfirmationDialog" in loading
+assert "cancelButtonText = stringResource(" in loading and "onCancel = ::onPageBack" in loading
+assert "fun onPageBack() = requestLeave(toDashboard = false)" in screen
+stop = screen.split("    if (showDismissConfirmationDialog) {", 1)[1].split("\n    }", 1)[0]
+assert "onDismiss = { showDismissConfirmationDialog = false }" in stop
+assert "leaveCurrentScreen()" in stop.split("onConfirm = {", 1)[1]
+repository = (manager / "domain/worker/WorkerRepository.kt").read_text(encoding="utf-8")
+worker = (manager / "patcher/worker/PatcherWorker.kt").read_text(encoding="utf-8")
+rejection = repository[repository.index("class UniqueWorkAlreadyRunningException"):repository.index("class WorkerRepository")]
+registry = repository[repository.index("    val workerInputs ="):repository.index("    suspend fun hasActiveUniqueWork(")]
+release = repository[repository.index("    fun clearActiveUniqueWork("):repository.index("    fun updateActiveProgressSnapshot(")]
+close = worker[worker.index("        override fun close()", worker.index("    class Args(")):worker.index("\n    }\n\n    data class SplitSelection(")]
 confirmation = source[source.index("    fun shouldConfirmPatchingCancellation()"):source.index("    private var leavingScreen")]
 submission = source[source.index("    private suspend fun launchWorker("):source.index("\n    private suspend fun handleDownloaderActivityRequest(")]
 back = source[source.index("    fun onBack(cleanupLocalInput: Boolean)"):source.index("\n    fun isDeviceRooted()")]
@@ -19,6 +35,7 @@ back = back.replace("Dispatchers.Main.immediate", "dispatcher")
 fixture = """
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -30,35 +47,67 @@ object PatcherWorkspaceGate {
 typealias PatchSelection = Unit
 typealias Options = Unit
 class ParcelUuid(val uuid: UUID)
-class PatcherWorker { class Args; companion object { const val UNIQUE_WORK_NAME = "patching" } }
+typealias PatcherWorkerProgressSnapshot = Unit
+class DownloadResult(val cleanup: (() -> Unit)?)
+open class Worker<A>(val id: UUID)
+class PatcherWorker(id: UUID) : Worker<PatcherWorker.Args>(id) {
+    class Args(val preparedInput: DownloadResult?) : AutoCloseable {
+""" + close + """
+    }
+    companion object { const val UNIQUE_WORK_NAME = "patching" }
+}
+object Log {
+    fun e(tag: String, message: String, error: Throwable) {}
+    fun w(tag: String, message: String, error: Throwable) {}
+}
+enum class ExistingWorkPolicy { REPLACE }
+enum class OutOfQuotaPolicy { RUN_AS_NON_EXPEDITED_WORK_REQUEST }
+class OneTimeWorkRequest(val id: UUID = UUID.randomUUID()) {
+    class Builder(type: Class<*>) {
+        fun setExpedited(policy: OutOfQuotaPolicy) = this
+        fun build() = OneTimeWorkRequest()
+    }
+}
+class Operation(private val action: () -> Unit) {
+    val result get() = this
+    fun get() = action()
+}
+""" + rejection + """
 class Repository {
     val requested = CompletableDeferred<Unit>()
     val committed = CompletableDeferred<Unit>()
-    val id = UUID.randomUUID()
+    val workManager = WorkManager(this)
+    lateinit var id: UUID
     var enqueueFails = false
+    var throwBeforeOperation = false
     var cancellationConfirmed = true
-    var active = false
-    fun isActiveUniqueWork(name: String, candidate: UUID) = active && candidate == id
-    suspend inline fun <reified W, A> launchExpedited(name: String, input: A, onEnqueueRequested: (UUID) -> Unit): UUID {
+    suspend fun cancelPersistedUniqueWorkIfPresent(name: String) {
         requested.complete(Unit)
         committed.await()
-        active = true
-        onEnqueueRequested(id)
-        if (enqueueFails) {
-            if (cancellationConfirmed) active = false
-            throw IllegalStateException("enqueue failed")
-        }
-        return id
     }
+""" + registry + release + """
 }
-class WorkManager {
+class WorkManager(val repository: Repository) {
     val cancelled = CompletableDeferred<UUID>()
-    fun cancelWorkById(id: UUID) { cancelled.complete(id) }
+    var beforeResult: ((UUID) -> Unit)? = null
+    var enqueued = false
+    fun enqueueUniqueWork(name: String, policy: ExistingWorkPolicy, request: OneTimeWorkRequest): Operation {
+        repository.id = request.id
+        if (repository.throwBeforeOperation) error("enqueue failed")
+        enqueued = true
+        beforeResult?.invoke(request.id)
+        return Operation { if (repository.enqueueFails) error("enqueue failed") }
+    }
+    fun cancelWorkById(id: UUID): Operation {
+        cancelled.complete(id)
+        return Operation { if (!repository.cancellationConfirmed) error("cancel failed") }
+    }
+    fun cancelUniqueWork(name: String) { error("Expected cancellation by ID") }
 }
 class Filesystem { fun deleteRepatchInputStagingFile(path: String?) {} }
 class Fixture(val dispatcher: CoroutineDispatcher, val root: File) {
     val workerRepository = Repository()
-    val workManager = WorkManager()
+    val workManager = workerRepository.workManager
     val workFinished = CompletableDeferred<Unit>()
     val cleaned = CompletableDeferred<Unit>()
     val argsStarted = CompletableDeferred<Unit>()
@@ -66,13 +115,16 @@ class Fixture(val dispatcher: CoroutineDispatcher, val root: File) {
     var prePatchPreparationJob: Job? = null
     var workerLaunchJob: Job? = null
     var signatureWorkflowJob: Job? = null
+    var installPreparationJob: Job? = null
     class ActiveState(var value: Boolean = false)
     val isPatchingActive = ActiveState()
     var signatureWorkflowRunning = false
     val isPatchingStarting get() = prePatchPreparationJob != null || workerLaunchJob != null
     var leavingScreen = false
     var patcherWorkerId: ParcelUuid? = null
-    var preparedInput: Any? = Any()
+    var disposals = 0
+    val preparedFile = root.resolve(UUID.randomUUID().toString()).apply { parentFile.mkdirs(); writeText("apk") }
+    var preparedInput: DownloadResult? = DownloadResult { disposals++; check(preparedFile.delete()) }
     var preparedInputIncludesDownload = true
     var selectedSplitConfiguration: Any? = Any()
     var patchedRepatchSourcePath: String? = null
@@ -81,7 +133,7 @@ class Fixture(val dispatcher: CoroutineDispatcher, val root: File) {
     suspend fun buildWorkerArgs(selection: PatchSelection, options: Options): PatcherWorker.Args {
         argsStarted.complete(Unit)
         argsReady.await()
-        return PatcherWorker.Args()
+        return PatcherWorker.Args(preparedInput)
     }
     fun clearPendingActivityInteractions() {}
     fun clearPatchingNotification() {}
@@ -90,6 +142,7 @@ class Fixture(val dispatcher: CoroutineDispatcher, val root: File) {
         check(workerLaunchJob?.isCompleted != false) { "Startup still owns the files" }
         check(prePatchPreparationJob?.isCompleted != false) { "Preparation still owns the files" }
         check(patcherWorkerId == null || workFinished.isCompleted) { "Worker still owns the files" }
+        preparedInput?.cleanup?.invoke()
         preparedInput = null
         cleaned.complete(Unit)
     }
@@ -121,11 +174,14 @@ fun main(args: Array<String>) = runBlocking {
             check(state.shouldConfirmPatchingCancellation())
             state.signatureWorkflowRunning = false
             check(!state.shouldConfirmPatchingCancellation())
+            val name = PatcherWorker.UNIQUE_WORK_NAME
+            fun ready() = Fixture(main, File(args[0])).apply {
+                argsReady.complete(Unit)
+                workerRepository.committed.complete(Unit)
+            }
             // Failed submission must stop looking active only when cancellation was confirmed.
             for (confirmed in listOf(true, false)) {
-                val failed = Fixture(main, File(args[0]))
-                failed.argsReady.complete(Unit)
-                failed.workerRepository.committed.complete(Unit)
+                val failed = ready()
                 failed.workerRepository.enqueueFails = true
                 failed.workerRepository.cancellationConfirmed = confirmed
                 try {
@@ -136,14 +192,54 @@ fun main(args: Array<String>) = runBlocking {
                 }
                 check((failed.patcherWorkerId == null) == confirmed)
                 check(failed.shouldConfirmPatchingCancellation() == !confirmed)
+                val repo = failed.workerRepository
+                check(failed.preparedInput == null && failed.preparedFile.isFile == !confirmed)
+                check(repo.workerInputs.containsKey(repo.id) == !confirmed)
+                check(failed.disposals == if (confirmed) 1 else 0)
+                if (!confirmed) {
+                    repo.cancellationConfirmed = true
+                    check(repo.cancelUniqueWork(name, repo.id))
+                }
+                repo.clearActiveUniqueWork(name, repo.id)
+                check(failed.disposals == 1 && !failed.preparedFile.exists())
             }
+            val synchronous = ready()
+            synchronous.workerRepository.throwBeforeOperation = true
+            check(runCatching { synchronous.submit() }.isFailure)
+            check(synchronous.disposals == 1 && synchronous.preparedInput == null && synchronous.patcherWorkerId == null)
+
+            val claimed = ready()
+            var owned: PatcherWorker.Args? = null
+            claimed.workerRepository.enqueueFails = true
+            claimed.workManager.beforeResult = { id -> owned = claimed.workerRepository.claimInput(PatcherWorker(id)) }
+            check(runCatching { claimed.submit() }.isFailure)
+            check(claimed.disposals == 0 && claimed.preparedFile.isFile)
+            requireNotNull(owned).close()
+            check(claimed.disposals == 1 && !claimed.preparedFile.exists())
+
+            val retained = ready()
+            retained.preparedInput = DownloadResult(null)
+            val retainedId = retained.submit()
+            check(!retained.workerRepository.cancelUniqueWork(name, UUID.randomUUID()))
+            check(retained.workerRepository.workerInputs.containsKey(retainedId))
+            check(retained.workerRepository.cancelUniqueWork(name))
+            check(retained.preparedFile.isFile && retained.disposals == 0)
+
+            val stopped = Fixture(main, File(args[0]))
+            stopped.argsReady.complete(Unit)
+            val submission = async(start = CoroutineStart.UNDISPATCHED) { runCatching { stopped.submit() } }
+            stopped.workerRepository.requested.await()
+            check(stopped.workerRepository.cancelUniqueWork(name))
+            stopped.workerRepository.committed.complete(Unit)
+            check(submission.await().isFailure && !stopped.workManager.enqueued)
+            check(stopped.disposals == 1 && stopped.workerRepository.workerInputs.isEmpty())
             val before = Fixture(main, File(args[0]))
             before.workerLaunchJob = launch(start = CoroutineStart.UNDISPATCHED) { before.submit() }
             before.argsStarted.await()
             before.onBack(true)
             withTimeout(3000) { before.cleaned.await() }
             check(!before.workerRepository.requested.isCompleted)
-            check(before.preparedInput == null)
+            check(before.preparedInput == null && before.disposals == 1)
 
             val during = Fixture(main, File(args[0]))
             during.argsReady.complete(Unit)
@@ -159,7 +255,8 @@ fun main(args: Array<String>) = runBlocking {
             during.workerRepository.committed.complete(Unit)
             check(withTimeout(3000) { during.workManager.cancelled.await() } == during.workerRepository.id)
             check(during.patcherWorkerId?.uuid == during.workerRepository.id)
-            check(during.preparedInput == null)
+            check(during.preparedInput == null && during.disposals == 1 && !during.preparedFile.exists())
+            check(during.workerRepository.workerInputs.isEmpty())
             check(!during.cleaned.isCompleted)
             PatcherWorkspaceGate.mutex.lock()
             during.workFinished.complete(Unit)
@@ -169,6 +266,26 @@ fun main(args: Array<String>) = runBlocking {
             withTimeout(3000) { during.cleaned.await() }
             // Back must be idempotent.
             during.onBack(true)
+            check(during.disposals == 1)
+
+            val running = ready()
+            val runningId = running.submit()
+            running.workerRepository.claimInput(PatcherWorker(runningId)).use {
+                running.onBack(true)
+                check(withTimeout(3000) { running.workManager.cancelled.await() } == runningId)
+                check(running.disposals == 0 && running.preparedFile.isFile)
+            }
+            running.workFinished.complete(Unit)
+            withTimeout(3000) { running.cleaned.await() }
+            check(running.disposals == 1 && !running.preparedFile.exists())
+
+            val restored = ready()
+            val persistedId = UUID.randomUUID()
+            restored.patcherWorkerId = ParcelUuid(persistedId)
+            restored.onBack(false)
+            check(withTimeout(3000) { restored.workManager.cancelled.await() } == persistedId)
+            restored.workFinished.complete(Unit)
+            withTimeout(3000) { restored.cleaned.await() }
 
             val preparing = Fixture(main, File(args[0]))
             val releasePreparation = CompletableDeferred<Unit>()
@@ -177,11 +294,28 @@ fun main(args: Array<String>) = runBlocking {
                     withContext(NonCancellable) { releasePreparation.await() }
                 }
             }
-            preparing.onBack(true)
+            check(preparing.shouldConfirmPatchingCancellation())
+            check(preparing.prePatchPreparationJob?.isActive == true)
+            preparing.onBack(false)
+            check(preparing.prePatchPreparationJob?.isCancelled == true)
             yield()
             check(!preparing.cleaned.isCompleted)
             releasePreparation.complete(Unit)
             withTimeout(3000) { preparing.cleaned.await() }
+            check(preparing.disposals == 1 && !preparing.workManager.enqueued)
+
+            val installing = Fixture(main, File(args[0]))
+            val releaseInstaller = CompletableDeferred<Unit>()
+            installing.installPreparationJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                try { awaitCancellation() } finally {
+                    withContext(NonCancellable) { releaseInstaller.await() }
+                }
+            }
+            installing.onBack(true)
+            yield()
+            check(!installing.cleaned.isCompleted)
+            releaseInstaller.complete(Unit)
+            withTimeout(3000) { installing.cleaned.await() }
         }
     }
     println("PASS: Back during startup/preparation, worker ownership, and confirmed/unconfirmed enqueue cancellation")

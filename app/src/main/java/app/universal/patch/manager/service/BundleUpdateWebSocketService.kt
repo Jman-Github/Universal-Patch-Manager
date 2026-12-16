@@ -1,6 +1,5 @@
 package app.universal.patch.manager.service
 
-import app.universal.patch.manager.util.applyManagerNotificationIcon
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,16 +8,29 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.os.SystemClock
 import app.universal.patch.manager.R
 import app.universal.patch.manager.MainActivity
 import app.universal.patch.manager.domain.manager.AutoClearCacheInterval
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.manager.SearchForUpdatesBackgroundInterval
+import app.universal.patch.manager.util.ManagerAppIcon
+import app.universal.patch.manager.util.applyManagerNotificationIcon
+import app.universal.patch.manager.util.managerAppIcons
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.koin.android.ext.android.inject
 
 class BundleUpdateWebSocketService : Service() {
     private val prefs: PreferencesManager by inject()
+    private val scope = MainScope()
+    private var notificationIconUpdates: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -26,6 +38,7 @@ class BundleUpdateWebSocketService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        notificationIconUpdates?.cancel()
         val listenTargets = resolveListenTargets(intent)
         if (!listenTargets.any) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -33,16 +46,34 @@ class BundleUpdateWebSocketService : Service() {
             return START_NOT_STICKY
         }
 
-        startForeground(
-            NOTIFICATION_ID,
-            buildNotification(listenTargets)
-        )
+        val selectedIcons = managerAppIcons.selected
+        val initialIcon = selectedIcons.value
+        val initialPostDeadline = SystemClock.uptimeMillis() + INITIAL_NOTIFICATION_WAIT_MS
+        startForeground(NOTIFICATION_ID, buildNotification(listenTargets, initialIcon))
+        notificationIconUpdates = scope.launch {
+            val manager = getSystemService(NotificationManager::class.java)
+            selectedIcons.dropWhile { it == initialIcon }.collectLatest { icon ->
+                // Android can defer the first foreground-service notification. Wait only
+                // during startup, then update only a notification Android has accepted.
+                while (manager.activeNotifications.none { it.id == NOTIFICATION_ID && it.tag == null }) {
+                    val waitLeft = initialPostDeadline - SystemClock.uptimeMillis()
+                    if (waitLeft <= 0L) return@collectLatest
+                    delay(minOf(waitLeft, 500L))
+                }
+                manager.notify(NOTIFICATION_ID, buildNotification(listenTargets, icon))
+            }
+        }
         return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun buildNotification(listenTargets: ListenTargets): Notification {
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun buildNotification(listenTargets: ListenTargets, icon: ManagerAppIcon): Notification {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -85,8 +116,9 @@ class BundleUpdateWebSocketService : Service() {
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.bundle_update_websocket_notification_title))
             .setContentText(body)
-            .applyManagerNotificationIcon(this)
+            .applyManagerNotificationIcon(this, icon)
             .setContentIntent(pendingIntent)
+            .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setAutoCancel(false)
             .build()
@@ -162,5 +194,6 @@ class BundleUpdateWebSocketService : Service() {
         const val EXTRA_LISTEN_ANNOUNCEMENTS = "listen_announcements"
         const val EXTRA_KEEP_ALIVE_CACHE_CLEANUP = "keep_alive_cache_cleanup"
         private const val NOTIFICATION_ID = 9002
+        private const val INITIAL_NOTIFICATION_WAIT_MS = 12_000L
     }
 }

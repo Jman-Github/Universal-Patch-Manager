@@ -1,9 +1,9 @@
 package app.universal.patch.manager.ui.viewmodel
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.util.Log
-import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -34,10 +34,22 @@ import app.universal.patch.manager.domain.repository.SerializedSelection
 import app.universal.patch.manager.domain.bundles.PatchBundleSource
 import app.universal.patch.manager.domain.bundles.JsonPatchBundle
 import app.universal.patch.manager.domain.bundles.RepositoryBundleSettings
+import app.universal.patch.manager.domain.bundles.RepositoryReleaseSource
+import app.universal.patch.manager.domain.bundles.bundleManifestSource
+import app.universal.patch.manager.domain.bundles.checkedReleasePage
+import app.universal.patch.manager.domain.bundles.gitLabProjectForPin
+import app.universal.patch.manager.domain.bundles.gitLabUrlKey
+import app.universal.patch.manager.domain.bundles.isDurableFileUrl
 import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
 import app.universal.patch.manager.domain.bundles.PatchBundleChangelogEntry
+import app.universal.patch.manager.domain.repository.bindImportedBundleAliases
 import app.universal.patch.manager.domain.repository.remapLocalBundles
+import app.universal.patch.manager.domain.repository.toSignatureMap
 import app.universal.patch.manager.domain.worker.WorkerRepository
+import app.universal.patch.manager.network.service.bundleEndpointForExport
+import app.universal.patch.manager.network.service.conflictingBundleExportKeys
+import app.universal.patch.manager.network.service.withBundleExportAliases
+import app.universal.patch.manager.worker.AutoBackupRetention
 import app.universal.patch.manager.worker.AutoBackupWorker
 import app.universal.patch.manager.patcher.worker.AutoPatchWorker
 import app.universal.patch.manager.domain.bundles.bundleEndpointIdentity
@@ -46,15 +58,13 @@ import app.universal.patch.manager.domain.bundles.legacyBundleEndpointsMatch
 import app.universal.patch.manager.util.tag
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.uiSafe
+import app.universal.patch.manager.util.withRepeatingToast
 import app.universal.patch.manager.util.permission.hasNotificationPermission
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -162,7 +172,8 @@ enum class OfficialBundleState {
 private data class PatchBundleImportSummary(
     val created: Int,
     val updated: Int,
-    val skipped: Int
+    val skipped: Int,
+    val conflicts: Set<String>
 )
 
 internal data class PatchBundleExportResult(
@@ -195,7 +206,8 @@ data class ManagerSettingsExportFile(
      * tree stays with the install that chose it, so an import restores only one it can still write
      * to and offers the rest as where to choose again. Null when none was chosen.
      */
-    val autoBackupFolder: String? = null
+    val autoBackupFolder: String? = null,
+    val autoBackupRetention: AutoBackupRetention? = null
 )
 
 /**
@@ -233,7 +245,8 @@ data class PatchSelectionBundleExport(
     val displayName: String?,
     val source: String?,
     val selection: SerializedSelection,
-    val options: SerializedOptions? = null
+    val options: SerializedOptions? = null,
+    val editedBuilds: Map<String, Set<String>>? = null
 )
 
 private data class DecodedPatchSelectionBundleImport(
@@ -540,7 +553,9 @@ class ImportExportViewModel(
     fun canExport() = keystoreManager.hasKeystore()
 
     fun exportKeystore(target: Uri) = viewModelScope.launch {
-        keystoreManager.export(contentResolver.openOutputStream(target)!!)
+        contentResolver.openOutputStream(target)!!.use { output ->
+            keystoreManager.export(output)
+        }
         app.toast(app.getString(R.string.export_keystore_success))
     }
 
@@ -590,8 +605,7 @@ class ImportExportViewModel(
             }
 
             validateSelectionBundleImportTarget(decodedImport, source)
-            selectionRepository.import(source.uid, decodedImport.export.selection)
-            decodedImport.export.options?.let { optionsRepository.import(source.uid, it) }
+            restoreSelectionBundle(source.uid, decodedImport.export)
             app.toast(app.getString(R.string.import_patch_selection_success))
         }
     }
@@ -611,8 +625,7 @@ class ImportExportViewModel(
             }
 
             validateSelectionBundleImportTarget(decodedImport, source)
-            selectionRepository.import(source.uid, decodedImport.export.selection)
-            decodedImport.export.options?.let { optionsRepository.import(source.uid, it) }
+            restoreSelectionBundle(source.uid, decodedImport.export)
             app.toast(app.getString(R.string.import_patch_selection_success))
         }
     }
@@ -696,7 +709,9 @@ class ImportExportViewModel(
     }
 
     private suspend fun profilesForExport(): List<PatchProfileExportEntry>? {
-        val profiles = preparedPatchProfiles ?: patchProfileRepository.exportProfiles()
+        val profiles = preparedPatchProfiles ?: patchProfileRepository.exportProfiles(
+            patchBundleRepository.sourcesForBackup()
+        )
         preparedPatchProfiles = null
         if (profiles.isEmpty()) {
             app.toast(app.getString(R.string.export_patch_profiles_empty))
@@ -707,8 +722,14 @@ class ImportExportViewModel(
 
     private suspend fun selectionBundleForExport(): PatchSelectionBundleExport? {
         val source = selectedBundle ?: return null
-        val export = preparedSelectionBundle ?: buildPatchSelectionBundleExport(source)
+        val prepared = preparedSelectionBundle
         preparedSelectionBundle = null
+        if (!source.canExportSelection(patchBundleRepository.sourcesForBackup()) ||
+            (prepared != null && prepared.bundleUid != source.uid)) {
+            app.toast(app.getString(R.string.export_patch_selection_conflict))
+            return null
+        }
+        val export = prepared ?: buildPatchSelectionBundleExport(source)
         if (export.selection.isEmpty() && export.options.isNullOrEmpty()) {
             app.toast(app.getString(R.string.export_patch_bundles_empty))
             return null
@@ -788,26 +809,27 @@ class ImportExportViewModel(
         }
     }
 
+    private suspend fun restoreSelectionBundle(bundleUid: Int, backup: PatchSelectionBundleExport) {
+        selectionRepository.import(bundleUid, backup.selection, backup.editedBuilds.orEmpty())
+        backup.options?.let { optionsRepository.import(bundleUid, it) }
+    }
+
     private suspend fun importPatchSelectionExportFile(
         exportFile: PatchSelectionExportFile,
-        onToast: (String) -> Unit = { app.toast(it) }
+        onToast: (String) -> Unit = { app.toast(it) },
+        conflicts: Set<String> = emptySet()
     ) {
         require(exportFile.version in 1..2) { "Unsupported patch selection backup version" }
         val bundles = patchBundleRepository.sources.first()
-        val byEndpoint = bundles.remoteBundleIndex()
+        val byEndpoint = bundles.remoteBundleIndex().forRecordRestore(exportFile.bundles.mapNotNull { it.source })
 
-        var skipped = 0
-        for (bundleExport in exportFile.bundles) {
-            val source = findImportedBundle(
+        val targets = exportFile.selectionRestoreTargets(conflicts) { bundleExport ->
+            findImportedBundle(
                 bundleExport.source, bundleExport.name, bundleExport.displayName, bundles, byEndpoint
-            )
-            if (source == null) {
-                skipped++
-                continue
-            }
-            selectionRepository.import(source.uid, bundleExport.selection)
-            bundleExport.options?.let { optionsRepository.import(source.uid, it) }
+            )?.uid
         }
+        val skipped = exportFile.bundles.size - targets.size
+        for ((uid, bundleExport) in targets) restoreSelectionBundle(uid, bundleExport)
 
         val message = app.getString(R.string.import_patch_selection_success)
         onToast(
@@ -831,7 +853,7 @@ class ImportExportViewModel(
         name: String,
         displayName: String?,
         bundles: List<PatchBundleSource>,
-        byEndpoint: Map<String, PatchBundleSource>
+        byEndpoint: Map<String, PatchBundleSource?>
     ): PatchBundleSource? {
         val endpoint = source?.let(::bundleEndpointIdentity)?.takeIf(String::isNotBlank)
         return if (endpoint != null) {
@@ -842,9 +864,7 @@ class ImportExportViewModel(
     }
 
     private suspend fun buildManagerSettingsExportFile() =
-        managerSettingsBackup(
-            preferencesManager, patchBundleRepository, AutoBackupWorker.exportFrequencies(app), AutoBackupWorker.folder(app)
-        )
+        managerSettingsBackup(app, preferencesManager, patchBundleRepository)
 
     /**
      * Restores backed-up section states onto the bundles installed here. Bundles the backup doesn't
@@ -858,7 +878,7 @@ class ImportExportViewModel(
         if (states == null) return
         try {
             val bundles = patchBundleRepository.sources.first()
-            val byEndpoint = bundles.remoteBundleIndex()
+            val byEndpoint = bundles.remoteBundleIndex().forRecordRestore(states.mapNotNull { it.bundleSource })
             val restored = states.mapNotNull { state ->
                 val bundle = findImportedBundle(
                     state.bundleSource, state.bundleName, state.bundleDisplayName, bundles, byEndpoint
@@ -915,7 +935,7 @@ class ImportExportViewModel(
         }
     }
 
-    private fun validateSelectionBundleImportTarget(
+    private suspend fun validateSelectionBundleImportTarget(
         decodedImport: DecodedPatchSelectionBundleImport,
         source: PatchBundleSource
     ) {
@@ -925,13 +945,15 @@ class ImportExportViewModel(
         throw IllegalArgumentException("Backup file belongs to a different patch bundle")
     }
 
-    private fun PatchSelectionBundleExport.matchesSelectedBundle(
+    private suspend fun PatchSelectionBundleExport.matchesSelectedBundle(
         source: PatchBundleSource
     ): Boolean {
         val exportEndpoint = this.source?.let(::bundleEndpointIdentity)?.takeIf(String::isNotBlank)
         val selectedEndpoint = source.asRemoteOrNull?.endpoint?.let(::bundleEndpointIdentity)?.takeIf(String::isNotBlank)
         if (exportEndpoint != null || selectedEndpoint != null) {
-            return exportEndpoint != null && selectedEndpoint != null && legacyBundleEndpointsMatch(this.source.orEmpty(), selectedEndpoint)
+            if (exportEndpoint == null || selectedEndpoint == null) return false
+            val installed = patchBundleRepository.sources.first().remoteBundleIndex().forBackupRestore()
+            return matchesRemoteSelection(selectedEndpoint, installed[exportEndpoint]?.uid == source.uid)
         }
 
         return bundleNamesMatch(name, displayName, source)
@@ -1090,39 +1112,23 @@ class ImportExportViewModel(
     private suspend fun importPatchBundleExportFile(
         exportFile: PatchBundleExportFile,
         onToast: (String) -> Unit
-    ) {
+    ): Set<String> {
         // Only an explicit legacy bundle entry is imported; settings never add sources.
-        val importedBundles = exportFile.bundles.mapNotNull { it.asUserManagedBundle() }
-        coroutineScope {
+        val candidates = exportFile.bundles.mapNotNull { it.asUserManagedBundle()?.withPortableHistory() }
+        val summary = app.withRepeatingToast(
+            R.string.import_patch_bundles_in_progress,
+            repeatIntervalMillis = 1_750L
+        ) {
             val importActive = AtomicBoolean(true)
-            val progressToast = withContext(Dispatchers.Main) {
-                Toast.makeText(
-                    app,
-                    app.getString(R.string.import_patch_bundles_in_progress),
-                    Toast.LENGTH_SHORT
-                )
-            }
-
-            withContext(Dispatchers.Main) { progressToast.show() }
-
-            val toastRepeater = launch(Dispatchers.Main) {
-                try {
-                    while (isActive) {
-                        delay(1_750)
-                        progressToast.show()
-                    }
-                } catch (_: CancellationException) {
-                    // Ignore cancellation.
-                }
-            }
-
-
-            val summary = try {
+            try {
                 withContext(Dispatchers.Default) {
                     val initialSources = patchBundleRepository.sources.first()
                         .mapNotNull { it.asRemoteOrNull }
-                    val endpointToSource =
-                        initialSources.associateBy { it.endpoint }.toMutableMap()
+                    val savedSources = candidates.mapTo(mutableSetOf()) { it.endpoint.trim() }
+                    val endpointToSource = initialSources.associateBy { it.endpoint }
+                        .forBackupRestore(savedSources).toMutableMap()
+                    val conflicts = candidates.conflictingBundleEndpoints { endpointToSource[it]?.endpoint }
+                    val importedBundles = candidates.filterNot { it.endpoint.trim() in conflicts }
                     val importedEndpoints = importedBundles
                         .map { it.endpoint.trim() }
                         .filter { it.isNotBlank() }
@@ -1130,7 +1136,7 @@ class ImportExportViewModel(
 
                     var createdCount = 0
                     var updatedCount = 0
-                    var skippedCount = 0
+                    var skippedCount = candidates.size - importedBundles.size
                     val pendingEnabledUpdates = LinkedHashMap<Int, Boolean>()
                     val pendingReleaseSettings =
                         LinkedHashMap<Int, RepositoryBundleSettings>()
@@ -1176,7 +1182,7 @@ class ImportExportViewModel(
                         }
 
                         setImportProgress(PatchBundleRepository.BundleImportPhase.Processing)
-                        if (endpoint.isBlank()) {
+                        if (endpoint.isBlank() || (endpoint in endpointToSource && endpointToSource[endpoint] == null)) {
                             skippedCount += 1
                             finishImportItem()
                             continue
@@ -1212,10 +1218,7 @@ class ImportExportViewModel(
                             val repositoryBundle = current as? JsonPatchBundle
                             if (repositoryBundle != null) {
                                 val previousSettings = repositoryBundle.repositorySettings
-                                val restoredSettings = previousSettings.withImportedSelection(
-                                    snapshot.usePrereleases, snapshot.useLatest,
-                                    snapshot.useSpecificVersion, snapshot.selectedVersion
-                                )
+                                val restoredSettings = snapshot.restoredReleaseSettings(previousSettings)
                                 if (restoredSettings != previousSettings) {
                                     pendingReleaseSettings[current.uid] = previousSettings
                                     effectiveCurrent = with(patchBundleRepository) {
@@ -1239,15 +1242,10 @@ class ImportExportViewModel(
                                 changed = true
                             }
                             if (snapshot.changelogHistory.isNotEmpty()) {
-                                val existingHistory =
-                                    patchBundleRepository.getChangelogHistory(effectiveCurrent)
-                                if (existingHistory != snapshot.changelogHistory) {
-                                    patchBundleRepository.setChangelogHistory(
-                                        effectiveCurrent,
-                                        snapshot.changelogHistory
-                                    )
-                                    changed = true
-                                }
+                                val restored = patchBundleRepository.restoreChangelogHistory(
+                                    effectiveCurrent, snapshot.changelogHistory
+                                )
+                                if (restored) changed = true
                             }
                             if (changed) {
                                 updatedCount += 1
@@ -1314,8 +1312,8 @@ class ImportExportViewModel(
                             pendingEnabledUpdates[created.uid] = snapshotEnabled
                         }
                         if (snapshot.changelogHistory.isNotEmpty()) {
-                            patchBundleRepository.setChangelogHistory(
-                                created.uid,
+                            patchBundleRepository.restoreChangelogHistory(
+                                created,
                                 snapshot.changelogHistory
                             )
                         }
@@ -1341,7 +1339,7 @@ class ImportExportViewModel(
                             .mapNotNull { source ->
                                 source.asRemoteOrNull?.let { remote -> remote.endpoint to remote.uid }
                             }
-                            .toMap()
+                            .toMap().forBackupRestore(savedSources)
                         val desiredOrder = orderedSnapshots.mapNotNull { (snapshot, _) ->
                             endpointToUid[snapshot.endpoint.trim()]
                         }
@@ -1381,36 +1379,33 @@ class ImportExportViewModel(
                         }
                     }
 
+                    val importedUids = importedEndpoints.mapNotNullTo(mutableSetOf()) { endpointToSource[it]?.uid }
                     val missingRemotes = patchBundleRepository.sources.first()
                         .mapNotNull { it.asRemoteOrNull }
                         .filter { remote ->
-                            remote.endpoint in importedEndpoints &&
+                            remote.uid in importedUids &&
                                 remote.state is PatchBundleSource.State.Missing
                         }
                     if (missingRemotes.isNotEmpty()) {
                         patchBundleRepository.update(*missingRemotes.toTypedArray())
                     }
 
-                    PatchBundleImportSummary(createdCount, updatedCount, skippedCount)
+                    PatchBundleImportSummary(createdCount, updatedCount, skippedCount, conflicts)
                 }
             } finally {
-                toastRepeater.cancel()
-                withContext(Dispatchers.Main) { progressToast.cancel() }
                 importActive.set(false)
                 patchBundleRepository.setBundleImportProgress(null)
             }
-
-            val totalCreated = summary.created
-            val totalUpdated = summary.updated
-
-            onToast(
-                buildPatchBundleImportMessage(
-                    imported = totalCreated,
-                    updated = totalUpdated,
-                    skipped = summary.skipped
-                )
-            )
         }
+
+        onToast(
+            buildPatchBundleImportMessage(
+                imported = summary.created,
+                updated = summary.updated,
+                skipped = summary.skipped
+            )
+        )
+        return summary.conflicts
     }
 
     private suspend fun buildPatchBundleExportResult(): PatchBundleExportResult =
@@ -1480,7 +1475,8 @@ class ImportExportViewModel(
 
     private suspend fun importPatchProfileExportFile(
         exportFile: PatchProfileExportFile,
-        onToast: (String) -> Unit
+        onToast: (String) -> Unit,
+        conflicts: Set<String> = emptySet()
     ) {
         val entries = exportFile.profiles.filter { it.name.isNotBlank() && it.packageName.isNotBlank() }
         if (entries.isEmpty()) {
@@ -1489,10 +1485,13 @@ class ImportExportViewModel(
         }
 
         val sourcesSnapshot = patchBundleRepository.sources.first()
-        val signatureSnapshot = patchBundleRepository.allBundlesInfoFlow.first()
-            .mapValues { (_, info) -> info.patches.map { it.name.trim().lowercase() }.toSet() }
-        val remappedEntries = entries.map { entry ->
-            val remappedPayload = entry.payload.remapLocalBundles(sourcesSnapshot, signatureSnapshot)
+        val signatureSnapshot = patchBundleRepository.allBundlesInfoFlow.first().toSignatureMap()
+        val sources = sourcesSnapshot.remoteBundleIndex()
+        val installed = sources.mapValues { it.value.uid }
+        val aliases = sources.withBundleExportAliases()
+        val remappedEntries = entries.restorableProfiles(installed, conflicts).map { entry ->
+            val remappedPayload = entry.payload.bindImportedBundleAliases(aliases)
+                .remapLocalBundles(sourcesSnapshot, signatureSnapshot)
             if (remappedPayload === entry.payload) entry else entry.copy(payload = remappedPayload)
         }
 
@@ -1501,7 +1500,7 @@ class ImportExportViewModel(
             buildPatchProfileImportMessage(
                 imported = result.imported,
                 updated = result.updated,
-                skipped = result.skipped
+                skipped = result.skipped + (entries.size - remappedEntries.size)
             )
         )
     }
@@ -1570,7 +1569,9 @@ class ImportExportViewModel(
                     val previousSettings = preferencesManager.exportSettings()
                     applyImportedManagerSettings(exportFile.settings, previousSettings)
                     try {
-                        AutoBackupWorker.importSettings(app, exportFile.autoBackup, exportFile.autoBackupFolder)
+                        AutoBackupWorker.importSettings(
+                            app, exportFile.autoBackup, exportFile.autoBackupFolder, exportFile.autoBackupRetention
+                        )
                         importPatchSectionStates(exportFile.patchSectionStates, exportFile.settings)
                         refreshImportedRepositories(exportFile.settings, previousSettings)
                     } finally {
@@ -1695,8 +1696,7 @@ class ImportExportViewModel(
     }
 
     private suspend fun buildEverythingExportFile(): EverythingExportFile = everythingBackup(
-        preferencesManager, patchBundleRepository, patchProfileRepository, selectionRepository, optionsRepository,
-        AutoBackupWorker.exportFrequencies(app), AutoBackupWorker.folder(app)
+        app, preferencesManager, patchBundleRepository, patchProfileRepository, selectionRepository, optionsRepository
     )
 
     private suspend fun rollbackImportedNotificationSettings(
@@ -1927,20 +1927,25 @@ class ImportExportViewModel(
                     val importToasts = mutableMapOf<EverythingImportToast, String>()
                     try {
                         AutoBackupWorker.importSettings(
-                            app, exportFile.managerSettings.autoBackup, exportFile.managerSettings.autoBackupFolder
+                            app,
+                            exportFile.managerSettings.autoBackup,
+                            exportFile.managerSettings.autoBackupFolder,
+                            exportFile.managerSettings.autoBackupRetention
                         )
                         refreshImportedRepositories(settings, previousSettings)
-                        importPatchBundleExportFile(exportFile.patchBundles) {
+                        val conflicts = importPatchBundleExportFile(exportFile.patchBundles) {
                             importToasts[EverythingImportToast.PATCH_BUNDLES] = it
                         }
-                        importPatchProfileExportFile(exportFile.patchProfiles) {
+                        importPatchProfileExportFile(exportFile.patchProfiles, {
                             importToasts[EverythingImportToast.PATCH_PROFILES] = it
-                        }
-                        importPatchSelectionExportFile(exportFile.patchSelection) {
+                        }, conflicts)
+                        importPatchSelectionExportFile(exportFile.patchSelection, {
                             importToasts[EverythingImportToast.PATCH_SELECTION] = it
-                        }
-                        // After the bundles above, so section states can find them.
-                        importPatchSectionStates(exportFile.managerSettings.patchSectionStates, settings)
+                        }, conflicts)
+                        // Older backups can contain only one populated row for two conflicting sources.
+                        val sections = exportFile.managerSettings.patchSectionStates
+                            ?.filterNot { it.bundleSource?.trim() in conflicts }
+                        importPatchSectionStates(sections, settings)
                     } finally {
                         // Settings are already saved even if a later import step fails.
                         finishManagerSettingsImport(previousSettings)
@@ -1961,40 +1966,193 @@ class ImportExportViewModel(
     }
 }
 
-/**
- * The manager settings as "Export manager settings" writes them, with [autoBackup] and
- * [autoBackupFolder] as the auto-backup schedule of [ManagerSettingsExportFile].
- */
+/** The manager settings as "Export manager settings" writes them. */
 internal suspend fun managerSettingsBackup(
+    context: Context,
     preferencesManager: PreferencesManager,
-    patchBundleRepository: PatchBundleRepository,
-    autoBackup: Map<String, String>?,
-    autoBackupFolder: String?
+    patchBundleRepository: PatchBundleRepository
 ): ManagerSettingsExportFile {
-    val bundlesByUid = patchBundleRepository.sources.first().associateBy { it.uid }
-    val sections = preferencesManager.patchSelectionSectionOverrides.get().mapNotNull { key ->
+    val sections = sectionStatesForBackup(
+        patchBundleRepository.sources.first(), preferencesManager.patchSelectionSectionOverrides.get()
+    )
+    return ManagerSettingsExportFile(
+        settings = preferencesManager.exportSettings(),
+        patchSectionStates = sections,
+        autoBackup = AutoBackupWorker.exportFrequencies(context),
+        autoBackupFolder = AutoBackupWorker.folder(context),
+        autoBackupRetention = AutoBackupWorker.retention(context)
+    )
+}
+
+internal fun PatchBundleSource.canExportSelection(installed: List<PatchBundleSource>): Boolean {
+    val endpoint = asRemoteOrNull?.endpoint
+    if (installed.none { it.uid == uid && it.asRemoteOrNull?.endpoint == endpoint }) return false
+    if (endpoint == null) return true
+    val conflicts = installed.mapNotNull { it.asRemoteOrNull?.endpoint }.conflictingBundleExportKeys()
+    return endpoint.bundleEndpointForExport() !in conflicts
+}
+
+internal fun sectionStatesForBackup(
+    bundles: List<PatchBundleSource>,
+    overrides: Set<String>
+): List<PatchSectionStateExport> {
+    val bundlesByUid = bundles.associateBy { it.uid }
+    // Even a sibling without overrides makes the exported address ambiguous.
+    val conflicts = bundles.mapNotNull { it.asRemoteOrNull?.endpoint }.conflictingBundleExportKeys()
+    return overrides.mapNotNull { key ->
         val parts = parsePatchSectionKey(key) ?: return@mapNotNull null
         // Keys of bundles removed since stay behind in storage; there's nothing to restore them to.
         val bundle = bundlesByUid[parts.bundleUid] ?: return@mapNotNull null
+        val endpoint = bundle.asRemoteOrNull?.endpoint?.bundleEndpointForExport()
+        if (endpoint in conflicts) return@mapNotNull null
         PatchSectionStateExport(
             packageName = parts.packageName,
             sectionId = parts.sectionId,
             bundleName = bundle.name,
             bundleDisplayName = bundle.displayName,
-            bundleSource = bundle.asRemoteOrNull?.endpoint
+            bundleSource = endpoint
         )
     }.sortedWith(compareBy({ it.packageName }, { it.bundleName }, { it.sectionId }))
-    return ManagerSettingsExportFile(
-        settings = preferencesManager.exportSettings(),
-        patchSectionStates = sections,
-        autoBackup = autoBackup,
-        autoBackupFolder = autoBackupFolder
+}
+
+// A clean address in a backup can belong to a signed sibling. Older files that name
+// both addresses literally still distinguish them. Never break a tie with a saved UID.
+internal fun <T : Any> Map<String, T>.forBackupRestore(
+    savedSources: Set<String> = emptySet()
+): Map<String, T?> = withBundleExportAliases { it in savedSources }
+
+internal fun PatchSelectionBundleExport.matchesRemoteSelection(selected: String, resolvesToSelected: Boolean): Boolean {
+    val saved = source ?: return false
+    if (saved.trim().equals("api", ignoreCase = true)) return legacyBundleEndpointsMatch(saved, selected)
+    return resolvesToSelected && (legacyBundleEndpointsMatch(saved, selected) ||
+        selected.bundleEndpointForExport() == bundleEndpointIdentity(saved))
+}
+
+// Repeated rows for one address are valid. Two different saved addresses must not
+// resolve to the same destination, even when one is a literal match.
+internal fun <T : Any> Map<String, T>.forRecordRestore(savedSources: List<String>): Map<String, T?> {
+    val keys = savedSources.mapTo(mutableSetOf(), ::bundleEndpointIdentity)
+    val resolved = forBackupRestore(keys)
+    val collisions = keys.mapNotNull { resolved[it] }.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+    if (collisions.isEmpty()) return resolved
+    return resolved.mapValues { (_, target) -> target?.takeUnless { it in collisions } }
+}
+
+internal fun List<PatchProfileExportEntry>.restorableProfiles(
+    installed: Map<String, Int>,
+    conflicts: Set<String>
+): List<PatchProfileExportEntry> {
+    // Legacy files can name distinct sources in separate profiles that now resolve to one UID.
+    // A sibling can reveal a collision, but cannot disambiguate an individual profile.
+    val sources = flatMap { entry -> entry.payload.bundles.mapNotNull { it.sourceEndpoint } }
+    val blocked = installed.forRecordRestore(sources).filterValues { it == null }.keys
+    val excluded = conflicts + blocked
+    return filter { it.canRestoreProfile(installed, excluded) }
+}
+
+// Importing a partial profile would replace the existing selections and options.
+internal fun PatchProfileExportEntry.canRestoreProfile(installed: Map<String, Int>, conflicts: Set<String>): Boolean {
+    if (hasConflictingSources == true) return false
+    val sources = payload.bundles.mapNotNull { it.sourceEndpoint?.trim() }
+    val targets = installed.forRecordRestore(sources)
+    return sources.none { source ->
+        val key = bundleEndpointIdentity(source)
+        source in conflicts || key in conflicts || (key in targets && targets[key] == null)
+    }
+}
+
+// A signed address and its clean sibling can have the same exported address. Neither
+// backup order nor a UID saved on a different installation can identify the right one.
+internal fun List<PatchBundleSnapshot>.conflictingBundleEndpoints(
+    installedEndpoint: (String) -> String?
+): Set<String> = map { it.endpoint.trim() }
+    .groupBy { installedEndpoint(it) ?: it }.values
+    .filter { it.size > 1 }.flatten().toSet()
+
+// The caller already matched the endpoint. A redacted export of the same pin is not a
+// channel change and must not replace its working URL or force an offline download.
+internal fun PatchBundleSnapshot.restoredReleaseSettings(previous: RepositoryBundleSettings): RepositoryBundleSettings {
+    val restored = previous.withImportedSelection(usePrereleases, useLatest, useSpecificVersion, selectedVersion)
+    if (restored == previous) return previous
+    val live = previous.selectedVersion ?: return restored
+    val exported = restored.selectedVersion ?: return restored
+    // A re-exported legacy pin can lack both its asset key and its notes. Fill those gaps
+    // only for comparison. A redacted download still needs its own key to identify the file.
+    val pin = if (exported.gitLabNotesGeneration == null &&
+        (live.gitLabNotesGeneration != null || live.gitLabAssetKey != null || gitLabProject(null) != null)) {
+        exported.copy(
+            description = exported.description.ifEmpty { live.description },
+            gitLabNotesGeneration = live.gitLabNotesGeneration,
+            gitLabAssetKey = exported.gitLabAssetKey ?: live.gitLabAssetKey?.takeIf { exported.downloadUrl.isNotBlank() }
+        )
+    } else exported
+    if (restored.copy(selectedVersion = pin) == previous) return previous
+    val liveManifest = live.pageUrl == endpoint || live.pageUrl?.bundleEndpointForExport() == endpoint
+    // A signed manifest page may be the only difference, even for a public download.
+    if (liveManifest && pin.pageUrl == endpoint &&
+        restored.copy(selectedVersion = pin.copy(pageUrl = live.pageUrl)) == previous) return previous
+    val key = pin.gitLabAssetKey ?: return restored
+    if (pin.downloadUrl.isNotEmpty() || live.downloadUrl.isBlank() || pin.version != live.version ||
+        pin.fileHash != live.fileHash || pin.reseamPublicKey != live.reseamPublicKey ||
+        (pin.pageUrl == endpoint) != liveManifest ||
+        restored.copy(selectedVersion = live) != previous) return restored
+    // A legacy export identifies the URL even if the picker now knows the release link name.
+    val liveKey = if (key.startsWith("url:")) gitLabUrlKey(live.downloadUrl) else live.gitLabAssetKey
+    return if (key == liveKey) previous else restored
+}
+
+// Old snapshots may contain notes without a pin. Identify the source before filtering the history.
+private fun PatchBundleSnapshot.gitLabProject(configuredSource: RepositoryReleaseSource?): RepositoryReleaseSource.GitLab? =
+    bundleManifestSource(endpoint.trim().bundleEndpointForExport(), configuredSource)
+        .gitLabProjectForPin(selectedVersion, changelogHistory)
+
+internal fun PatchBundleSnapshot.withPortableHistory(
+    project: RepositoryReleaseSource.GitLab? = gitLabProject(null)
+): PatchBundleSnapshot {
+    val portable = changelogHistory.filter { entry ->
+        entry.gitLabNotesPublic ?: (project == null)
+    }
+    return if (portable.size == changelogHistory.size) this else copy(changelogHistory = portable)
+}
+
+// An older backup or an existing changelog can predate release-page validation.
+internal fun PatchBundleSnapshot.withoutSignedGitLabLinks(
+    configuredSource: RepositoryReleaseSource? = null
+): PatchBundleSnapshot {
+    val exportedEndpoint = endpoint.bundleEndpointForExport()
+    val project = gitLabProject(configuredSource)
+    val portable = withPortableHistory(project)
+    if (project == null) return if (exportedEndpoint == endpoint) portable else portable.copy(endpoint = exportedEndpoint)
+    fun temporary(url: String) = '?' in url || '#' in url || '@' in url.substringAfter("://").substringBefore('/')
+    fun clean(page: String?, version: String): String? {
+        if (page == endpoint || page == exportedEndpoint) return exportedEndpoint
+        if (page == null || !temporary(page)) return page
+        return project.checkedReleasePage(page, version)
+    }
+    return copy(
+        endpoint = exportedEndpoint,
+        selectedVersion = selectedVersion?.let { saved ->
+            val pin = if (saved.gitLabNotesGeneration == "") saved
+                else saved.copy(description = "", gitLabNotesGeneration = null)
+            val page = clean(pin.pageUrl, pin.version)
+            val signed = listOfNotNull(pin.downloadUrl, pin.signatureDownloadUrl).any {
+                temporary(it) && !project.isDurableFileUrl(it)
+            }
+            if (!signed) pin.copy(pageUrl = page) else pin.copy(
+                downloadUrl = "", signatureDownloadUrl = null, pageUrl = page,
+                gitLabAssetKey = pin.gitLabAssetKey ?: gitLabUrlKey(pin.downloadUrl)
+            )
+        },
+        changelogHistory = portable.changelogHistory.map { it.copy(pageUrl = clean(it.pageUrl, it.version)) }
     )
 }
 
 /** The remote patch sources as "Export patch bundles" writes them. Local bundles have no address to restore from. */
-internal suspend fun patchBundlesBackup(patchBundleRepository: PatchBundleRepository): PatchBundleExportResult {
-    val sources = patchBundleRepository.sources.first()
+internal suspend fun patchBundlesBackup(
+    patchBundleRepository: PatchBundleRepository,
+    snapshot: List<PatchBundleSource>? = null
+): PatchBundleExportResult {
+    val sources = snapshot ?: patchBundleRepository.sourcesForBackup()
     val localSources = sources.filter { it.asRemoteOrNull == null }
     val remoteSources = sources.mapNotNull { it.asRemoteOrNull }
     val positionLookup = sources.withIndex().associate { it.value.uid to it.index }
@@ -2015,7 +2173,7 @@ internal suspend fun patchBundlesBackup(patchBundleRepository: PatchBundleReposi
             createdAt = it.createdAt,
             updatedAt = it.updatedAt,
             changelogHistory = patchBundleRepository.getChangelogHistory(it)
-        )
+        ).withoutSignedGitLabLinks((it as? JsonPatchBundle)?.configuredReleaseSource())
     }
 
     return PatchBundleExportResult(
@@ -2025,19 +2183,32 @@ internal suspend fun patchBundlesBackup(patchBundleRepository: PatchBundleReposi
     )
 }
 
+// Import replaces the target's selections and options. Resolve every row before the first reset.
+internal fun PatchSelectionExportFile.selectionRestoreTargets(
+    conflicts: Set<String> = emptySet(),
+    resolveUid: (PatchSelectionBundleExport) -> Int?
+): List<Pair<Int, PatchSelectionBundleExport>> = bundles.mapNotNull { entry ->
+    if (entry.source?.trim() in conflicts) return@mapNotNull null
+    resolveUid(entry)?.let { it to entry }
+}.groupBy { it.first }.values.mapNotNull { it.singleOrNull() }
+
 /** The patch selection and options saved for [bundle], as "Export patch selection" writes them. */
 internal suspend fun patchSelectionBundleBackup(
     bundle: PatchBundleSource,
     selectionRepository: PatchSelectionRepository,
     optionsRepository: PatchOptionsRepository
-): PatchSelectionBundleExport = PatchSelectionBundleExport(
-    bundleUid = bundle.uid,
-    name = bundle.name,
-    displayName = bundle.displayName,
-    source = bundle.asRemoteOrNull?.endpoint,
-    selection = selectionRepository.export(bundle.uid),
-    options = optionsRepository.export(bundle.uid)
-)
+): PatchSelectionBundleExport {
+    val (selection, editedBuilds) = selectionRepository.export(bundle.uid)
+    return PatchSelectionBundleExport(
+        bundleUid = bundle.uid,
+        name = bundle.name,
+        displayName = bundle.displayName,
+        source = bundle.asRemoteOrNull?.endpoint?.bundleEndpointForExport(),
+        selection = selection,
+        options = optionsRepository.export(bundle.uid),
+        editedBuilds = editedBuilds.takeIf { it.isNotEmpty() }
+    )
+}
 
 /** The patch selections and options of every bundle that has any. */
 internal suspend fun patchSelectionBackup(
@@ -2045,25 +2216,32 @@ internal suspend fun patchSelectionBackup(
     selectionRepository: PatchSelectionRepository,
     optionsRepository: PatchOptionsRepository
 ): PatchSelectionExportFile = PatchSelectionExportFile(
-    bundles = patchBundleRepository.sources.first().mapNotNull { bundle ->
-        patchSelectionBundleBackup(bundle, selectionRepository, optionsRepository).takeIf { export ->
-            export.selection.isNotEmpty() || !export.options.isNullOrEmpty()
-        }
-    }
+    bundles = patchBundleRepository.sources.first().map { bundle ->
+        patchSelectionBundleBackup(bundle, selectionRepository, optionsRepository)
+    }.savedSelectionRows()
 )
+
+internal fun List<PatchSelectionBundleExport>.savedSelectionRows(): List<PatchSelectionBundleExport> {
+    fun PatchSelectionBundleExport.hasData() = selection.isNotEmpty() || !options.isNullOrEmpty()
+    // Keep an empty sibling only if hiding it would make another row look unambiguous.
+    val activeSources = filter { it.hasData() }.mapNotNullTo(mutableSetOf()) { it.source }
+    return filter { it.hasData() || it.source in activeSources }
+}
 
 /** Everything "Export everything" writes: bundles, profiles, manager settings and patch selections. */
 internal suspend fun everythingBackup(
+    context: Context,
     preferencesManager: PreferencesManager,
     patchBundleRepository: PatchBundleRepository,
     patchProfileRepository: PatchProfileRepository,
     selectionRepository: PatchSelectionRepository,
-    optionsRepository: PatchOptionsRepository,
-    autoBackup: Map<String, String>?,
-    autoBackupFolder: String?
-): EverythingExportFile = EverythingExportFile(
-    patchBundles = patchBundlesBackup(patchBundleRepository).exportFile,
-    patchProfiles = PatchProfileExportFile(patchProfileRepository.exportProfiles()),
-    managerSettings = managerSettingsBackup(preferencesManager, patchBundleRepository, autoBackup, autoBackupFolder),
-    patchSelection = patchSelectionBackup(patchBundleRepository, selectionRepository, optionsRepository)
-)
+    optionsRepository: PatchOptionsRepository
+): EverythingExportFile {
+    val sources = patchBundleRepository.sourcesForBackup()
+    return EverythingExportFile(
+        patchBundles = patchBundlesBackup(patchBundleRepository, sources).exportFile,
+        patchProfiles = PatchProfileExportFile(patchProfileRepository.exportProfiles(sources)),
+        managerSettings = managerSettingsBackup(context, preferencesManager, patchBundleRepository),
+        patchSelection = patchSelectionBackup(patchBundleRepository, selectionRepository, optionsRepository)
+    )
+}

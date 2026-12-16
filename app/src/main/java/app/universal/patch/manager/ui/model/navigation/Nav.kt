@@ -3,6 +3,7 @@ package app.universal.patch.manager.ui.model.navigation
 import android.os.Parcelable
 import app.universal.patch.manager.network.dto.ReVancedAnnouncement
 import app.universal.patch.manager.ui.model.InstalledAppAction
+import app.universal.patch.manager.ui.model.DownloadPatchScope
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.util.Options
 import app.universal.patch.manager.util.PatchSelection
@@ -168,6 +169,8 @@ data object Patcher : ComplexParameter<Patcher.ViewModelParams> {
         val sourceEntryKey: String? = null,
         val useMount: Boolean = false,
         val deferredRenameSelection: Boolean = false,
+        val pendingMorpheOptionJson: String? = null,
+        val downloadScope: DownloadPatchScope? = null,
     ) : Parcelable
 }
 

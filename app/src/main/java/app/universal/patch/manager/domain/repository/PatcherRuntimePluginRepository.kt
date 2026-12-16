@@ -20,6 +20,7 @@ import app.universal.patch.manager.network.dto.GitHubAsset
 import app.universal.patch.manager.network.dto.GitHubRelease
 import app.universal.patch.manager.network.runtime.LoadedPatcherRuntimePlugin
 import app.universal.patch.manager.network.runtime.PatcherRuntimeKind
+import app.universal.patch.manager.network.runtime.RUNTIME_HOST_PROTOCOL
 import app.universal.patch.manager.network.runtime.PatcherRuntimePluginSourceEntry
 import app.universal.patch.manager.network.runtime.PatcherRuntimePluginSourceState
 import app.universal.patch.manager.network.runtime.PatcherRuntimePluginState
@@ -59,7 +60,7 @@ import app.universal.patch.manager.network.runtime.toRuntimeMainName
 import com.android.apksig.ApkVerifier
 import app.universal.patch.manager.network.runtime.isInternalSupport
 import app.universal.patch.manager.network.runtime.isInternalRuntimePlugin
-import app.universal.patch.manager.network.runtime.withInternalSupportPolicy
+import app.universal.patch.manager.network.runtime.preferredSharedSupportSource
 import app.universal.patch.manager.network.runtime.catalogRuntimePlugins
 import app.universal.patch.manager.network.runtime.runtimeSetupRequired as requiresRuntimeSetup
 import app.universal.patch.manager.network.runtime.validateRuntimePluginPayload
@@ -67,7 +68,8 @@ import ru.solrudev.ackpine.session.Session
 import app.universal.patch.manager.network.runtime.RuntimeCatalog
 import app.universal.patch.manager.network.runtime.RuntimeDownloadProgress
 import app.universal.patch.manager.network.runtime.RuntimeDownloadStage
-import app.universal.patch.manager.network.runtime.RUNTIME_HOST_PROTOCOL
+import app.universal.patch.manager.network.runtime.acceptsHostProtocol
+import app.universal.patch.manager.network.runtime.sharedJvmAbi
 
 class PatcherRuntimePluginRepository(
     private val pm: PM,
@@ -129,7 +131,7 @@ class PatcherRuntimePluginRepository(
                         // A corrupt preferences document must never be treated as an empty source list.
                         val raw = prefs.patcherRuntimePluginSourcesJson.get()
                         val entries = if (raw.isBlank()) emptyList() else
-                            json.decodeFromString<List<PatcherRuntimePluginSourceEntry>>(raw).map { it.withInternalSupportPolicy() }
+                            json.decodeFromString<List<PatcherRuntimePluginSourceEntry>>(raw)
                         PatcherRuntimePluginRegistry.withRetainedFiles { retained ->
                             // A failed replacement may still need recovery files in its former source folder.
                             if (entries.all { entry ->
@@ -676,17 +678,26 @@ class PatcherRuntimePluginRepository(
     private fun validateManagedArchive(entry: PatcherRuntimePluginSourceEntry, pkg: PackageInfo, file: File) {
         val result = ApkVerifier.Builder(file).build().verify()
         require(result.isVerified) { app.getString(R.string.runtime_archive_verification_failed) }
-        if (entry.catalogId == null) return
+        val metadata = pkg.applicationInfo?.metaData
+        val protocol = metadata?.getInt(METADATA_RUNTIME_PROTOCOL, 0) ?: 0
+        if (entry.catalogId == null) {
+            // A custom update replaces the active APK in place. Protocol 0 ReVanced packs
+            // can use assets/main.jar; Shared Support is checked separately in resolvePlugin.
+            val kind = PatcherRuntimeKind.fromId(metadata?.getString(METADATA_RUNTIME_KIND))
+            if (protocol == RUNTIME_HOST_PROTOCOL && kind != null && kind != PatcherRuntimeKind.SHARED_SUPPORT) {
+                validateRuntimePluginPayload(kind, file, processAbis, jvmAbi, customArchive = sourceFile(entry))
+            }
+            return
+        }
         val ownPackage = pm.getPackageInfo(app.packageName, flags = signingPackageInfoFlags)
             ?: error(app.getString(R.string.runtime_manager_signer_unreadable))
         require(archiveSigners(pkg).trusts(archiveSigners(ownPackage).identity)) {
             app.getString(R.string.runtime_archive_official_signer_mismatch)
         }
         require(pkg.packageName == entry.expectedPackageName) { app.getString(R.string.runtime_archive_package_mismatch) }
-        val metadata = pkg.applicationInfo?.metaData
         require(metadata?.getString(METADATA_RUNTIME_KIND) == entry.expectedKind) { app.getString(R.string.runtime_archive_kind_mismatch) }
-        val protocol = metadata?.getInt(METADATA_RUNTIME_PROTOCOL, 0) ?: 0
-        require(protocol == RUNTIME_HOST_PROTOCOL || entry.legacyProtocol && protocol == 0 &&
+        val kind = requireNotNull(PatcherRuntimeKind.fromId(entry.expectedKind))
+        require(kind.acceptsHostProtocol(protocol..protocol, jvmAbi) || entry.legacyProtocol && protocol == 0 &&
             entry.expectedKind in setOf("revanced-v21", "revanced-v22")) { app.getString(R.string.runtime_archive_protocol_mismatch) }
         val code = if (Build.VERSION.SDK_INT >= 28) pkg.longVersionCode else @Suppress("DEPRECATION") pkg.versionCode.toLong()
         require(code == entry.expectedVersionCode) { app.getString(R.string.runtime_archive_version_mismatch) }
@@ -698,13 +709,15 @@ class PatcherRuntimePluginRepository(
             digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         }
         require(hash == entry.expectedSha256) { app.getString(R.string.runtime_archive_checksum_mismatch) }
-        validateRuntimePayload(requireNotNull(PatcherRuntimeKind.fromId(entry.expectedKind)), file)
+        validateRuntimePayload(kind, file)
     }
 
-    private fun validateRuntimePayload(kind: PatcherRuntimeKind, file: File) {
-        val abis = if (android.os.Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS
-        validateRuntimePluginPayload(kind, file, abis.toList())
-    }
+    private val jvmAbi get() = sharedJvmAbi(File(app.applicationInfo.nativeLibraryDir))
+    private val processAbis get() =
+        (if (android.os.Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS).toList()
+
+    private fun validateRuntimePayload(kind: PatcherRuntimeKind, file: File) =
+        validateRuntimePluginPayload(kind, file, processAbis, jvmAbi)
 
     suspend fun importSourcesFromUrl(rawUrl: String): Int = withContext(Dispatchers.IO) {
         sourceMutex.withLock {
@@ -731,7 +744,9 @@ class PatcherRuntimePluginRepository(
     suspend fun removeSource(id: String) = withContext(Dispatchers.IO) {
         sourceMutex.withLock {
             val sources = readSourceEntries()
-            if (sources.any { it.id == id && it.isInternalSupport }) return@withLock
+            if (_sourceStates.value[id]?.isInternalSupport == true ||
+                sources.any { it.id == id && it.isInternalSupport }
+            ) return@withLock
             val entries = sources.filterNot { it.id == id }
             managedSourceDirectory(id).deleteRecursively()
             writeSourceEntries(entries)
@@ -783,7 +798,7 @@ class PatcherRuntimePluginRepository(
     suspend fun setSourceAutoUpdate(id: String, enabled: Boolean) = withContext(Dispatchers.IO) {
         sourceMutex.withLock {
             val entries = readSourceEntries().map { entry ->
-                if (entry.id == id && !entry.isInternalSupport) entry.copy(autoUpdate = enabled) else entry
+                if (entry.id == id) entry.copy(autoUpdate = enabled) else entry
             }
             writeSourceEntries(entries)
             reload()
@@ -793,13 +808,7 @@ class PatcherRuntimePluginRepository(
     suspend fun setSourceLatest(id: String, enabled: Boolean) = withContext(Dispatchers.IO) {
         sourceMutex.withLock {
             val entries = readSourceEntries().map { entry ->
-                if (entry.id == id && !entry.isInternalSupport) {
-                    entry.copy(
-                        latest = enabled
-                    )
-                } else {
-                    entry
-                }
+                if (entry.id == id) entry.copy(latest = enabled) else entry
             }
             writeSourceEntries(entries)
             reload()
@@ -809,7 +818,7 @@ class PatcherRuntimePluginRepository(
     suspend fun setSourcePrerelease(id: String, enabled: Boolean) = withContext(Dispatchers.IO) {
         sourceMutex.withLock {
             val entries = readSourceEntries().map { entry ->
-                if (entry.id == id && !entry.isInternalSupport) entry.copy(prerelease = enabled) else entry
+                if (entry.id == id) entry.copy(prerelease = enabled) else entry
             }
             writeSourceEntries(entries)
             reload()
@@ -861,7 +870,7 @@ class PatcherRuntimePluginRepository(
         runCatching { json.decodeFromString<List<PendingRuntimeUpdate>>(raw) }.getOrDefault(emptyList())
 
     private fun PendingRuntimeUpdate.matches(entry: PatcherRuntimePluginSourceEntry?): Boolean =
-        entry != null && entry.trustedSignatureHex != null && !entry.isInternalSupport &&
+        entry != null && entry.trustedSignatureHex != null &&
             installedVersionKey == entry.versionKey && prerelease == entry.releasePrereleaseFilter
 
     private suspend fun reconcilePendingUpdates(
@@ -871,10 +880,15 @@ class PatcherRuntimePluginRepository(
     ) {
         val sources = entries.associateBy { it.id }
         val previous = decodePendingUpdates(prefs.pendingRuntimeUpdatesJson.get())
-        val pending = previous.filter { it.matches(sources[it.sourceId]) }
-            .associateByTo(linkedMapOf()) { it.sourceId }
+        // Source changes are saved before the runtime state is reloaded.
+        val supportId = entries.firstOrNull { it.catalogId != null && it.isInternalSupport }?.id
+            ?: sourceStates.value.values.preferredSharedSupportSource()?.entry?.id
+        fun PendingRuntimeUpdate.isCurrent() =
+            (!sharedSupport || sourceId == supportId) && matches(sources[sourceId])
+
+        val pending = previous.filter { it.isCurrent() }.associateByTo(linkedMapOf()) { it.sourceId }
         checked.forEach { (id, update) ->
-            if (update != null && update.matches(sources[id])) pending[id] = update
+            if (update?.isCurrent() == true) pending[id] = update
             else pending.remove(id)
         }
         val updates = pending.values.toList()
@@ -904,12 +918,15 @@ class PatcherRuntimePluginRepository(
             reload()
             val checked = linkedMapOf<String, PendingRuntimeUpdate?>()
             val updated = mutableListOf<PendingRuntimeUpdate>()
+            val supportId = sourceStates.value.values.preferredSharedSupportSource()?.entry?.id
             entries.indices.forEach { index ->
                 val entry = entries[index]
-                if (entry.trustedSignatureHex == null) return@forEach
+                val state = sourceStates.value[entry.id]
+                val sharedSupport = state?.isInternalSupport ?: entry.isInternalSupport
+                if (entry.trustedSignatureHex == null || (sharedSupport && entry.id != supportId)) return@forEach
                 try {
-                    val state = sourceStates.value[entry.id]
-                    val name = (state?.name ?: entry.assetSelector.toReadableSourceName()).toRuntimeMainName()
+                    val name = if (sharedSupport) app.getString(R.string.runtime_shared_support_name)
+                    else (state?.name ?: entry.assetSelector.toReadableSourceName()).toRuntimeMainName()
                     val resolved = entry.catalogId?.let { catalogId ->
                         val item = currentCatalog.plugins.firstOrNull { it.id == catalogId }
                             ?: error("Runtime was removed from the catalog")
@@ -941,9 +958,7 @@ class PatcherRuntimePluginRepository(
                     val candidate = PendingRuntimeUpdate(
                         entry.id, entry.versionKey, entry.releasePrereleaseFilter, name,
                         if (version.firstOrNull()?.isDigit() == true) "v$version" else version,
-                        sharedSupport = entry.expectedKind == PatcherRuntimeKind.SHARED_SUPPORT.id ||
-                            (state?.state as? PatcherRuntimePluginSourceState.State.Loaded)
-                                ?.plugin?.kind == PatcherRuntimeKind.SHARED_SUPPORT
+                        sharedSupport = sharedSupport
                     )
                     checked[entry.id] = candidate.takeIf { changed }
                     if (!background || !entry.autoUpdate) return@forEach
@@ -1081,12 +1096,16 @@ class PatcherRuntimePluginRepository(
             "Missing patcher runtime metadata $METADATA_RUNTIME_KIND in ${packageInfo.packageName}"
         )
         val protocol = applicationInfo.metaData?.getInt(METADATA_RUNTIME_PROTOCOL, 0) ?: 0
-        require(protocol == 0 || protocol == RUNTIME_HOST_PROTOCOL) { app.getString(R.string.runtime_archive_protocol_mismatch) }
+        require(protocol == 0 || kind.acceptsHostProtocol(protocol..protocol, jvmAbi)) { app.getString(R.string.runtime_archive_protocol_mismatch) }
         require(protocol != 0 || kind in setOf(PatcherRuntimeKind.REVANCED_V21, PatcherRuntimeKind.REVANCED_V22)) {
             "This runtime needs an update for modular UPM"
         }
         val sourceDir = applicationInfo.sourceDir
             ?: throw IllegalStateException("Missing source path for ${packageInfo.packageName}")
+        val apk = File(sourceDir)
+        // Installed and custom-source packs do not go through catalog payload verification.
+        // Do not mark one ready if it cannot supply this manager's tools or JVM image.
+        if (kind == PatcherRuntimeKind.SHARED_SUPPORT) validateRuntimePayload(kind, apk)
         return LoadedPatcherRuntimePlugin(
             packageName = packageInfo.packageName,
             name = with(pm) { packageInfo.label() },
@@ -1094,7 +1113,7 @@ class PatcherRuntimePluginRepository(
             upstreamVersion = applicationInfo.metaData?.getString("app.universal.patch.manager.patcher.runtime.upstream"),
             kind = kind,
             sourceId = sourceId,
-            apkFile = File(sourceDir)
+            apkFile = apk
         )
     }
 
@@ -1128,7 +1147,7 @@ class PatcherRuntimePluginRepository(
         val raw = prefs.patcherRuntimePluginSourcesJson.get()
         if (raw.isBlank()) return emptyList()
         return runCatching {
-            json.decodeFromString<List<PatcherRuntimePluginSourceEntry>>(raw).map { it.withInternalSupportPolicy() }
+            json.decodeFromString<List<PatcherRuntimePluginSourceEntry>>(raw)
         }.getOrElse {
             Log.e(tag, "Failed to decode patcher runtime source entries", it)
             emptyList()
@@ -1210,13 +1229,14 @@ class PatcherRuntimePluginRepository(
                 }.map { release to it }
             }
             is ImportRequest.Repository -> {
-                val stable = releaseHistoryFor(importRequest.repoUrl, prerelease = false, limit = 100)
-                val prereleases = releaseHistoryFor(importRequest.repoUrl, prerelease = true, limit = 100)
-                selectRuntimePluginAssets(stable + prereleases) { asset ->
-                    if (isSupportedRuntimeAsset(asset)) {
-                        canonicalAssetSelector(normalizeAssetSelector(asset.name))
-                    } else null
+                val selection = RuntimePluginAssetSelection { asset ->
+                    if (isSupportedRuntimeAsset(asset)) canonicalAssetSelector(normalizeAssetSelector(asset.name)) else null
                 }
+                api.findInRepositoryReleases<Unit>(importRequest.repoUrl, prerelease = null, pageSize = 100) { page ->
+                    page.forEach(selection::add)
+                    null // Discovery needs every selector, including those that ship infrequently.
+                }.successOrThrow("patcher runtime releases for ${importRequest.repoUrl}")
+                selection.assets()
             }
         }
         if (selectedAssets.isEmpty()) {
@@ -1322,32 +1342,22 @@ class PatcherRuntimePluginRepository(
     }
 
     private suspend fun releaseForTag(repoUrl: String, releaseTag: String): GitHubRelease =
-        releaseHistoryFor(repoUrl, prerelease = null, limit = 100)
-            .firstOrNull { it.tagName == releaseTag }
+        api.getRepositoryReleaseByTag(repoUrl, releaseTag).successOrThrow("patcher runtime release $releaseTag for $repoUrl")
+            .takeIf { !it.draft && it.tagName == releaseTag }
             ?: throw Exception("Release $releaseTag not found for $repoUrl")
-
-    private suspend fun releaseHistoryFor(
-        repoUrl: String,
-        prerelease: Boolean?,
-        limit: Int
-    ): List<GitHubRelease> =
-        api.getRepositoryReleaseHistory(
-            repoUrl = repoUrl,
-            prerelease = prerelease,
-            limit = limit
-        ).successOrThrow("patcher runtime releases for $repoUrl")
 
     private suspend fun findLatestReleaseFor(
         repoUrl: String,
         prerelease: Boolean?,
         assetSelector: String?
     ): GitHubRelease? =
-        releaseHistoryFor(repoUrl = repoUrl, prerelease = prerelease, limit = 100)
-            .firstOrNull { release ->
-                release.assets
-                    .filter(::isSupportedRuntimeAsset)
-                    .any { assetSelector == null || it.matchesAssetSelector(assetSelector) }
+        api.findInRepositoryReleases(repoUrl, prerelease, 100) { page ->
+            page.firstOrNull { release ->
+                release.assets.any { asset ->
+                    isSupportedRuntimeAsset(asset) && (assetSelector == null || asset.matchesAssetSelector(assetSelector))
+                }
             }
+        }.successOrThrow("patcher runtime releases for $repoUrl")
 
     private suspend fun latestReleaseFor(
         repoUrl: String,
