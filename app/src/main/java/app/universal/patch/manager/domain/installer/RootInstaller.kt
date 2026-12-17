@@ -4,8 +4,13 @@ import android.app.Application
 import android.os.SystemClock
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.domain.installer.root.LibsuRootShellGateway
+import app.universal.patch.manager.domain.installer.root.NAMESPACE_PREFLIGHT_FAILED
 import app.universal.patch.manager.domain.installer.root.RootNoMount
+import app.universal.patch.manager.domain.installer.root.RootPaths
+import app.universal.patch.manager.domain.installer.root.RootShellGateway
+import app.universal.patch.manager.domain.installer.root.mountInfoAwkValue
 import app.universal.patch.manager.domain.installer.root.rootInstallWriteCommand
+import app.universal.patch.manager.domain.installer.root.shellQuote
 import app.universal.patch.manager.util.PLAY_STORE_INSTALLER_PACKAGE
 import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.CompletableDeferred
@@ -34,7 +39,7 @@ class RootInstaller(
     private val boundedShellMutex = Mutex()
     // Code adapted from Morphe, see third-party/NOTICE for more information.
     // https://github.com/MorpheApp/morphe-manager/pull/1271
-    private val noMount by lazy { RootNoMount(LibsuRootShellGateway(this)) }
+    private val appProbe by lazy { RootAppProbe(LibsuRootShellGateway(this)) }
 
     private suspend fun getShell(): Shell {
         Shell.getCachedShell()?.takeIf(Shell::isAlive)?.let { return it }
@@ -169,46 +174,19 @@ class RootInstaller(
     } ?: false
 
     suspend fun isAppInstalled(packageName: String): Boolean = withContext(Dispatchers.IO) {
-        execute(
-            "[ -f ${shellQuote("$revancedPath/$packageName/$packageName.apk")} ] || " +
-                "[ -d ${shellQuote("$modulesPath/$packageName-revanced")} ]"
-        ).isSuccess
+        appProbe.isInstalled(packageName)
     }
 
     suspend fun isNoMountAvailable(): Boolean = withContext(Dispatchers.IO) {
-        hasRootAccess() && noMount.isAvailable()
+        hasRootAccess() && appProbe.noMount.isAvailable()
     }
 
     suspend fun isAppMounted(packageName: String): Boolean = withContext(Dispatchers.IO) {
-        pm.getPackageInfo(packageName)?.applicationInfo?.sourceDir?.let { target ->
-            when (noMount.ruleState(target, "$modulesPath/$packageName-revanced/$packageName.apk")) {
-                RootNoMount.RuleState.OWNED -> return@let true
-                RootNoMount.RuleState.CONFLICT -> return@let false
-                RootNoMount.RuleState.CLEAR -> Unit
-            }
-            val sources = listOf(
-                "$modulesPath/$packageName-revanced/$packageName.apk",
-                "$revancedPath/$packageName/$packageName.apk",
-                "$modulesPath/.$packageName-revanced.urv-rollback/$packageName.apk",
-                "/data/adb/urv/transactions/$packageName/backup/module/$packageName.apk"
-            )
-            val inodeChecks = sources.joinToString(" ") { shellQuote(it) }
-            val rootMatches = sources.joinToString(" || ") { source ->
-                "root == ${awkQuote(source)} || mounted_source == ${awkQuote(source)} || " +
-                    "root == ${awkQuote("$source (deleted)")} || mounted_source == ${awkQuote("$source (deleted)")} || " +
-                    "root == ${awkQuote("$source\\040(deleted)")} || " +
-                    "mounted_source == ${awkQuote("$source\\040(deleted)")}"
-            }
-            execute(
-                "target_inode=\"${'$'}(stat -c '%d:%i' ${shellQuote(target)} 2>/dev/null)\" || exit 1; " +
-                    "for source in $inodeChecks; do [ -f \"${'$'}source\" ] || continue; " +
-                    "[ \"${'$'}(stat -c '%d:%i' \"${'$'}source\" 2>/dev/null)\" = \"${'$'}target_inode\" ] && exit 0; done; " +
-                    "awk -v target=${shellQuote(target)} '${'$'}5 == target { separator=0; " +
-                    "for (i=6; i<=NF; i++) if (${'$'}i == \"-\") { separator=i; break } " +
-                    "root=${'$'}4; mounted_source=(separator ? ${'$'}(separator+2) : \"\"); " +
-                    "if ($rootMatches) found=1 } END { exit !found }' /proc/self/mountinfo"
-            ).isSuccess
-        } ?: false
+        val installed = pm.getPackageInfo(packageName) ?: return@withContext false
+        val target = checkNotNull(installed.applicationInfo?.sourceDir?.takeIf(String::isNotBlank)) {
+            "Could not determine the installed APK path for $packageName"
+        }
+        appProbe.isMounted(packageName, target)
     }
 
     suspend fun isPackageResolvableForMount(packageName: String): Boolean =
@@ -537,27 +515,8 @@ class RootInstaller(
             fileSize.coerceAtLeast(0L) / BYTES_PER_TIMEOUT_SECOND)
             .coerceAtMost(DIRECT_INSTALL_MAX_TIMEOUT_SECONDS)
 
-    // Magisk normally honors FLAG_MOUNT_MASTER, while KernelSU can accept it without
-    // leaving the caller's mount namespace. Avoid an unnecessary nsenter on Magisk and
-    // explicitly enter init's namespace only when the shell is still isolated. The long
-    // mount option is accepted by Android Toybox and the root-manager BusyBox applets.
     // Keep the command in a child shell so a local exit cannot terminate libsu's shell.
-    private fun isolateShellJob(command: String): String = """
-        (
-        current_mount_ns="${'$'}(readlink /proc/self/ns/mnt)" || exit 1
-        init_mount_ns="${'$'}(readlink /proc/1/ns/mnt)" || exit 1
-        if [ "${'$'}current_mount_ns" = "${'$'}init_mount_ns" ]; then
-          /system/bin/sh -c ${shellQuote(command)}
-        else
-          nsenter --mount=/proc/1/ns/mnt -- /system/bin/sh -c ${shellQuote(command)}
-        fi
-        )
-    """.trimIndent()
-
-    private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
-
-    private fun awkQuote(value: String): String = "\"" +
-        value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    private fun isolateShellJob(command: String): String = "(\n${inRootMountNamespace(command)}\n)"
 
     private suspend fun resolveStockApkPathForMount(packageName: String): String? = withContext(Dispatchers.IO) {
         val sourceDir = pm.getPackageInfo(packageName)?.applicationInfo?.sourceDir ?: return@withContext null
@@ -570,7 +529,6 @@ class RootInstaller(
 
     companion object {
         const val modulesPath = "/data/adb/modules"
-        private const val revancedPath = "/data/adb/revanced"
         private const val SHELL_JOB_NOT_EXECUTED = -1
         private const val ROOT_CHECK_INTERVAL_MS = 1_000L
         private const val ROOT_PROBE_TIMEOUT_SECONDS = 15L
@@ -588,3 +546,139 @@ private fun Shell.Result.combinedOutput(): String = (out + err).joinToString("\n
 private fun Shell.Result.render(): String =
     "success=$isSuccess, code=$code, output=${combinedOutput().ifBlank { "n/a" }}"
 private fun Shell.Result.hasRootUid() = isSuccess && out.any { it.contains("uid=0") }
+
+// Magisk normally honors FLAG_MOUNT_MASTER, while KernelSU can accept it without
+// leaving the caller's mount namespace. Avoid an unnecessary nsenter on Magisk and
+// explicitly enter init's namespace only when the shell is still isolated. The long
+// mount option is accepted by Android Toybox and the root-manager BusyBox applets.
+internal fun inRootMountNamespace(command: String): String = """
+    current_mount_ns="${'$'}(readlink /proc/self/ns/mnt)" || exit $NAMESPACE_PREFLIGHT_FAILED
+    init_mount_ns="${'$'}(readlink /proc/1/ns/mnt)" || exit $NAMESPACE_PREFLIGHT_FAILED
+    for ns in "${'$'}current_mount_ns" "${'$'}init_mount_ns"; do
+      ns_id="${'$'}{ns#mnt:\[}"
+      ns_id="${'$'}{ns_id%\]}"
+      case "${'$'}ns_id" in ''|*[!0-9]*) exit $NAMESPACE_PREFLIGHT_FAILED ;; esac
+      [ "${'$'}ns" = "mnt:[${'$'}ns_id]" ] || exit $NAMESPACE_PREFLIGHT_FAILED
+    done
+    if [ "${'$'}current_mount_ns" = "${'$'}init_mount_ns" ]; then
+      /system/bin/sh -c ${shellQuote(command)}
+    else
+      nsenter --mount=/proc/1/ns/mnt -- /system/bin/sh -c ${shellQuote(command)}
+    fi
+""".trimIndent()
+
+internal class RootAppProbe(private val shell: RootShellGateway) {
+    val noMount = RootNoMount(shell)
+
+    suspend fun isInstalled(packageName: String): Boolean {
+        val legacy = shellQuote("${RootPaths.legacyPackage(packageName)}/$packageName.apk")
+        val module = shellQuote(RootPaths.module(packageName))
+        return observe(
+            """
+            if [ -f $legacy ] || [ -d $module ]; then
+              echo yes
+            elif confirmed_absent $module && confirmed_absent $legacy; then
+              echo no
+            else
+              exit 1
+            fi
+            """.trimIndent()
+        )
+    }
+
+    suspend fun isMounted(packageName: String, target: String): Boolean {
+        val payload = RootPaths.moduleApk(packageName)
+        when (noMount.ruleState(target, payload)) {
+            RootNoMount.RuleState.OWNED -> return true
+            RootNoMount.RuleState.CONFLICT -> return false
+            RootNoMount.RuleState.CLEAR -> Unit
+        }
+        val sources = listOf(
+            payload,
+            "${RootPaths.legacyPackage(packageName)}/$packageName.apk",
+            "${RootPaths.rollbackModule(packageName)}/$packageName.apk",
+            "${RootPaths.backup(packageName)}/module/$packageName.apk"
+        )
+        val aliases = sources + sources.map { it.removePrefix("/data") }
+        return observe(
+            $$"""
+            read_inode() {
+              inode="$(stat -c '%d:%i' "$1")" || return 1
+              case "$inode" in
+                *[!0-9:]*|:*|*:|*:*:*) return 1 ;;
+                *:*) return 0 ;;
+                *) return 1 ;;
+              esac
+            }
+            read_inode $${shellQuote(target)} || exit 1
+            target_inode="$inode"
+            for source in $${sources.joinToString(" ", transform = ::shellQuote)}; do
+              if [ -f "$source" ]; then
+                read_inode "$source" || exit 1
+                if [ "$inode" = "$target_inode" ]; then echo yes; exit 0; fi
+              else
+                confirmed_absent "$source" || exit 1
+              fi
+            done
+            awk -v target=$${mountInfoAwkValue(target)} -v sources=$${shellQuote(aliases.joinToString(" "))} '
+              BEGIN { n=split(sources, paths); for (i=1; i<=n; i++) owned[paths[i]]=1 }
+              function matches(path) {
+                sub(/\\040\(deleted\)$/, "", path)
+                return path in owned
+              }
+              {
+                for (i=7; i<=NF && $i!="-"; i++) {}
+                if (i+3!=NF || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+:[0-9]+$/) invalid=1
+                if (seen[$1]++) invalid=1
+                if ($5=="/") root_seen=1
+                if ($5==target) {
+                  parent[$1]=$2
+                  covered[$2]=1
+                  if (matches($4) || matches($(i+2))) payload[$1]=1
+                  layers++
+                }
+              }
+              END {
+                if (!root_seen || invalid) exit 1
+                # A stacked bind covers its parent. Neither row order nor the largest ID identifies the top.
+                for (id in parent) if (!(id in covered)) top=id
+                # Only a single chain can establish which layer is visible.
+                for (id=top; id in parent; id=parent[id]) if (--layers < 0) exit 1
+                if (layers) exit 1
+                print ((top in payload) ? "yes" : "no")
+              }
+            ' /proc/self/mountinfo
+            """.trimIndent()
+        )
+    }
+
+    // The namespace wrapper can also exit 1. Only a completed probe can report a negative.
+    private suspend fun observe(command: String): Boolean {
+        val result = shell.run("$absenceCheck\n$command")
+        check(result.isSuccess && result.stderr.isEmpty()) { "Could not inspect root mount state" }
+        return when (result.stdout.singleOrNull()) {
+            "yes" -> true
+            "no" -> false
+            else -> error("Incomplete root mount observation")
+        }
+    }
+
+    // A failed file test can mean access was denied. List the nearest existing parent
+    // and require find to report that directory itself, but not the missing child.
+    private val absenceCheck = $$"""
+        confirmed_absent() {
+          path="$1"
+          while [ "$path" != /data/adb ]; do
+            dir="${path%/*}"
+            if [ -d "$dir" ]; then
+              [ ! -L "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] || return 1
+              listing="$(find "$dir" -maxdepth 1 \( -path "$dir" -o -path "$path" \) -print)" || return 1
+              [ "$listing" = "$dir" ] && [ ! -e "$path" ] && [ ! -L "$path" ]
+              return
+            fi
+            path="$dir"
+          done
+          return 1
+        }
+    """.trimIndent()
+}

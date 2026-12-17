@@ -37,6 +37,25 @@ for scenario in transient repair deadline disabled removed invalid VERIFIED REPA
     *) [ "$attempts:$ticks" = 1:0 ] ;;
   esac
 done
+# The real launcher forwards the original and pending IDs separately from the retry flag.
+(
+  eval "$(sed -n '/^run_boot_recovery_attempt() {/,/^}/p' app/src/main/assets/root/service.sh | sed 's|/system/bin/sh |child |')"
+  child() {
+    [ "$1:$2:$3" = "$MODDIR/service.sh:--urv-recovery-attempt:600" ]
+    echo "${4:-missing}" >>"$fixture/attempts"
+    echo "${6:-empty}:${7:-empty}" >>"$fixture/transactions"
+    if [ -s "$fixture/first" ]; then
+      echo VERIFIED >"$MODDIR/boot-result"
+    else
+      echo first >"$fixture/first"
+      printf '%s\n' DEFERRED original added >"$MODDIR/boot-result"
+    fi
+  }
+  ticks=0
+  run_boot_recovery
+  [ "$(cat "$fixture/attempts")" = "$(printf '0\n1')" ] || { echo 'Retry flag not forwarded'; exit 1; }
+  [ "$(cat "$fixture/transactions")" = "$(printf 'empty:empty\noriginal:added')" ] || { echo 'Retry transactions not forwarded'; exit 1; }
+)
 # A child readiness loop shares the outer deadline instead of starting a new budget.
 eval "$(sed -n '/^wait_for_package_manager() {/,/^}/p' app/src/main/assets/root/service.sh)"
 ticks=0

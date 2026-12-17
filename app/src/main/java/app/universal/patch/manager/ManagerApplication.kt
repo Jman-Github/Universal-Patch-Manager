@@ -300,8 +300,11 @@ class ManagerApplication : Application() {
                     runCatching { rootInstaller.hasRootAccess() }.getOrDefault(false)
                 ) {
                     val userId = android.os.Process.myUid() / 100_000
-                    runCatching { rootMountCoordinator.recoverIncompleteTransactions(userId) }
-                        .onFailure { Log.e(tag, "Failed to scan incomplete root mount transactions", it) }
+                    runCatching {
+                        // Clearing a journal does not verify a live mount or finish a pending boot stop.
+                        rootMountCoordinator.recoverIncompleteTransactions(userId)
+                            .filterValues { it !is RootMountResult.Success }
+                    }.onFailure { Log.e(tag, "Failed to scan incomplete root mount transactions", it) }
                         .onSuccess(::notifyRootMountResults)
                     runCatching {
                         rootMountCoordinator.reconcileCommittedTransactions(userId)

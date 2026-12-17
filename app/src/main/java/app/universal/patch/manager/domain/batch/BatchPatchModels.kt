@@ -41,6 +41,18 @@ data class BatchBundleRef(
     val patchNames: Set<String>
 )
 
+// The saved path can be reused by a later patch of the same package and version.
+@Serializable
+data class BatchSavedOutput(
+    val entryKey: String,
+    val packageName: String,
+    val version: String,
+    val versionCode: Long?,
+    val createdAt: Long,
+    val sha256: String,
+    val repatchSourcePath: String? = null
+)
+
 data class BatchPatchItem(
     val packageName: String,
     val appName: String,
@@ -78,7 +90,8 @@ data class BatchPatchItem(
     val signatureInjection: SignatureMetadataWorkflowProgress = SignatureMetadataWorkflowProgress(),
     // Identifies this queue item. Planned batches have one item per app, so the package name
     // serves; a manual queue can hold the same app more than once (one per patch bundle).
-    val key: String = packageName
+    val key: String = packageName,
+    val savedOutput: BatchSavedOutput? = null
 ) {
     val patchCount get() = selection.values.sumOf { it.size }
     val hasAvailablePatchedFile get() =
@@ -313,7 +326,8 @@ data class BatchResultItemSnapshot(
     val patcherSessionInfo: PatcherSessionInfo = PatcherSessionInfo(),
     val logLines: List<String> = emptyList(),
     // Results saved before queue items had their own keys fall back to the package name.
-    val key: String? = null
+    val key: String? = null,
+    val savedOutput: BatchSavedOutput? = null
 )
 
 internal fun restoreBatchSelection(

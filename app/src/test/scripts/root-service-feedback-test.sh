@@ -1,7 +1,7 @@
 #!/bin/sh
 # Exercise the boot service's completion feedback without sending real broadcasts.
 set -eu
-for function in wait_for_feedback_user notify_boot_result finish_boot_service; do
+for function in wait_for_feedback_user notify_boot_result finish_boot_service release_package_lock_after_checkpoint; do
   eval "$(sed -n "/^$function() {/,/^}/p" app/src/main/assets/root/service.sh)"
 done
 fixture="$(mktemp -d)"
@@ -85,7 +85,7 @@ finish_boot_service
 [ "$calls" -eq "$((before + 1))" ]
 scenario=unlocked
 boot_lock_held=1
-release_package_lock() { boot_lock_held=0; }
+release_package_lock() { boot_lock_held=0; released=$boot_status; }
 exit_trap="$(sed -n '/^trap .*boot_lock_held.*finish_boot_service.*EXIT$/p' app/src/main/assets/root/service.sh)"
 [ -n "$exit_trap" ]
 exit_command="${exit_trap#trap \'}"
@@ -93,4 +93,13 @@ exit_command="${exit_command%\' EXIT}"
 eval "$exit_command"
 [ "$boot_lock_held" = 0 ]
 [ "$calls" -eq "$((before + 2))" ]
+# A partial acquisition still owns the lock. A busy lock never did.
+boot_status=WAITING_FOR_LOCK
+boot_lock_held=1
+eval "$exit_command"
+[ "$boot_lock_held:$boot_status" = 0:DEFERRED ]
+released=''
+boot_status=WAITING_FOR_LOCK
+eval "$exit_command"
+[ -z "$released" ] && [ "$boot_status" = DEFERRED ] || exit 1
 echo "Root boot feedback tests passed"

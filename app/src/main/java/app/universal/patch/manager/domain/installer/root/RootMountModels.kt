@@ -188,7 +188,8 @@ data class RootCommittedState(
     val status: String = "MOUNTED",
     val committedAtEpochMs: Long,
     val preferNoMount: Boolean = true,
-    val stockSplits: Map<String, String> = emptyMap()
+    val stockSplits: Map<String, String> = emptyMap(),
+    val pendingStopBootId: String? = null
 )
 
 data class RootCommandResult(

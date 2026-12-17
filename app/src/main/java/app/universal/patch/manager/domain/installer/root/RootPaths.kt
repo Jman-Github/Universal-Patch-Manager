@@ -3,6 +3,11 @@ package app.universal.patch.manager.domain.installer.root
 internal fun shellQuote(value: String): String =
     "'" + value.replace("'", "'\\''") + "'"
 
+// Match the kernel's escaped fields. awk consumes one backslash in each -v assignment.
+internal fun mountInfoAwkValue(path: String) = shellQuote(
+    path.replace("\\", "\\\\134").replace(" ", "\\\\040").replace("\t", "\\\\011").replace("\n", "\\\\012")
+)
+
 internal object RootPaths {
     const val ROOT = "/data/adb/urv"
     const val MODULES = "/data/adb/modules"

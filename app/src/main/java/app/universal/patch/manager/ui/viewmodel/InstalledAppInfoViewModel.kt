@@ -26,6 +26,7 @@ import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import app.universal.patch.manager.data.room.apps.installed.InstalledApp
+import app.universal.patch.manager.data.room.profile.PatchProfilePayload
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.installer.InstallCancelledException
 import app.universal.patch.manager.domain.installer.InstallResult as PackageInstallResult
@@ -36,10 +37,12 @@ import app.universal.patch.manager.domain.installer.SessionInstaller
 import app.universal.patch.manager.domain.installer.ShizukuInstaller
 import app.universal.patch.manager.domain.installer.usesPersistedPlayStoreMountMode
 import app.universal.patch.manager.domain.installer.root.RootMountOperation
+import app.universal.patch.manager.domain.installer.root.RootMountPhase
 import app.universal.patch.manager.domain.installer.root.RootMountRequest
 import app.universal.patch.manager.domain.installer.root.RootMountResult
 import app.universal.patch.manager.domain.installer.root.RootMountSuspension
 import app.universal.patch.manager.domain.installer.root.RootMountTransactionCoordinator
+import app.universal.patch.manager.domain.installer.root.RootRecoveryState
 import app.universal.patch.manager.domain.installer.root.installAsPlayStoreWithMountRollback
 import app.universal.patch.manager.domain.installer.root.launchExternalInstallerWithMountFinalization
 import app.universal.patch.manager.domain.installer.root.reinstallMountedStockAsPlayStore
@@ -55,6 +58,7 @@ import app.universal.patch.manager.domain.repository.remapAndExtractSelection
 import app.universal.patch.manager.domain.repository.remapLocalBundles
 import app.universal.patch.manager.domain.repository.toPayload
 import app.universal.patch.manager.domain.repository.toSignatureMap
+import app.universal.patch.manager.domain.repository.withSavedAppMutation
 import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
 import app.universal.patch.manager.domain.batch.batchOriginalPackageName
 import app.universal.patch.manager.domain.batch.hasBatchShortcutTarget
@@ -67,6 +71,7 @@ import app.universal.patch.manager.util.isSavedAppEntryForPackage
 import app.universal.patch.manager.util.savedAppBasePackage
 import app.universal.patch.manager.util.savedApkAbiLabel
 import app.universal.patch.manager.util.savedAppLauncherShortcutCapacity
+import app.universal.patch.manager.util.sha256OrNull
 import app.universal.patch.manager.util.supportsRootMount
 import app.universal.patch.manager.util.simpleMessage
 import app.universal.patch.manager.util.tag
@@ -87,6 +92,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -94,6 +100,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.withLock
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
 import java.io.File
 import java.io.IOException
@@ -112,9 +120,126 @@ import ru.solrudev.ackpine.uninstaller.PackageUninstaller
 import ru.solrudev.ackpine.uninstaller.UninstallFailure
 import ru.solrudev.ackpine.uninstaller.createSession
 
-class InstalledAppInfoViewModel(
-    packageName: String
-) : ViewModel(), KoinComponent {
+internal suspend fun savedMountActivated(
+    execute: suspend ((RootMountPhase) -> Unit) -> RootMountResult,
+    probe: suspend () -> Boolean,
+    onCommittedCancellation: suspend () -> Unit = {}
+): Boolean {
+    // Corrupt-state cleanup can succeed without mounting. Only a verified mount reaches COMPLETED.
+    var completed = false
+    try {
+        execute { completed = it == RootMountPhase.COMPLETED }.requireSuccess()
+        currentCoroutineContext().ensureActive()
+    } catch (cancelled: CancellationException) {
+        // The IO dispatcher can discard the successful result after the durable commit.
+        if (completed) publishSavedMount(cancelled, onCommittedCancellation)
+        throw cancelled
+    }
+    return completed || probe()
+}
+
+internal suspend fun publishSavedMount(
+    interruptedBy: Exception? = null,
+    persist: suspend () -> Unit
+) {
+    // The selected build is already active. Keep both package locks until its files and rows agree.
+    try {
+        withContext(NonCancellable) { persist() }
+    } catch (error: Exception) {
+        if (interruptedBy == null) throw error
+        interruptedBy.addSuppressed(error)
+    }
+    if (interruptedBy == null) currentCoroutineContext().ensureActive()
+}
+
+internal fun RootMountResult.reportMountRecovery(update: (Boolean) -> Unit): RootMountResult = apply {
+    // A rollback can verify the visible build even though the requested operation failed.
+    when (this) {
+        is RootMountResult.RecoveredToPreviousMount -> update(true)
+        is RootMountResult.RecoveredToStock -> update(false)
+        is RootMountResult.Failure -> when (recoveryState) {
+            RootRecoveryState.PREVIOUS_MOUNT -> update(true)
+            RootRecoveryState.STOCK -> update(false)
+            RootRecoveryState.NONE -> Unit
+        }
+        else -> Unit
+    }
+}
+
+internal suspend fun withSavedMountRefreshOnFailure(
+    probe: suspend () -> Boolean,
+    update: (Boolean) -> Unit,
+    onRestored: suspend () -> Unit = {},
+    reinstall: suspend () -> Exception?
+): Exception? = try {
+    reinstall()
+} catch (failure: Exception) {
+    // Attribution can leave stock visible even when cancellation interrupted the reinstall.
+    val mounted = try {
+        withContext(NonCancellable) { probe() }
+    } catch (cancelled: CancellationException) {
+        if (failure is CancellationException) throw failure
+        cancelled.addSuppressed(failure)
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+    mounted?.let(update)
+    if (mounted == true) publishSavedMount(failure, onRestored)
+    throw failure
+}
+
+// Sorting and a confirmed version-code backfill do not replace the selected build.
+internal fun InstalledApp.matchesActionRow(row: InstalledApp?, resolvedVersionCode: Long?): Boolean {
+    if (row == null) return false
+    val selected = copy(sortOrder = row.sortOrder)
+    return row == selected || (versionCode == null && row == selected.copy(versionCode = resolvedVersionCode))
+}
+
+internal fun InstalledApp.remappedActionRow(
+    current: InstalledApp?,
+    payload: PatchProfilePayload,
+    resolvedVersionCode: Long?
+): InstalledApp? = current?.takeIf { matchesActionRow(it, resolvedVersionCode) }
+    ?.copy(selectionPayload = payload)
+
+internal suspend fun InstalledApp.persistSelectionRemap(
+    repository: InstalledAppRepository,
+    selection: PatchSelection,
+    payload: PatchProfilePayload,
+    resolvedVersionCode: Long?
+): InstalledApp? = withSavedAppMutation(currentPackageName) {
+    val current = repository.get(currentPackageName)
+    val updated = remappedActionRow(current, payload, resolvedVersionCode)
+        ?: return@withSavedAppMutation null
+    repository.addOrUpdate(
+        updated.currentPackageName,
+        updated.originalPackageName,
+        updated.version,
+        updated.installType,
+        selection,
+        payload,
+        customInstallerPackageName = updated.customInstallerPackageName
+    )
+    updated
+}
+
+// Room deletes by package key. A replacement can commit before the list or details refresh.
+internal suspend fun InstalledApp.isCurrentForDelete(
+    lookup: suspend (String) -> InstalledApp?,
+    resolvedVersionCode: () -> Long?
+): Boolean {
+    val current = lookup(currentPackageName)
+    return matchesActionRow(current, resolvedVersionCode())
+}
+
+class InstalledAppInfoViewModel(request: Request) : ViewModel(), KoinComponent {
+    data class Request(
+        val packageName: String,
+        val quickAction: Boolean = false,
+        val dashboardMounts: DashboardMountIndicators? = null
+    )
+
     enum class MountOperation { UNMOUNTING, MOUNTING, REPAIRING }
 
     private val context: Application by inject()
@@ -150,8 +275,18 @@ class InstalledAppInfoViewModel(
     private var uninstallProgressToast: Toast? = null
     private var deferInstallProgressToasts = false
     private var deferUninstallProgressToasts = false
-    private var pendingInstallToken: InstallerManager.Token? = null
-    private var pendingSignatureMismatchPackage: String? = null
+    private var pendingSignatureMismatch: SignatureMismatchInstall? = null
+
+    internal class SignatureMismatchInstall(
+        val app: InstalledApp,
+        val packageName: String,
+        val token: InstallerManager.Token?,
+        private val sha256: String
+    ) {
+        fun matches(cached: InstalledApp?, stored: InstalledApp?, code: Long?, digest: String?): Boolean =
+            digest == sha256 && app.matchesActionRow(cached, code) && app.matchesActionRow(stored, code)
+    }
+
     var isInstalling by mutableStateOf(false)
         private set
     var isDeletingSavedRootApp by mutableStateOf(false)
@@ -170,8 +305,51 @@ class InstalledAppInfoViewModel(
     var customInstallerLabel: String? by mutableStateOf(null)
         private set
     var appliedPatches: PatchSelection? by mutableStateOf(null)
-    var isMounted by mutableStateOf(false)
-        private set
+    private var onSavedMountPersisted: ((String) -> Boolean)? = null
+    private val dashboardMounts = request.dashboardMounts
+    internal var quickMounts: DashboardMountIndicators? = null
+    private val mountObservations get() = dashboardMounts ?: quickMounts
+    private var confirmedMountPackage: String? = request.packageName
+    private var mountIndicator by mutableStateOf(false)
+    var isMounted: Boolean
+        get() = mountIndicator
+        private set(value) = recordMountState(value)
+
+    private fun recordMountState(value: Boolean, verifiedPackage: String? = null) {
+        mountIndicator = value
+        val app = installedApp ?: return
+        if (verifiedPackage == null) {
+            quickMounts?.recordQuickState(app, value, confirmedMountPackage)
+            return
+        }
+        val indicators = mountObservations
+        val publish = indicators?.detailsResult(app, verifiedPackage, value)
+        if (app.installType != InstallType.MOUNT) {
+            // A fallback copy after a missing row is not confirmation of a conversion.
+            confirmedMountPackage = null
+            onSavedMountPersisted = publish?.let { confirm ->
+                { target ->
+                    if (target == verifiedPackage) confirmedMountPackage = target
+                    // A quick action can finish after its dashboard has been disposed.
+                    if (mountObservations === indicators) confirm(target) else mountIndicator
+                }
+            }
+        }
+    }
+
+    private fun recordMountProbe(pkg: String, mounted: Boolean, order: Long?) {
+        val app = installedApp
+        val indicators = mountObservations
+        mountIndicator = if (indicators != null && order != null && app?.installType == InstallType.MOUNT &&
+            app.currentPackageName == pkg && app.supportsRootMount(pkg) &&
+            confirmedMountPackage == pkg
+        ) {
+            indicators.record(pkg, mounted, order)
+        } else {
+            mounted
+        }
+    }
+
     var isPlayStoreInstallerSource by mutableStateOf(false)
         private set
     var isInstalledOnDevice by mutableStateOf(false)
@@ -210,13 +388,21 @@ class InstalledAppInfoViewModel(
 
     init {
         viewModelScope.launch {
-            val app = installedAppRepository.get(packageName)
+            val app = installedAppRepository.get(request.packageName)
             installedApp = app
             try {
                 if (app != null) {
-                    isMounted = rootInstaller.isAppMounted(resolveDevicePackageName(app))
+                    // refreshAppState already reads the mount indicator without requiring a working CLI.
                     refreshAppState(app)
-                    appliedPatches = resolveAppliedSelection(app)
+                    var loaded = app
+                    // The dashboard keys its open prompt to the selected row. Resolve patches
+                    // without changing that row while a quick action is waiting for confirmation.
+                    val selection = if (request.quickAction) resolveAppliedSelection(app)
+                    else resolveAppliedSelection(app) { loaded = it }
+                    if (installedApp == app) {
+                        installedApp = loaded
+                        appliedPatches = selection
+                    }
                 }
             } finally {
                 hasLoadedAppInfo = true
@@ -244,9 +430,7 @@ class InstalledAppInfoViewModel(
         finalizePendingExternalMount(installed = false)
         pendingExternalInstall?.let(installerManager::cleanup)
         pendingExternalInstall = null
-        pendingInstallToken = null
-        pendingSignatureMismatchPackage = null
-        signatureMismatchPackage = null
+        dismissSignatureMismatchPrompt()
         externalInstallTimeoutJob?.cancel()
         internalInstallTimeoutJob?.cancel()
         externalInstallBaseline = null
@@ -283,7 +467,12 @@ class InstalledAppInfoViewModel(
         mountWarning = null
     }
 
-    private suspend fun resolveAppliedSelection(app: InstalledApp) = withContext(Dispatchers.IO) {
+    // Only the details screen writes a remap back. Identity checks during an install already
+    // hold the package lock and must not change the row they are comparing.
+    private suspend fun resolveAppliedSelection(
+        app: InstalledApp,
+        onRemapped: ((InstalledApp) -> Unit)? = null
+    ) = withContext(Dispatchers.IO) {
         val storedSelection = installedAppRepository.getAppliedPatches(app.currentPackageName)
         val payload = app.selectionPayload ?: return@withContext storedSelection
         val sources = patchBundleRepository.sources.first()
@@ -297,17 +486,15 @@ class InstalledAppInfoViewModel(
             sources = sources
         )
         val persistableSelection = mergedSelection.filterKeys { it in sourceIds }
-        if (persistableSelection.isNotEmpty() &&
+        if (onRemapped != null && persistableSelection.isNotEmpty() &&
             (persistableSelection != storedSelection || remappedPayload != payload)
         ) {
-            installedAppRepository.addOrUpdate(
-                app.currentPackageName,
-                app.originalPackageName,
-                app.version,
-                app.installType,
+            app.persistSelectionRemap(
+                installedAppRepository,
                 persistableSelection,
-                remappedPayload
-            )
+                remappedPayload,
+                displayedVersionCode
+            )?.let(onRemapped)
         }
         mergedSelection
     }
@@ -404,31 +591,29 @@ class InstalledAppInfoViewModel(
             patchSelection = selection,
             useMount = app.useMount
         )
-        val matchingSavedEntries = installedAppRepository
-            .getByInstallType(InstallType.SAVED)
-            .filter { savedEntry ->
+        val keepSavedHistory = prefs.enableSavedApps.get() && prefs.disableSavedAppOverwrite.get()
+        val matchingSavedEntries = if (keepSavedHistory) {
+            emptyList()
+        } else {
+            installedAppRepository.getByInstallType(InstallType.SAVED).filter { savedEntry ->
                 savedEntry.currentPackageName != targetPackage &&
                     isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) &&
                     savedVariantIdentity(savedEntry) == newVariantIdentity &&
                     installedAppRepository.savedApkMatchesPackage(savedEntry, targetPackage)
             }
-
-        val pendingHistoricalEntry = if (sourceInstallType == InstallType.SAVED) {
-            prepareReplacedInstalledVariant(
-                targetPackage = targetPackage,
-                newVariantIdentity = newVariantIdentity
-            )
-        } else {
-            null
         }
 
+        // Archived payloads can refer to unavailable bundles. Keep them in the profile
+        // and variant identity, but only persist AppliedPatch rows for local bundle IDs.
+        val availableIds = patchBundleRepository.sources.first().map { it.uid }.toSet()
+        val persistableSelection = selection.filterKeys { it in availableIds }
         val persistReplacement: suspend () -> Unit = {
             installedAppRepository.addOrUpdate(
                 currentPackageName = targetPackage,
                 originalPackageName = app.originalPackageName,
                 version = resolvedVersion,
                 installType = installType,
-                patchSelection = selection,
+                patchSelection = persistableSelection,
                 selectionPayload = selectionPayload,
                 useMount = app.useMount,
                 updateUseMount = true,
@@ -439,8 +624,28 @@ class InstalledAppInfoViewModel(
                 updateVersionCode = true
             )
         }
-        if (pendingHistoricalEntry != null) {
-            pendingHistoricalEntry.commitWith(targetPackage, persistReplacement)
+        if (sourceInstallType == InstallType.SAVED) {
+            withContext(Dispatchers.IO) {
+                val source = filesystem.getPatchedAppFile(sourceEntryKey, app.version)
+                val target = filesystem.getPatchedAppFile(targetPackage, resolvedVersion)
+                // Matching patch settings do not imply identical APKs or Repatch inputs.
+                val history = if (keepSavedHistory && sourceEntryKey == targetPackage) {
+                    null
+                } else {
+                    prepareReplacedInstalledVariant(targetPackage, newVariantIdentity, keepSavedHistory)
+                }
+                try {
+                    installedAppRepository.patchedAppFilesMutex.withLock {
+                        PendingPatchedAppReplacement.persistSavedInstall(source, target) {
+                            if (history != null) history.commitWith(targetPackage, persistReplacement)
+                            else persistReplacement()
+                        }
+                    }
+                } finally {
+                    history?.discard()
+                }
+                if (history == null) installedAppRepository.pruneRepatchInputs()
+            }
         } else {
             persistReplacement()
             installedAppRepository.pruneRepatchInputs()
@@ -487,9 +692,9 @@ class InstalledAppInfoViewModel(
                 sourceEntryKey,
                 savedEntryCleanupTarget
             )
-            installedAppRepository.delete(app)
+            installedAppRepository.deleteMigratedSavedEntry(app)
         }
-        if (installType != InstallType.SAVED) {
+        if (installType != InstallType.SAVED && !keepSavedHistory) {
             collapseMatchingSavedEntriesForInstalledVariant(
                 packageName = targetPackage,
                 installedPackageName = targetPackage,
@@ -503,59 +708,44 @@ class InstalledAppInfoViewModel(
             Log.w(tag, "Failed to prune retained original APKs", error)
         }
 
-        val updatedApp = installedAppRepository.get(targetPackage) ?: app.copy(
+        val persistedApp = installedAppRepository.get(targetPackage)
+        val updatedApp = persistedApp ?: app.copy(
             currentPackageName = targetPackage,
             version = resolvedVersion,
             installType = installType
         )
         installedApp = updatedApp
+        if (sourceInstallType != InstallType.MOUNT && installType == InstallType.MOUNT &&
+            persistedApp?.installType == InstallType.MOUNT && persistedApp.currentPackageName == targetPackage &&
+            persistedApp.supportsRootMount(targetPackage) && isMounted
+        ) {
+            // The picker can also convert a regular install. Publish once the mount row exists.
+            onSavedMountPersisted?.invoke(targetPackage)?.let { mountIndicator = it }
+        }
+        onSavedMountPersisted = null
         refreshAppState(updatedApp)
     }
 
     private suspend fun prepareReplacedInstalledVariant(
         targetPackage: String,
-        newVariantIdentity: String
+        newVariantIdentity: String,
+        keepSavedHistory: Boolean
     ): PendingHistoricalSavedEntry? {
-        val savedEntriesForPackage = installedAppRepository.getByInstallType(InstallType.SAVED).filter { savedApp ->
-            isSavedAppEntryForPackage(savedApp.currentPackageName, targetPackage)
-        }
-        val savedEntryIdentities = mutableMapOf<String, String>()
-        savedEntriesForPackage.forEach { savedApp ->
-            savedEntryIdentities[savedApp.currentPackageName] = savedVariantIdentity(savedApp)
-        }
-
         val existingTargetEntry = installedAppRepository.get(targetPackage) ?: return null
-        val existingInstalledEntry = existingTargetEntry.takeIf { it.installType != InstallType.SAVED }
-        val existingInstalledIdentity = existingInstalledEntry?.let { savedVariantIdentity(it) }
-        if (
-            existingInstalledEntry != null &&
-            existingInstalledIdentity != null &&
-            existingInstalledIdentity != newVariantIdentity &&
-            existingInstalledIdentity !in savedEntryIdentities.values
-        ) {
-            return installedAppRepository.prepareHistoricalSavedEntry(
-                sourceApp = existingInstalledEntry,
-                targetPackageName = buildSavedAppEntryKey(targetPackage, existingInstalledIdentity)
-            )
+        val existingIdentity = savedVariantIdentity(existingTargetEntry)
+        if (!keepSavedHistory) {
+            if (existingIdentity == newVariantIdentity) return null
+            val alreadySaved = installedAppRepository.getByInstallType(InstallType.SAVED).any { saved ->
+                saved.currentPackageName != targetPackage &&
+                    isSavedAppEntryForPackage(saved.currentPackageName, targetPackage) &&
+                    savedVariantIdentity(saved) == existingIdentity
+            }
+            if (alreadySaved) return null
         }
-
-        val existingSavedEntryAtBaseKey = existingTargetEntry.takeIf { it.installType == InstallType.SAVED }
-        val existingSavedEntryIdentity = existingSavedEntryAtBaseKey?.let { savedVariantIdentity(it) }
-        return if (
-            existingSavedEntryAtBaseKey != null &&
-            existingSavedEntryIdentity != null &&
-            existingSavedEntryIdentity != newVariantIdentity &&
-            existingSavedEntryIdentity !in savedEntryIdentities
-                .filterKeys { it != existingSavedEntryAtBaseKey.currentPackageName }
-                .values
-        ) {
-            installedAppRepository.prepareHistoricalSavedEntry(
-                sourceApp = existingSavedEntryAtBaseKey,
-                targetPackageName = buildSavedAppEntryKey(targetPackage, existingSavedEntryIdentity)
-            )
-        } else {
-            null
-        }
+        return installedAppRepository.prepareHistoricalSavedEntry(
+            sourceApp = existingTargetEntry,
+            targetPackageName = buildSavedAppEntryKey(targetPackage, existingIdentity)
+        )
     }
 
     private suspend fun savedVariantIdentity(app: InstalledApp): String =
@@ -587,12 +777,38 @@ class InstalledAppInfoViewModel(
                     savedEntry.currentPackageName,
                     cleanupTargetPackageName
                 )
-                installedAppRepository.delete(savedEntry)
-                filesystem.getPatchedAppFile(
-                    savedEntry.currentPackageName,
-                    savedEntry.version
-                ).takeIf { it.exists() }?.delete()
+                installedAppRepository.deleteMigratedSavedEntry(savedEntry)
             }
+    }
+
+    private suspend fun tryPersistInstallMetadata(
+        installType: InstallType,
+        versionName: String? = null,
+        packageNameOverride: String? = null,
+        customInstallerPackageName: String? = null
+    ): Boolean = try {
+        val app = checkNotNull(installedApp)
+        if (installType == InstallType.MOUNT) {
+            publishSavedMount {
+                persistInstallMetadata(installType, versionName, packageNameOverride, customInstallerPackageName)
+            }
+        } else {
+            val target = packageNameOverride ?: resolveDevicePackageName(app)
+            withSavedAppMutation(app.currentPackageName, target) {
+                check(isCurrentSavedEntry(app)) { context.getString(R.string.saved_app_install_missing) }
+                persistInstallMetadata(installType, versionName, target, customInstallerPackageName)
+            }
+        }
+        true
+    } catch (cancelled: CancellationException) {
+        stopInstallProgressToasts()
+        throw cancelled
+    } catch (error: Exception) {
+        Log.e(tag, "Failed to save metadata after installing the saved app", error)
+        val detail = error.simpleMessage()?.takeIf(String::isNotBlank)
+            ?: context.getString(R.string.patched_app_save_failed_toast)
+        markInstallFailure(context.getString(R.string.batch_patch_metadata_save_failed, detail))
+        false
     }
 
     private fun markInstallFailure(message: String) {
@@ -611,16 +827,37 @@ class InstalledAppInfoViewModel(
         isInstalling = false
     }
 
-    private fun showSignatureMismatchPrompt(packageName: String) {
+    private fun showSignatureMismatchPrompt(selection: SignatureMismatchInstall?) {
         stopInstallProgressToasts()
         installResult = null
         isInstalling = false
-        installerManager.retainedPackageHint(packageName)?.let { hint ->
+        if (selection == null) {
+            markInstallFailure(context.getString(R.string.saved_app_install_missing))
+            return
+        }
+        installerManager.retainedPackageHint(selection.packageName)?.let { hint ->
             markInstallFailure(hint)
             return
         }
-        pendingSignatureMismatchPackage = packageName
-        signatureMismatchPackage = packageName
+        pendingSignatureMismatch = selection
+        signatureMismatchPackage = selection.packageName
+    }
+
+    private suspend fun SignatureMismatchInstall.isCurrentLocked(): Boolean {
+        val digest = withContext(Dispatchers.IO) { savedApkFile(app)?.sha256OrNull() }
+        val current = installedAppRepository.get(app.currentPackageName)
+        return matches(installedApp, current, displayedVersionCode, digest)
+    }
+
+    private suspend fun SignatureMismatchInstall.requireCurrent(plan: InstallerManager.InstallPlan? = null) {
+        try {
+            check(withSavedAppMutation(app.currentPackageName, packageName) { isCurrentLocked() }) {
+                context.getString(R.string.saved_app_install_missing)
+            }
+        } catch (error: Exception) {
+            if (plan is InstallerManager.InstallPlan.External) installerManager.cleanup(plan)
+            throw error
+        }
     }
 
     private fun startInstallProgressToasts(mounting: Boolean = false) {
@@ -708,9 +945,14 @@ class InstalledAppInfoViewModel(
         launchedActivity?.complete(result)
     }
 
-    fun installSavedApp(token: InstallerManager.Token? = null) = viewModelScope.launch {
-        if (isInstalling || installPreparationJob != null) return@launch
-        val app = installedApp ?: return@launch
+    fun installSavedApp(token: InstallerManager.Token? = null) = startSavedInstall(token, null)
+
+    private fun startSavedInstall(
+        token: InstallerManager.Token?,
+        retry: SignatureMismatchInstall?
+    ) = viewModelScope.launch {
+        if (isInstalling || installPreparationJob != null || pendingSignatureMismatch != null) return@launch
+        val app = retry?.app ?: installedApp ?: return@launch
 
         val apk = savedApkFile(app)
         if (apk == null) {
@@ -721,9 +963,8 @@ class InstalledAppInfoViewModel(
         val targetPackage: String
         val sourceLabel: String?
         installPreparationJob = currentCoroutineContext()[Job]
+        val selection: SignatureMismatchInstall?
         val (plan, signatureMismatch) = try {
-            pendingInstallToken = token
-
             finalizePendingExternalMount(installed = false)
             awaitPendingExternalMountFinalization()
             pendingExternalInstall?.let(installerManager::cleanup)
@@ -737,6 +978,10 @@ class InstalledAppInfoViewModel(
             }
             targetPackage = resolvedPackage
             sourceLabel = resolvedLabel
+            if (retry != null) {
+                check(targetPackage == retry.packageName) { context.getString(R.string.saved_app_install_missing) }
+                retry.requireCurrent()
+            }
             val allowMount = app.supportsRootMount(targetPackage)
             val resolvedPlan = if (token != null) {
                 installerManager.resolvePlanForToken(
@@ -759,9 +1004,19 @@ class InstalledAppInfoViewModel(
                     allowMount = allowMount
                 )
             }
+            // A session conflict can arrive after AutoPatch has replaced the same file.
+            selection = retry ?: if (resolvedPlan is InstallerManager.InstallPlan.Internal ||
+                (resolvedPlan !is InstallerManager.InstallPlan.Mount && isInstalledOnDevice)
+            ) {
+                installerManager.inspectPreparedPlan(resolvedPlan) {
+                    if (installerManager.apkSignatureChecksEnabled) apk.sha256OrNull() else null
+                }?.let { SignatureMismatchInstall(app, targetPackage, token, it) }
+            } else null
             val signatureMismatch = resolvedPlan !is InstallerManager.InstallPlan.Mount &&
                 isInstalledOnDevice &&
                 installerManager.inspectPreparedPlan(resolvedPlan) { hasSignatureMismatch(targetPackage, apk) }
+            // Plan preparation can suspend or stage a copy. Discard a stale retry before dispatch.
+            retry?.requireCurrent(resolvedPlan)
             resolvedPlan to signatureMismatch
         } catch (cancelled: CancellationException) {
             isInstalling = false
@@ -774,7 +1029,7 @@ class InstalledAppInfoViewModel(
         }
         if (signatureMismatch) {
             if (plan is InstallerManager.InstallPlan.External) installerManager.cleanup(plan)
-            showSignatureMismatchPrompt(targetPackage)
+            showSignatureMismatchPrompt(selection)
             return@launch
         }
         deferInstallProgressToasts = plan is InstallerManager.InstallPlan.Internal
@@ -806,7 +1061,7 @@ class InstalledAppInfoViewModel(
                 }
                 when (result) {
                     PackageInstallResult.Success -> {
-                        persistInstallMetadata(InstallType.DEFAULT, app.version)
+                        if (!tryPersistInstallMetadata(InstallType.DEFAULT, app.version)) return@launch
                         isMounted = false
                         markInstallSuccess(context.getString(R.string.saved_app_install_success))
                     }
@@ -815,7 +1070,7 @@ class InstalledAppInfoViewModel(
                         if (installerManager.apkSignatureChecksEnabled &&
                             installerManager.isSignatureMismatch(result.message)
                         ) {
-                            showSignatureMismatchPrompt(targetPackage)
+                            showSignatureMismatchPrompt(selection)
                         } else {
                             val hint = installerManager.formatFailureHint(
                                 PackageInstaller.STATUS_FAILURE_CONFLICT,
@@ -843,72 +1098,87 @@ class InstalledAppInfoViewModel(
 
             is InstallerManager.InstallPlan.Mount -> {
                 try {
-                    if (!isInstalledOnDevice) {
-                        stopInstallProgressToasts()
-                        mountVersionMismatchMessage = context.getString(R.string.install_app_fail_missing_stock)
-                        return@launch
-                    }
-                    val packageInfo = pm.getPackageInfo(apk)
-                        ?: throw Exception("Failed to load application info")
-                    if (SplitApkPreparer.isSplitArchive(apk) || packageInfo.splitNames?.isNotEmpty() == true) {
-                        mountVersionMismatchMessage = context.getString(R.string.mount_split_not_supported)
-                        return@launch
-                    }
-                    val versionName = packageInfo.versionName ?: ""
-                    val label = pm.getArchiveLabel(apk, packageInfo)
-                        ?: appLabel
-                        ?: packageInfo.packageName
-
-                    rootMountCoordinator.execute(
-                        RootMountRequest(
-                            packageName = packageInfo.packageName,
-                            userId = android.os.Process.myUid() / 100_000,
-                            operation = RootMountOperation.SWITCH_PATCHED_BUILD,
-                            patchedApk = apk,
-                            stockApks = stockApksForRootSwitch(packageInfo.packageName),
-                            expectedVersionName = versionName,
-                            expectedVersionCode = pm.getVersionCode(packageInfo),
-                            label = label
-                        )
-                    ).requireSuccess()
-                    val sourceAttributionError = if (plan.installAsPlayStore) {
-                        reinstallMountedStockAsPlayStore(
-                            context = context,
-                            rootInstaller = rootInstaller,
-                            rootMountCoordinator = rootMountCoordinator,
-                            packageName = packageInfo.packageName,
-                            userId = android.os.Process.myUid() / 100_000
-                        )
-                    } else null
-                    val refreshedVersion = packageInfo.versionName ?: app.version
-                    val persistedInstallerPackageName =
-                        PLAY_STORE_INSTALLER_PACKAGE.takeIf {
-                            plan.installAsPlayStore && sourceAttributionError == null
+                    withSavedAppMutation(app.currentPackageName, targetPackage) {
+                        check(isCurrentSavedEntry(app)) { context.getString(R.string.saved_app_install_missing) }
+                        if (!isInstalledOnDevice) {
+                            stopInstallProgressToasts()
+                            mountVersionMismatchMessage = context.getString(R.string.install_app_fail_missing_stock)
+                            return@withSavedAppMutation
                         }
-                    persistInstallMetadata(
-                        InstallType.MOUNT,
-                        refreshedVersion,
-                        packageInfo.packageName,
-                        customInstallerPackageName = persistedInstallerPackageName
-                    )
-                    isMounted = rootInstaller.isAppMounted(packageInfo.packageName)
-                    isPlayStoreInstallerSource = usesPersistedPlayStoreMountMode(
-                        InstallType.MOUNT,
-                        persistedInstallerPackageName
-                    )
-                    markInstallSuccess(context.getString(R.string.saved_app_install_success))
-                    sourceAttributionError?.let { error ->
-                        Log.w(tag, "Failed to record Play Store as the installation source", error)
-                        context.toast(
-                            context.getString(
-                                R.string.installer_play_store_attribution_failed,
-                                error.simpleMessage() ?: error.javaClass.simpleName.orEmpty()
+                        val packageInfo = pm.getPackageInfo(apk)
+                            ?: throw Exception("Failed to load application info")
+                        if (SplitApkPreparer.isSplitArchive(apk) || packageInfo.splitNames?.isNotEmpty() == true) {
+                            mountVersionMismatchMessage = context.getString(R.string.mount_split_not_supported)
+                            return@withSavedAppMutation
+                        }
+                        val versionName = packageInfo.versionName ?: ""
+                        val label = pm.getArchiveLabel(apk, packageInfo)
+                            ?: appLabel
+                            ?: packageInfo.packageName
+
+                        val mounted = executeSavedMount(
+                            RootMountRequest(
+                                packageName = packageInfo.packageName,
+                                userId = android.os.Process.myUid() / 100_000,
+                                operation = RootMountOperation.SWITCH_PATCHED_BUILD,
+                                patchedApk = apk,
+                                stockApks = stockApksForRootSwitch(packageInfo.packageName),
+                                expectedVersionName = versionName,
+                                expectedVersionCode = pm.getVersionCode(packageInfo),
+                                label = label
                             )
                         )
+                        recordMountState(mounted, packageInfo.packageName)
+                        check(mounted) { context.getString(R.string.install_app_fail_missing_stock) }
+                        val refreshedVersion = packageInfo.versionName ?: app.version
+                        val sourceAttributionError = if (plan.installAsPlayStore) {
+                            withSavedMountRefreshOnFailure(
+                                probe = { rootInstaller.isAppMounted(packageInfo.packageName) },
+                                update = { recordMountState(it, packageInfo.packageName) },
+                                onRestored = {
+                                    persistInstallMetadata(InstallType.MOUNT, refreshedVersion, packageInfo.packageName)
+                                }
+                            ) {
+                                reinstallMountedStockAsPlayStore(
+                                    context = context,
+                                    rootInstaller = rootInstaller,
+                                    rootMountCoordinator = rootMountCoordinator,
+                                    packageName = packageInfo.packageName,
+                                    userId = android.os.Process.myUid() / 100_000
+                                )
+                            }
+                        } else null
+                        val persistedInstallerPackageName =
+                            PLAY_STORE_INSTALLER_PACKAGE.takeIf {
+                                plan.installAsPlayStore && sourceAttributionError == null
+                            }
+                        val persisted = tryPersistInstallMetadata(
+                            InstallType.MOUNT,
+                            refreshedVersion,
+                            packageInfo.packageName,
+                            customInstallerPackageName = persistedInstallerPackageName
+                        )
+                        if (!persisted) return@withSavedAppMutation
+                        isPlayStoreInstallerSource = usesPersistedPlayStoreMountMode(
+                            InstallType.MOUNT,
+                            persistedInstallerPackageName
+                        )
+                        markInstallSuccess(context.getString(R.string.saved_app_install_success))
+                        sourceAttributionError?.let { error ->
+                            Log.w(tag, "Failed to record Play Store as the installation source", error)
+                            context.toast(
+                                context.getString(
+                                    R.string.installer_play_store_attribution_failed,
+                                    error.simpleMessage() ?: error.javaClass.simpleName.orEmpty()
+                                )
+                            )
+                        }
                     }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     Log.e(tag, "Failed to install saved app with root", e)
-                    markInstallFailure(context.getString(R.string.saved_app_install_failed))
+                    markInstallFailure(context.getString(R.string.install_app_fail, e.simpleMessage()))
                 } finally {
                     stopInstallProgressToasts()
                 }
@@ -925,9 +1195,12 @@ class InstalledAppInfoViewModel(
                         packageName = targetPackage,
                         userId = android.os.Process.myUid() / 100_000
                     )
-                    persistInstallMetadata(InstallType.ROOT_PLAY_STORE, app.version)
+                    if (!tryPersistInstallMetadata(InstallType.ROOT_PLAY_STORE, app.version)) return@launch
                     isMounted = false
                     markInstallSuccess(context.getString(R.string.saved_app_install_success))
+                } catch (cancelled: CancellationException) {
+                    stopInstallProgressToasts()
+                    throw cancelled
                 } catch (error: Exception) {
                     Log.e(tag, "Failed to install saved app as Play Store with root", error)
                     markInstallFailure(
@@ -942,9 +1215,12 @@ class InstalledAppInfoViewModel(
                     val installType = if (
                         plan.installerPackageNameOverride == ShizukuInstaller.GOOGLE_PLAY_PACKAGE
                     ) InstallType.SHIZUKU_PLAY_STORE else InstallType.SHIZUKU
-                    persistInstallMetadata(installType, app.version)
+                    if (!tryPersistInstallMetadata(installType, app.version)) return@launch
                     isMounted = false
                     markInstallSuccess(context.getString(R.string.saved_app_install_success))
+                } catch (cancelled: CancellationException) {
+                    stopInstallProgressToasts()
+                    throw cancelled
                 } catch (error: ShizukuInstaller.InstallerOperationException) {
                     val message = error.message ?: context.getString(R.string.installer_hint_generic)
                     Log.e(tag, "Failed to install saved app with Shizuku", error)
@@ -1300,10 +1576,11 @@ class InstalledAppInfoViewModel(
                                 is InstallerManager.Token.Component -> InstallType.CUSTOM
                                 else -> InstallType.DEFAULT
                             }
-                            persistInstallMetadata(
+                            val persisted = tryPersistInstallMetadata(
                                 installType,
                                 customInstallerPackageName = customInstallerPackageName
                             )
+                            if (!persisted) return@withContext
                             isPlayStoreInstallerSource = withContext(Dispatchers.IO) {
                                 installType == InstallType.PLAY_STORE &&
                                     pm.isPlayStoreInstallerSource(packageName)
@@ -1429,10 +1706,24 @@ class InstalledAppInfoViewModel(
         return versionChanged || timestampChanged || updatedSinceStart
     }
 
-    fun uninstallSavedInstallation() = viewModelScope.launch {
+    fun uninstallSavedInstallation(expectedApp: InstalledApp? = null) = viewModelScope.launch {
         val app = installedApp ?: return@launch
         if (!isInstalledOnDevice) return@launch
         val targetPackage = resolveDevicePackageName(app)
+        if (expectedApp != null) {
+            // Room can commit a mount while the confirmation is open, before the next list emission.
+            val current = try {
+                installedAppRepository.get(app.currentPackageName)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(tag, "Could not verify the saved app before uninstall", error)
+                return@launch
+            }
+            if (installedApp != app || isRootMountBusy) return@launch
+            val code = app.versionCode ?: displayedVersionCode
+            if (!expectedApp.matchesActionRow(app, code) || !expectedApp.matchesActionRow(current, code)) return@launch
+        }
         deferUninstallProgressToasts = true
         startUninstallProgressToasts()
         when (val result = runAckpineUninstall(targetPackage)) {
@@ -1468,7 +1759,7 @@ class InstalledAppInfoViewModel(
 
         val selection = appliedPatches ?: resolveAppliedSelection(currentApp)
 
-        withContext(Dispatchers.IO) {
+        val updatedApp = withContext(Dispatchers.IO) {
             val sourcesSnapshot = patchBundleRepository.sources.first()
             val availableIds = sourcesSnapshot.map { it.uid }.toSet()
             val persistableSelection = selection.filterKeys { it in availableIds }
@@ -1484,9 +1775,13 @@ class InstalledAppInfoViewModel(
                 useMount = currentApp.useMount,
                 updateUseMount = true
             )
+            currentApp.copy(
+                installType = InstallType.SAVED,
+                selectionPayload = payload,
+                customInstallerPackageName = null
+            )
         }
 
-        val updatedApp = currentApp.copy(installType = InstallType.SAVED)
         installedApp = updatedApp
         appliedPatches = selection
         isMounted = false
@@ -1494,13 +1789,27 @@ class InstalledAppInfoViewModel(
         refreshAppState(updatedApp)
     }
 
+    private suspend fun executeSavedMount(request: RootMountRequest): Boolean = savedMountActivated(
+        execute = { onPhase ->
+            rootMountCoordinator.execute(request, onPhase).reportMountRecovery {
+                recordMountState(it, request.packageName)
+            }
+        },
+        probe = { rootInstaller.isAppMounted(request.packageName) },
+        onCommittedCancellation = {
+            recordMountState(true, request.packageName)
+            if (installedApp?.installType != InstallType.MOUNT) {
+                persistInstallMetadata(InstallType.MOUNT, request.expectedVersionName, request.packageName)
+            }
+        }
+    )
+
     fun remountSavedInstallation() = viewModelScope.launch {
         if (isRootMountBusy) return@launch
         val app = installedApp ?: return@launch
         val pkgName = resolveDevicePackageName(app)
         // The coordinator removes any old mount and activates the saved payload as one transaction.
         mountOperation = MountOperation.MOUNTING
-        isMounted = false
         try {
             val mounted = context.withRepeatingToast(R.string.mounting_ellipsis) {
                 mountSavedPayload(pkgName, app)
@@ -1509,23 +1818,57 @@ class InstalledAppInfoViewModel(
                 context.toast(context.getString(R.string.saved_app_install_failed))
                 return@launch
             }
-            isMounted = rootInstaller.isAppMounted(pkgName)
             context.toast(context.getString(R.string.mounted))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             context.toast(context.getString(R.string.failed_to_mount, e.simpleMessage()))
             Log.e(tag, "Failed to remount", e)
         } finally {
-            if (mountOperation == MountOperation.MOUNTING) {
-                isMounted = rootInstaller.isAppMounted(pkgName)
+            try {
+                if (mountOperation == MountOperation.MOUNTING) {
+                    val order = mountObservations?.beginObservation()
+                    recordMountProbe(pkgName, rootInstaller.isAppMounted(pkgName), order)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Keep the last known indicator if the post-operation probe is unavailable.
+            } finally {
+                mountOperation = null
             }
-            mountOperation = null
         }
     }
 
-    private suspend fun mountSavedPayload(
+    private suspend fun mountSavedPayload(packageName: String, app: InstalledApp): Boolean =
+        withSavedAppMutation(app.currentPackageName, packageName) {
+            if (!isCurrentSavedEntry(app)) return@withSavedAppMutation false
+            mountSavedPayloadLocked(packageName, app)
+        }
+
+    private suspend fun isCurrentSavedEntry(app: InstalledApp): Boolean {
+        val current = installedAppRepository.get(app.currentPackageName)
+        return installedApp == app && app.matchesActionRow(current, displayedVersionCode)
+    }
+
+    private suspend fun mountSavedPayloadLocked(packageName: String, app: InstalledApp): Boolean {
+        val request = prepareSavedMountRequest(packageName, app)
+        val mounted = executeSavedMount(request)
+        recordMountState(mounted, request.packageName)
+        if (mounted && app.installType == InstallType.SAVED) {
+            // The details screen also offers Mount and Repair without going through the installer picker.
+            publishSavedMount {
+                persistInstallMetadata(InstallType.MOUNT, request.expectedVersionName, request.packageName)
+            }
+        }
+        return mounted
+    }
+
+    private suspend fun prepareSavedMountRequest(
         packageName: String,
-        app: InstalledApp? = installedApp
-    ): Boolean = withContext(Dispatchers.IO) {
+        app: InstalledApp?,
+        repairStockVersionCode: Long? = null
+    ): RootMountRequest = withContext(Dispatchers.IO) {
         if (app?.installType == InstallType.MOUNT && !rootInstaller.isAppMounted(packageName)) {
             check(app.supportsRootMount(packageName)) {
                 context.getString(R.string.root_mount_renamed_package_not_supported)
@@ -1540,47 +1883,47 @@ class InstalledAppInfoViewModel(
                             installedVersionName != null &&
                             savedPackage.packageName == packageName &&
                             savedPackage.versionName == installedVersionName &&
-                            pm.getVersionCode(savedPackage) == installedVersionCode
+                            (repairStockVersionCode ?: pm.getVersionCode(savedPackage)) == installedVersionCode
                     }
                     ?.let { apk to it }
             }
-            rootMountCoordinator.execute(
-                RootMountRequest(
-                    packageName,
-                    userId = android.os.Process.myUid() / 100_000,
-                    operation = RootMountOperation.MOUNT_ONLY,
-                    patchedApk = fallbackPayload?.first,
-                    stockApks = fallbackPayload?.let {
-                        stockApksForRootSwitch(packageName)
-                    }.orEmpty(),
-                    expectedVersionName = fallbackPayload?.second?.versionName,
-                    expectedVersionCode = fallbackPayload?.second?.let(pm::getVersionCode),
-                    label = fallbackPayload?.let { (apk, packageInfo) ->
-                        pm.getArchiveLabel(apk, packageInfo)
-                    } ?: appLabel.orEmpty()
-                )
-            ).requireSuccess()
-            return@withContext true
+            return@withContext RootMountRequest(
+                packageName,
+                userId = android.os.Process.myUid() / 100_000,
+                operation = RootMountOperation.MOUNT_ONLY,
+                patchedApk = fallbackPayload?.first,
+                stockApks = fallbackPayload?.let {
+                    stockApksForRootSwitch(packageName)
+                }.orEmpty(),
+                expectedVersionName = fallbackPayload?.second?.versionName,
+                expectedVersionCode = fallbackPayload?.second?.let(pm::getVersionCode),
+                label = fallbackPayload?.let { (apk, packageInfo) ->
+                    pm.getArchiveLabel(apk, packageInfo)
+                } ?: appLabel.orEmpty()
+            )
         }
 
-        val apk = app?.let(::savedApkFile) ?: filesystem.findPatchedAppFile(packageName)
+        val saved = app?.let(::savedApkFile)
+        // A different variant at the real package key must not inherit this saved row's patches.
+        check(app?.installType != InstallType.SAVED || saved != null) {
+            context.getString(R.string.saved_app_install_missing)
+        }
+        val apk = saved ?: filesystem.findPatchedAppFile(packageName)
         if (apk == null) {
             check(app?.supportsRootMount(packageName) != false) {
                 context.getString(R.string.root_mount_renamed_package_not_supported)
             }
-            rootMountCoordinator.execute(
-                RootMountRequest(
-                    packageName,
-                    userId = android.os.Process.myUid() / 100_000,
-                    operation = RootMountOperation.MOUNT_ONLY
-                )
-            ).requireSuccess()
-            return@withContext true
+            return@withContext RootMountRequest(
+                packageName,
+                userId = android.os.Process.myUid() / 100_000,
+                operation = RootMountOperation.MOUNT_ONLY
+            )
         }
 
-        val packageInfo = pm.getPackageInfo(apk) ?: return@withContext false
-        if (packageInfo.packageName != packageName) return@withContext false
-        check(app?.supportsRootMount(packageInfo.packageName) != false) {
+        val packageInfo = checkNotNull(pm.getPackageInfo(apk)) {
+            context.getString(R.string.saved_app_install_failed)
+        }
+        check(packageInfo.packageName == packageName && app?.supportsRootMount(packageName) != false) {
             context.getString(R.string.root_mount_renamed_package_not_supported)
         }
 
@@ -1588,19 +1931,16 @@ class InstalledAppInfoViewModel(
         val label = pm.getArchiveLabel(apk, packageInfo)
             ?: appLabel
             ?: packageInfo.packageName
-        rootMountCoordinator.execute(
-            RootMountRequest(
-                packageName = packageInfo.packageName,
-                userId = android.os.Process.myUid() / 100_000,
-                operation = RootMountOperation.SWITCH_PATCHED_BUILD,
-                patchedApk = apk,
-                stockApks = stockApksForRootSwitch(packageInfo.packageName),
-                expectedVersionName = versionName,
-                expectedVersionCode = pm.getVersionCode(packageInfo),
-                label = label
-            )
-        ).requireSuccess()
-        true
+        RootMountRequest(
+            packageName = packageInfo.packageName,
+            userId = android.os.Process.myUid() / 100_000,
+            operation = RootMountOperation.SWITCH_PATCHED_BUILD,
+            patchedApk = apk,
+            stockApks = stockApksForRootSwitch(packageInfo.packageName),
+            expectedVersionName = versionName,
+            expectedVersionCode = pm.getVersionCode(packageInfo),
+            label = label
+        )
     }
 
     private suspend fun stockApksForRootSwitch(packageName: String): List<File> {
@@ -1616,10 +1956,17 @@ class InstalledAppInfoViewModel(
         return listOf(stockApk)
     }
 
-    fun unmountSavedInstallation() = viewModelScope.launch {
+    fun unmountSavedInstallation(mountApp: InstalledApp? = null) = viewModelScope.launch {
         if (isRootMountBusy) return@launch
         val app = installedApp ?: return@launch
-        val pkgName = resolveDevicePackageName(app)
+        val pkgName = if (mountApp != null) {
+            if (mountApp.installType != InstallType.MOUNT || mountApp.currentPackageName != app.currentPackageName ||
+                !mountApp.supportsRootMount(mountApp.currentPackageName)
+            ) return@launch
+            mountApp.currentPackageName
+        } else {
+            resolveDevicePackageName(app)
+        }
         mountOperation = MountOperation.UNMOUNTING
         try {
             context.toast(context.getString(R.string.unmounting))
@@ -1629,9 +1976,11 @@ class InstalledAppInfoViewModel(
                     userId = android.os.Process.myUid() / 100_000,
                     operation = RootMountOperation.UNMOUNT
                 )
-            ).requireSuccess()
-            isMounted = false
+            ).reportMountRecovery { recordMountState(it, pkgName) }.requireSuccess()
+            recordMountState(false, pkgName)
             context.toast(context.getString(R.string.unmounted))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             context.toast(context.getString(R.string.failed_to_unmount, e.simpleMessage()))
             Log.e(tag, "Failed to unmount", e)
@@ -1671,39 +2020,43 @@ class InstalledAppInfoViewModel(
             }
             try {
                 val packageName = resolveDevicePackageName(app)
-                val userId = android.os.Process.myUid() / 100_000
-                val recovery = rootMountCoordinator.execute(
-                    RootMountRequest(packageName, userId, RootMountOperation.RECOVER)
-                )
-                when (recovery) {
-                    is RootMountResult.RecoveredToPreviousMount -> {
-                        isMounted = true
-                        context.toast(context.getString(R.string.root_mount_repair_success))
-                        return@launch
+                val repaired = withSavedAppMutation(app.currentPackageName, packageName) {
+                    check(isCurrentSavedEntry(app)) { context.getString(R.string.saved_app_install_missing) }
+                    val userId = android.os.Process.myUid() / 100_000
+                    val recovery = rootMountCoordinator.execute(
+                        RootMountRequest(packageName, userId, RootMountOperation.RECOVER)
+                    ).reportMountRecovery { recordMountState(it, packageName) }
+                    when (recovery) {
+                        is RootMountResult.RecoveredToPreviousMount -> {
+                            return@withSavedAppMutation true
+                        }
+                        is RootMountResult.Success, is RootMountResult.RecoveredToStock -> Unit
+                        else -> recovery.requireSuccess()
                     }
-                    is RootMountResult.Success, is RootMountResult.RecoveredToStock -> Unit
-                    else -> recovery.requireSuccess()
-                }
-                val restored = CacheCleanupGuard.withCacheInUse {
-                    rootMountCoordinator.restoreCommittedPayload(
-                        packageName,
-                        userId,
-                        context.cacheDir,
-                        confirmation
-                    )
-                }
-                when (val result = restored?.result) {
-                    is RootMountResult.RequiresDowngradeConfirmation -> {
-                        rootRestoreDowngradeTarget = requireNotNull(restored.downgradeTarget)
-                        return@launch
+                    val restored = CacheCleanupGuard.withCacheInUse {
+                        rootMountCoordinator.restoreCommittedPayload(
+                            packageName,
+                            userId,
+                            context.cacheDir,
+                            confirmation
+                        ) { stockVersionCode -> prepareSavedMountRequest(packageName, app, stockVersionCode) }
                     }
-                    null -> check(mountSavedPayload(packageName, app)) {
-                        "No compatible saved payload is available"
+                    when (val result = restored?.result?.reportMountRecovery { recordMountState(it, packageName) }) {
+                        is RootMountResult.RequiresDowngradeConfirmation -> {
+                            rootRestoreDowngradeTarget = requireNotNull(restored.downgradeTarget)
+                            return@withSavedAppMutation false
+                        }
+                        null -> {
+                            check(mountSavedPayloadLocked(packageName, app)) { "No compatible saved payload is available" }
+                        }
+                        else -> {
+                            result.requireSuccess()
+                            recordMountState(true, packageName)
+                        }
                     }
-                    else -> result.requireSuccess()
+                    true
                 }
-                isMounted = rootInstaller.isAppMounted(packageName)
-                check(isMounted) { "Root mount could not be verified" }
+                if (!repaired) return@launch
             } finally {
                 progressToastJob.cancel()
                 progressToast.cancel()
@@ -1824,8 +2177,8 @@ class InstalledAppInfoViewModel(
                         userId = android.os.Process.myUid() / 100_000,
                         operation = RootMountOperation.UNMOUNT
                     )
-                ).requireSuccess()
-                isMounted = false
+                ).reportMountRecovery { recordMountState(it, pkgName) }.requireSuccess()
+                recordMountState(false, pkgName)
                 context.toast(context.getString(R.string.unmounted))
             } else {
                 mountOperation = MountOperation.MOUNTING
@@ -1836,11 +2189,12 @@ class InstalledAppInfoViewModel(
                     context.toast(context.getString(R.string.saved_app_install_failed))
                     return@launch
                 }
-                isMounted = rootInstaller.isAppMounted(pkgName)
                 context.toast(context.getString(R.string.mounted))
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
-            if (isMounted) {
+            if (mountOperation == MountOperation.UNMOUNTING) {
                 context.toast(context.getString(R.string.failed_to_unmount, e.simpleMessage()))
                 Log.e(tag, "Failed to unmount", e)
             } else {
@@ -1880,16 +2234,21 @@ class InstalledAppInfoViewModel(
 
             InstallType.MOUNT -> viewModelScope.launch {
                 try {
-                    rootMountCoordinator.execute(
-                        RootMountRequest(
-                            app.currentPackageName,
-                            userId = android.os.Process.myUid() / 100_000,
-                            operation = RootMountOperation.UNMOUNT,
-                            removeModuleAfterUnmount = true
-                        )
-                    ).requireSuccess()
-                    installedAppRepository.delete(app)
-                    onBackClick()
+                    withSavedAppMutation(app.currentPackageName) {
+                        if (!isCurrentSavedEntry(app)) return@withSavedAppMutation
+                        rootMountCoordinator.execute(
+                            RootMountRequest(
+                                app.currentPackageName,
+                                userId = android.os.Process.myUid() / 100_000,
+                                operation = RootMountOperation.UNMOUNT,
+                                removeModuleAfterUnmount = true
+                            )
+                        ).reportMountRecovery { isMounted = it }.requireSuccess()
+                        installedAppRepository.delete(app)
+                        onBackClick()
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (error: Exception) {
                     Log.e(tag, "Failed to remove mounted app", error)
                     context.toast(
@@ -1972,9 +2331,10 @@ class InstalledAppInfoViewModel(
         val app = installedApp ?: return@launch
         val deletingSavedRootApp = app.installType == InstallType.MOUNT
         if (deletingSavedRootApp) isDeletingSavedRootApp = true
-        if (!clearSavedData(app, deleteRecord = true)) {
+        try {
+            if (!clearSavedData(app, deleteRecord = true)) return@launch
+        } finally {
             isDeletingSavedRootApp = false
-            return@launch
         }
         installedApp = null
         appInfo = null
@@ -1982,7 +2342,6 @@ class InstalledAppInfoViewModel(
         isInstalledOnDevice = false
         context.toast(context.getString(R.string.saved_app_removed_toast))
         onBackClick()
-        isDeletingSavedRootApp = false
     }
 
     fun deleteSavedCopy() = viewModelScope.launch {
@@ -1992,8 +2351,13 @@ class InstalledAppInfoViewModel(
         context.toast(context.getString(R.string.saved_app_copy_removed_toast))
     }
 
-    private suspend fun clearSavedData(app: InstalledApp, deleteRecord: Boolean): Boolean {
+    private suspend fun clearSavedData(app: InstalledApp, deleteRecord: Boolean): Boolean =
+        withSavedAppMutation(app.currentPackageName) { clearSavedDataLocked(app, deleteRecord) }
+
+    private suspend fun clearSavedDataLocked(app: InstalledApp, deleteRecord: Boolean): Boolean {
         return try {
+            val current = app.isCurrentForDelete(installedAppRepository::get) { displayedVersionCode }
+            if (!current || installedApp != app) return false
             if (deleteRecord && app.installType == InstallType.MOUNT) {
                 removeRootMountModule(app)
             }
@@ -2047,7 +2411,7 @@ class InstalledAppInfoViewModel(
                 operation = RootMountOperation.UNMOUNT,
                 removeModuleAfterUnmount = true
             )
-        ).requireSuccess()
+        ).reportMountRecovery { isMounted = it }.requireSuccess()
     }
 
     private fun savedApkFile(app: InstalledApp? = this.installedApp): File? {
@@ -2112,18 +2476,38 @@ class InstalledAppInfoViewModel(
             app.installType,
             app.customInstallerPackageName
         )
+        val order = mountObservations?.beginObservation()
         val mountedNow = if (app.installType == InstallType.MOUNT) {
-            runCatching { rootInstaller.isAppMounted(devicePackageName) }.getOrDefault(isMounted)
+            try {
+                rootInstaller.isAppMounted(devicePackageName)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        } else if (isRootMountBusy) {
+            // A refresh of the source row is not a probe of the newly mounted package.
+            null
         } else {
             false
         }
-        isMounted = mountedNow
+        if (installedApp?.currentPackageName == app.currentPackageName &&
+            installedApp?.installType == app.installType
+        ) {
+            if (app.installType == InstallType.MOUNT && mountedNow != null) {
+                recordMountProbe(devicePackageName, mountedNow, order)
+            } else if (mountedNow == null && confirmedMountPackage == devicePackageName) {
+                dashboardMounts?.lastKnownMount(app)?.let { mountIndicator = it }
+            } else {
+                mountedNow?.let { isMounted = it }
+            }
+        }
         hasSavedCopy = savedFile != null
         savedApkAbiLabel = withContext(Dispatchers.IO) {
             savedFile?.savedApkAbiLabel(context)
         }
 
-        val installedLabel = if (!mountedNow) {
+        val installedLabel = if (!isMounted) {
             installedInfo?.let { info ->
                 runCatching { with(pm) { info.label() } }.getOrNull()
             }
@@ -2317,23 +2701,42 @@ class InstalledAppInfoViewModel(
 
     fun dismissSignatureMismatchPrompt() {
         signatureMismatchPackage = null
-        pendingSignatureMismatchPackage = null
-        pendingInstallToken = null
+        pendingSignatureMismatch = null
     }
 
     fun confirmSignatureMismatchInstall() {
-        val targetPackage = pendingSignatureMismatchPackage ?: return
-        val retryToken = pendingInstallToken
-        signatureMismatchPackage = null
-        pendingSignatureMismatchPackage = null
-        pendingInstallToken = null
+        val pending = pendingSignatureMismatch ?: return
+        dismissSignatureMismatchPrompt()
+        if (isRootMountBusy || installPreparationJob != null) return
         stopInstallProgressToasts()
-        deferUninstallProgressToasts = true
-        startUninstallProgressToasts()
         viewModelScope.launch {
-            when (val result = runAckpineUninstall(targetPackage)) {
+            isInstalling = true
+            installPreparationJob = currentCoroutineContext()[Job]
+            val result = try {
+                supervisorScope {
+                    val uninstall = withSavedAppMutation(pending.app.currentPackageName, pending.packageName) {
+                        if (!pending.isCurrentLocked()) return@withSavedAppMutation null
+                        currentCoroutineContext().ensureActive()
+                        deferUninstallProgressToasts = true
+                        startUninstallProgressToasts()
+                        // Start the session under the lock, but never hold it while awaiting the user.
+                        async(start = CoroutineStart.UNDISPATCHED) { runAckpineUninstall(pending.packageName) }
+                    }
+                    uninstall?.await()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                markUninstallFailure(context.getString(R.string.uninstall_app_fail, error.simpleMessage()))
+                return@launch
+            } finally {
+                installPreparationJob = null
+                isInstalling = false
+                stopUninstallProgressToasts()
+            }
+            when (result) {
+                null -> markInstallFailure(context.getString(R.string.saved_app_install_missing))
                 is Session.State.Failed<UninstallFailure> -> {
-                    stopUninstallProgressToasts()
                     if (result.failure is UninstallFailure.Aborted) return@launch
                     val failureMessage = context.getString(
                         R.string.uninstall_app_fail,
@@ -2343,10 +2746,7 @@ class InstalledAppInfoViewModel(
                     markUninstallFailure(failureMessage)
                 }
 
-                Session.State.Succeeded -> {
-                    stopUninstallProgressToasts()
-                    installSavedApp(retryToken)
-                }
+                Session.State.Succeeded -> startSavedInstall(pending.token, pending)
             }
         }
     }

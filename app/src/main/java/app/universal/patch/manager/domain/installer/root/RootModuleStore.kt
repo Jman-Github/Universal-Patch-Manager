@@ -532,12 +532,25 @@ class RootModuleStore(
         ).requireSuccess("Remove committed root mount backups")
     }
 
+    private val moduleInfo by lazy { readAsset("root/module-info.sh") }
+
+    override suspend fun recordVerifiedMount(packageName: String, redirected: Boolean) {
+        val module = shellQuote(RootPaths.module(packageName))
+        runModuleCommand(
+            "$moduleInfo\nupdate_module_info $module ${shellQuote(packageName)} ${if (redirected) 1 else 0}"
+        ).requireSuccess("Update verified root mount description")
+    }
+
+    private fun readAsset(asset: String) = app.assets.open(asset).bufferedReader().use { it.readText() }
+        .replace("\r\n", "\n")
+        .replace('\r', '\n')
+
+    private fun renderAsset(asset: String) = readAsset(asset)
+        .replace("__MANAGER_PACKAGE__", app.packageName)
+        .replace("# __MODULE_INFO__", moduleInfo)
+
     private fun copyAsset(asset: String, destination: File) {
-        val content = app.assets.open(asset).bufferedReader().use { it.readText() }
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
-            .replace("__MANAGER_PACKAGE__", app.packageName)
-        destination.writeText(content)
+        destination.writeText(renderAsset(asset))
     }
 
     private fun writeAsset(
@@ -549,10 +562,7 @@ class RootModuleStore(
     ) {
         val safeVersion = compatible.versionName.orEmpty().replace('\n', ' ').replace('\r', ' ')
         val safeLabel = label.replace('\n', ' ').replace('\r', ' ')
-        val content = app.assets.open(asset).bufferedReader().use { it.readText() }
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
-            .replace("__MANAGER_PACKAGE__", app.packageName)
+        val content = renderAsset(asset)
             .replace("__PKG_NAME__", packageName)
             .replace("__VERSION__", safeVersion)
             .replace("__VERSION_CODE__", compatible.versionCode?.toString().orEmpty())

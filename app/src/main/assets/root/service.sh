@@ -26,49 +26,82 @@ nm_bin=""
 find_nomount() {
   # Once selected, a missing CLI is an inspection failure, not proof of no rules.
   [ -z "$nm_bin" ] || return 0
+  # 1 means absent or unsupported. 2 means a probe failed and rules may be live.
+  probe_status=1
   for nm in /data/adb/modules/nomount/bin/nm /data/adb/ksu/bin/nm /data/adb/ap/bin/nm; do
     [ -x "$nm" ] || continue
-    protocol="$(timeout 10 "$nm" version 2>/dev/null)" || continue
-    case "${protocol%% *}" in ''|*[!0-9]*) continue ;; esac
+    protocol="$(timeout 10 "$nm" version 2>/dev/null)" || { probe_status=2; continue; }
+    case "${protocol%% *}" in ''|*[!0-9]*) probe_status=2; continue ;; esac
     if [ "${protocol%% *}" -ge 22 ]; then
       nm_bin="$nm"
       return 0
     fi
   done
-  return 1
+  return "$probe_status"
 }
 
 # Refuse mixed or foreign rules. A failed listing is not an empty listing.
 nomount_state() {
   rules="$(timeout 15 "$nm_bin" rule list)" || return 1
-  printf '%s\n' "$rules" | awk -v path="$URV_STOCK_PATH" -v payload="$URV_PATCHED_PATH" '
-    index($0, path " ") == 1 {
+  # An explicit empty current path means the package moved or became unreadable.
+  # Only the committed rule is ours to remove. Check both targets in one listing.
+  printf '%s\n' "$rules" | awk -v path="$URV_STOCK_PATH" -v payload="$URV_PATCHED_PATH" \
+      -v current="${1-$URV_STOCK_PATH}" '
+    function targets(line, prefix) {
+      return line == prefix || (index(line, prefix) == 1 &&
+        index(" \t", substr(line, length(prefix) + 1, 1)) > 0)
+    }
+    targets($0, path) {
+      if ($0 == path) { uncertain=1; next }
       count++
       if ($0 == path " -> " payload " [UID: 0-4294967295 excl 1000]") owned++
+      next
     }
-    END { print (!count ? "clear" : count == 1 && owned ? "owned" : "conflict") }
+    NF && current == "" { uncertain=1 }
+    current != "" && $0 == current { uncertain=1 }
+    current != "" && targets($0, current) { conflict=1 }
+    END {
+      if (conflict || count > 1 || count != owned) print "conflict"
+      else if (uncertain) exit 1
+      else print (owned ? "owned" : "clear")
+    }
   '
 }
 
 remove_nomount_rule() {
-  find_nomount || return 0
-  case "$(nomount_state)" in
+  find_nomount || { [ "$?" = 1 ] && return 0; return 2; }
+  # Repeat the locked check on both targets, including an explicitly unknown
+  # owner path. Only the committed rule can ever be ours to delete.
+  removal_rule="$(nomount_state "${current_path-}")" || return 2
+  case "$removal_rule" in
     clear) return 0 ;;
     owned) timeout 30 "$nm_bin" rule del $nomount_scope "$URV_STOCK_PATH" || : ;;
     *) return 1 ;;
   esac
-  [ "$(nomount_state)" = clear ]
+  removal_rule="$(nomount_state "${current_path-}")" || return 2
+  [ "$removal_rule" = clear ]
 }
 
 redirect_patched() {
-  find_nomount || return 1
-  [ "$(nomount_state)" = clear ] || return 2
+  # Only confirmed absence or an unsupported driver permits bind fallback.
+  # A failed probe, like a failed listing, leaves verification pending.
+  find_nomount || { [ "$?" = 1 ] && return 1; return 3; }
+  redirect_rule="$(nomount_state)" || return 3
+  [ "$redirect_rule" = clear ] || return 2
   [ "${URV_PREFER_NOMOUNT:-1}" = 1 ] || return 1
   add_status=0
   timeout 30 "$nm_bin" rule add $nomount_scope "$URV_STOCK_PATH" "$URV_PATCHED_PATH" 2>>"$log" || add_status=$?
   # The driver may install the rule before the CLI times out. The live rule
   # table decides whether to verify the redirect or allow a bind fallback.
-  case "$(nomount_state)" in
+  redirect_rule="$(nomount_state)" || {
+    # We checked stock before this add. A successful or timed-out add can
+    # leave a live redirect even if its first confirmation could not run.
+    if [ "$add_status" = 0 ] || [ "$add_status" -ge 124 ]; then
+      pending_redirect=$URV_TRANSACTION_ID
+    fi
+    return 3
+  }
+  case "$redirect_rule" in
     owned) return 0 ;;
     clear)
       # A timeout or signal leaves completion uncertain. Only an ordinary CLI
@@ -80,14 +113,20 @@ redirect_patched() {
 }
 
 run_boot_recovery_attempt() {
-  /system/bin/sh "$MODDIR/service.sh" --urv-recovery-attempt "$recovery_deadline"
+  /system/bin/sh "$MODDIR/service.sh" --urv-recovery-attempt "$recovery_deadline" \
+    "$boot_recovery_retry" "$pending_bind_stop" "$original_transaction" "$pending_redirect"
 }
 
 # Boot Binder services can fail transiently even after a readiness probe succeeds.
 # Retry the complete, locked verification pass without launching Manager. Terminal
 # incompatibility and active transactions stay with the existing recovery policy.
 run_boot_recovery() {
-  recovery_deadline=$(($(awk '{print int($1)}' /proc/uptime) + 600))
+  boot_recovery_retry=0
+  original_transaction=''
+  pending_redirect=''
+  pending_bind_stop=''
+  recovery_status=''
+  recovery_deadline="${1:-$(($(awk '{print int($1)}' /proc/uptime) + 600))}"
   while :; do
     [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ] || return 0
     recovery_now="$(awk '{print int($1)}' /proc/uptime)" || return 1
@@ -97,13 +136,21 @@ run_boot_recovery() {
     }
     rm -f "$MODDIR/boot-result"
     run_boot_recovery_attempt
+    boot_recovery_retry=1
     [ -f "$MODDIR/boot-result" ] || {
       log_status "Boot recovery stopped before a safe state could be loaded"
       return 1
     }
-    recovery_status="$(head -n 1 "$MODDIR/boot-result" 2>/dev/null)"
+    # Retry count is not evidence that anyone replaced an existing redirect.
+    {
+      IFS= read -r recovery_status || return 1
+      IFS= read -r original_transaction || original_transaction=''
+      IFS= read -r pending_redirect || pending_redirect=''
+    } <"$MODDIR/boot-result"
+    pending_bind_stop=''
     case "$recovery_status" in
-      VERIFIED|REPATCH_REQUIRED|VERIFY_FAILED|INCOMPLETE_TRANSACTION) return 0 ;;
+      BIND_STOP_PENDING:*) pending_bind_stop="${recovery_status#*:}" ;;
+      VERIFIED|REPATCH_REQUIRED|VERIFY_FAILED|INCOMPLETE_TRANSACTION|NOMOUNT_HANDOFF) return 0 ;;
     esac
     [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ] || return 0
     recovery_now="$(awk '{print int($1)}' /proc/uptime)" || return 1
@@ -121,8 +168,25 @@ if [ "${1:-}" != --urv-recovery-attempt ]; then
   exit $?
 fi
 boot_recovery_deadline="${2:-0}"
+# Older launchers pass a retry bit in $3. Never treat it as a transaction ID.
+pending_bind_stop="${4:-}"
+original_transaction="${5:-}"
+pending_redirect="${6:-}"
 case "$boot_recovery_deadline" in ''|*[!0-9]*) exit 1 ;; esac
-rm -f "$MODDIR/boot-result"
+rm -f "$MODDIR/boot-result" || exit 1
+if [ "$#" = 2 ]; then
+  # A launcher still running the old script forwards only its deadline. It
+  # cannot carry pending stops between passes or recognize a NoMount handoff.
+  # Own the remaining retries here. Our children always receive all six args.
+  run_boot_recovery "$boot_recovery_deadline" || exit 1
+  case "$recovery_status" in
+    VERIFIED|REPATCH_REQUIRED|VERIFY_FAILED|INCOMPLETE_TRANSACTION) ;;
+    *)
+      # Stop the old loop without changing boot-status or sending feedback.
+      (umask 077; echo INCOMPLETE_TRANSACTION >"$MODDIR/boot-result") || exit 1 ;;
+  esac
+  exit 0
+fi
 
 disable_module() {
   : >"$MODDIR/disable" || return 1
@@ -153,34 +217,57 @@ known_mount_sources() {
 
 installed_user_ids() {
   user_dump="$(timeout 10 pm list users 2>/dev/null)" || return 1
-  users="$(printf '%s\n' "$user_dump" |
-    sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p')" || return 1
+  # Reject the entire snapshot if even one user or package row is unreadable.
+  users="$(printf '%s\n' "$user_dump" | awk -F '[{:]' '
+    /^[[:space:]]*Users:[[:space:]]*$/ || !NF { next }
+    /^[[:space:]]*UserInfo[{][0-9]+:.*[}]([[:space:]].*)?$/ {
+      if ($2 > 2147483647 || seen[$2]++) exit 1
+      print $2
+      next
+    }
+    { exit 1 }
+  ')" || return 1
   [ -n "$users" ] || return 1
   for user in $users; do
     packages="$(timeout 10 pm list packages --user "$user" "$URV_PACKAGE" 2>/dev/null)" || return 1
-    if printf '%s\n' "$packages" | grep -Fx "package:$URV_PACKAGE" >/dev/null; then
-      echo "$user"
-    fi
+    [ -n "$packages" ] || continue
+    printf '%s\n' "$packages" | awk -v pkg="$URV_PACKAGE" -v user="$user" '
+      $0 !~ /^package:[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+$/ || !index($0, pkg) { exit 1 }
+      $0 == "package:" pkg { if (found++) exit 1; print user }
+    ' || return 1
   done
 }
 
-target_is_mounted() {
-  awk -v target="$URV_STOCK_PATH" '$5 == target { found=1 } END { exit !found }' /proc/self/mountinfo
-}
+# Every reader must prove a complete namespace snapshot before counting a
+# target. A malformed unrelated row can hide a layer. Keep the program in
+# the awk argument, not a multiline -v value, for Toybox compatibility.
+mountinfo_rows='
+  NF < 10 || /^ |  | $|[[:cntrl:]]/ ||
+    $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $1 > 2147483647 || $2 > 2147483647 ||
+    $3 !~ /^[0-9]+:[0-9]+$/ || substr($4,1,1) != "/" || substr($5,1,1) != "/" ||
+    $6 !~ /^r[ow](,|$)/ || $(NF-3) != "-" || $NF !~ /^r[ow](,|$)/ || seen[$1+0]++ {
+      invalid=1; exit
+    }
+  {
+    for (i=7; i<NF-3; i++) if ($i == "-") { invalid=1; exit }
+    if ($5 == "/") has_root=1
+    point=$5
+    gsub(/\\040/, " ", point)
+    if (point != target) next
+    root=$4
+    source=$(NF-1)
+    gsub(/\\040/, " ", root)
+    gsub(/\\040/, " ", source)
+  }
+'
 
 target_mount_counts() {
   # Toybox awk rejects literal newlines in -v values.
   allowed_sources="$(known_mount_sources)" || return 1
-  URV_ALLOWED_SOURCES="$allowed_sources" awk -v target="$URV_STOCK_PATH" '
+  URV_ALLOWED_SOURCES="$allowed_sources" awk -v target="$URV_STOCK_PATH" "$mountinfo_rows"'
     BEGIN { count=split(ENVIRON["URV_ALLOWED_SOURCES"], candidates, "\n") }
-    $5 == target {
+    {
       total++
-      separator=0
-      for (i=6; i<=NF; i++) if ($i == "-") { separator=i; break }
-      root=$4
-      source=(separator ? $(separator+2) : "")
-      sub(/\\040\(deleted\)$/, "", root)
-      sub(/\\040\(deleted\)$/, "", source)
       sub(/ \(deleted\)$/, "", root)
       sub(/ \(deleted\)$/, "", source)
       for (candidate=1; candidate<=count; candidate++) {
@@ -189,13 +276,14 @@ target_mount_counts() {
       if (owned) urv++
       owned=0
     }
-    END { print total+0 ":" urv+0 }
+    END { if (invalid || !has_root) exit 1; print total+0 ":" urv+0 }
   ' /proc/self/mountinfo
 }
 
 target_matches_urv_inode() {
-  target_inode="$(stat -c '%d:%i' "$URV_STOCK_PATH" 2>/dev/null)"
-  [ -n "$target_inode" ] || return 1
+  # Only the visible target is namespace-specific. Compare it with our own files.
+  target_inode="$("$@" stat -c '%d:%i' "$URV_STOCK_PATH" 2>/dev/null)" && valid_bind_inode "$target_inode" || return 2
+  inode_miss=1
   rollback_path="${MODDIR%/*}/.$URV_PACKAGE-revanced.urv-rollback/$URV_PACKAGE.apk"
   backup_path="/data/adb/urv/transactions/$URV_PACKAGE/backup/module/$URV_PACKAGE.apk"
   rollback_shadow_path="${MODDIR%/*}/.$URV_PACKAGE-revanced.urv-rollback/$URV_PACKAGE-stock.apk"
@@ -203,16 +291,74 @@ target_matches_urv_inode() {
   legacy_path="/data/adb/revanced/$URV_PACKAGE/$URV_PACKAGE.apk"
   for source in "$URV_PATCHED_PATH" "$URV_STOCK_SHADOW_PATH" "$rollback_path" "$backup_path" \
       "$rollback_shadow_path" "$backup_shadow_path" "$legacy_path"; do
-    [ -f "$source" ] || continue
-    [ "$(stat -c '%d:%i' "$source" 2>/dev/null)" = "$target_inode" ] && return 0
+    # A missing or unreadable current payload cannot prove a private layer foreign.
+    if [ "$#" = 0 ] || [ "$source" != "$URV_PATCHED_PATH" ]; then
+      [ -f "$source" ] || continue
+    fi
+    source_inode="$(stat -c '%d:%i' "$source" 2>/dev/null)" && valid_bind_inode "$source_inode" || {
+      inode_miss=2
+      continue
+    }
+    if [ "$source_inode" = "$target_inode" ]; then
+      [ -f "$source" ] || return 2
+      return 0
+    fi
   done
-  return 1
+  return "$inode_miss"
+}
+
+# A deleted layer can outlive its APK. Before stopping the app, require an
+# exact listing with the surviving APK, or state.env if both APKs are gone.
+deleted_bind_payload() {
+  [ "$MODDIR" = "/data/adb/modules/$URV_PACKAGE-revanced" ] &&
+    [ "$URV_PATCHED_PATH" = "$MODDIR/$URV_PACKAGE.apk" ] &&
+    [ -d "$MODDIR" ] && [ ! -L "$MODDIR" ] && [ -r "$MODDIR" ] && [ -x "$MODDIR" ] || return 1
+  if [ "$URV_PRESERVE_STOCK" = 1 ]; then
+    [ "$URV_STOCK_SHADOW_PATH" = "$MODDIR/$URV_PACKAGE-stock.apk" ] || return 1
+  fi
+  missing=$2
+  case "$1:$URV_PRESERVE_STOCK:$missing" in
+    shadow:1:"$URV_STOCK_SHADOW_PATH") witness=$URV_PATCHED_PATH; set -- -name '*.apk' ;;
+    patched:1:"$URV_PATCHED_PATH") witness=$URV_STOCK_SHADOW_PATH; set -- -name '*.apk' ;;
+    patched:0:"$URV_PATCHED_PATH"|both:1:"$URV_PATCHED_PATH")
+      witness=$MODDIR/state.env; set -- -name '*.apk' -o -name state.env ;;
+    *) return 1 ;;
+  esac
+  [ -f "$witness" ] && [ ! -L "$witness" ] || return 1
+  listing="$(find "$MODDIR" -maxdepth 1 \( "$@" \) -print 2>&1 && printf complete)" || return 1
+  [ "$listing" = "$witness
+complete" ] && [ ! -e "$missing" ] && [ ! -L "$missing" ]
+}
+
+valid_bind_inode() {
+  case "$1" in
+    *[!0-9:]*|:*|*:|*:*:*) return 1 ;;
+    *:*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+read_bind_payload_inode() {
+  # Preserve even a blank output line on failure. Command substitution would
+  # otherwise strip it and turn a partial read into an empty stat result.
+  payload_inode="$(
+    stat -c '%d:%i' "$1" 2>/dev/null || { code=$?; printf failed; exit "$code"; }
+  )" || {
+    [ "$?" = 1 ] && [ "$payload_inode" = failed ] && [ -n "$2" ] &&
+      deleted_bind_payload "$2" "$1" || return 2
+    return 1
+  }
+  valid_bind_inode "$payload_inode" || return 2
 }
 
 target_matches_patched_inode() {
-  patched_inode="$(stat -c '%d:%i' "$URV_PATCHED_PATH" 2>/dev/null)" || return 1
-  target_inode="$(stat -c '%d:%i' "$URV_STOCK_PATH" 2>/dev/null)" || return 1
-  [ -n "$patched_inode" ] && [ "$patched_inode" = "$target_inode" ]
+  target_inode="$(stat -c '%d:%i' "$URV_STOCK_PATH" 2>/dev/null)" && valid_bind_inode "$target_inode" || return 2
+  read_bind_payload_inode "$URV_PATCHED_PATH" "${1:-}" || return $?
+  [ "$payload_inode" = "$target_inode" ] || return 1
+  # The patched inode says nothing about a deleted layer below it.
+  if [ "${1:-}" = shadow ]; then
+    read_bind_payload_inode "$URV_STOCK_SHADOW_PATH" shadow || return $?
+  fi
 }
 
 target_payload_layer_counts() {
@@ -220,128 +366,263 @@ target_payload_layer_counts() {
   shadow_root="$(mountinfo_root_alias "$URV_STOCK_SHADOW_PATH")" || return 1
   awk -v target="$URV_STOCK_PATH" \
     -v patched="$URV_PATCHED_PATH" -v patched_root="$patched_root" \
-    -v shadow="$URV_STOCK_SHADOW_PATH" -v shadow_root="$shadow_root" '
-      $5 == target {
-        separator=0
-        for (i=6; i<=NF; i++) if ($i == "-") { separator=i; break }
-        root=$4
-        source=(separator ? $(separator+2) : "")
-        sub(/\\040\(deleted\)$/, "", root)
-        sub(/\\040\(deleted\)$/, "", source)
-        sub(/ \(deleted\)$/, "", root)
-        sub(/ \(deleted\)$/, "", source)
-        if (root == patched || root == patched_root || source == patched || source == patched_root) patched_count++
-        if (shadow != "" && (root == shadow || root == shadow_root || source == shadow || source == shadow_root)) shadow_count++
+    -v shadow="$URV_STOCK_SHADOW_PATH" -v shadow_root="$shadow_root" "$mountinfo_rows"'
+      {
+        has_patched=has_shadow=0
+        for (field=1; field<=2; field++) {
+          path=(field == 1 ? root : source)
+          deleted=sub(/ \(deleted\)$/, "", path)
+          if (path == patched || path == patched_root) {
+            has_patched=1
+            if (deleted) patched_deleted=1
+          }
+          if (shadow != "" && (path == shadow || path == shadow_root)) {
+            has_shadow=1
+            if (deleted) shadow_deleted=1
+          }
+        }
+        patched_count+=has_patched
+        shadow_count+=has_shadow
       }
-      END { print patched_count+0 ":" shadow_count+0 }
+      END {
+        if (invalid || !has_root) exit 1
+        if (patched_deleted) suffix=(shadow_deleted ? ":both" : ":patched")
+        else if (shadow_deleted) suffix=":shadow"
+        print (patched_count+0) ":" (shadow_count+0) suffix
+      }
     ' /proc/self/mountinfo
+}
+
+# Both redirect and bind checks need a complete, plausible total:owned pair.
+read_redirect_layout() {
+  redirect_layout="$(target_mount_counts)" || return 1
+  case "$redirect_layout" in
+    *[!0-9:]*|:*|*:|*:*:*|0[0-9]*|*:0[0-9]*) return 1 ;;
+    *:*) [ "${redirect_layout%%:*}" -ge "${redirect_layout#*:}" ] 2>/dev/null || return 1 ;;
+    *) return 1 ;;
+  esac
+  # Shared Zygotes skip their own table. Before a stop or rule deletion,
+  # require a root stack we can actually detach. An inode proves one layer only.
+  if [ "${1:-}" = cleanup ]; then
+    [ "${redirect_layout%%:*}" -le 16 ] || return 1
+    [ "${redirect_layout%%:*}" = "${redirect_layout#*:}" ] ||
+      { [ "$redirect_layout" = 1:0 ] && target_matches_urv_inode; }
+  fi
 }
 
 root_mount_layout_valid() {
   if [ "${using_nomount:-0}" = 1 ]; then
-    [ "$(nomount_state)" = owned ] && [ "$(target_mount_counts)" = 0:0 ]
-    return $?
+    layout_rule="$(nomount_state)" || return 2
+    case "$layout_rule" in
+      clear) ;;
+      conflict) return 1 ;;
+      owned) read_redirect_layout || return 2
+             [ "$redirect_layout" = 0:0 ] && return 0 ;;
+      *) return 2 ;;
+    esac
+    # Recheck a missing or covered redirect under the next pass's lock.
+    using_nomount=0
+    return 1
   fi
-  # A redirect can appear while the package lock is released at boot.
+  # A redirect can appear while the package lock is released at boot. Recheck
+  # it through the locked rule preflight, not the bind repair path.
   if find_nomount; then
-    [ "$(nomount_state)" = clear ] || return 1
+    layout_rule="$(nomount_state)" || return 2
+    [ "$layout_rule" = clear ] || return 2
+  elif [ "$?" != 1 ]; then
+    return 2
   fi
-  ownership="$(target_mount_counts)" || return 1
-  total_mounts="${ownership%%:*}"
-  urv_mounts="${ownership##*:}"
+  read_redirect_layout || return 2
+  total_mounts="${redirect_layout%%:*}"
+  urv_mounts="${redirect_layout##*:}"
   required_mounts=1
   [ "$URV_PRESERVE_STOCK" = 1 ] && required_mounts=2
   [ "$total_mounts" -ge "$required_mounts" ] || return 1
   [ "$total_mounts" -le 8 ] || return 1
   [ "$total_mounts" = "$urv_mounts" ] || return 1
-  payload_counts="$(target_payload_layer_counts)" || return 1
+  payload_counts="$(target_payload_layer_counts)" || return 2
+  # Only the locked existing-bind path can detach and verify stock before
+  # canonical repair. Leave a failed stat during a fresh mount pending.
+  deleted_payload=''
+  case "$payload_counts" in
+    *:patched|*:shadow|*:both)
+      [ "${1:-}" != existing ] || deleted_payload=${payload_counts##*:}
+      payload_counts=${payload_counts%:*} ;;
+  esac
+  case "$payload_counts" in [0-8]:[0-8]) ;; *) return 2 ;; esac
   patched_layers="${payload_counts%%:*}"
   shadow_layers="${payload_counts##*:}"
   [ "$patched_layers" -ge 1 ] || return 1
   if [ "$URV_PRESERVE_STOCK" = 1 ]; then
     [ "$shadow_layers" -ge 1 ] || return 1
   fi
-  target_matches_patched_inode
+  target_matches_patched_inode "$deleted_payload"
+}
+
+# A read failure (2) must not be treated as either a successful cleanup or
+# a confirmed mount conflict. Recheck after each stop and before detaching.
+prepare_mount_cleanup() {
+  # A failed fresh bind can still peel its own top layer from a mixed stack.
+  read_redirect_layout "$1" || return 2
+  shift
+  remove_zygote_payload_mounts preflight "$@" || return 2
+  remove_nomount_rule || return $?
+  remove_zygote_payload_mounts || return 2
 }
 
 remove_target_mounts() {
-  remove_nomount_rule || return 1
-  remove_zygote_payload_mounts || return 1
+  prepare_mount_cleanup cleanup "$@" || return $?
   attempts=0
-  while target_is_mounted; do
-    ownership="$(target_mount_counts)" || return 1
-    total_mounts="${ownership%%:*}"
-    urv_mounts="${ownership##*:}"
+  while :; do
+    read_redirect_layout || return 2
+    [ "$redirect_layout" != 0:0 ] || return 0
+    total_mounts="${redirect_layout%%:*}"
+    urv_mounts="${redirect_layout##*:}"
     [ "$total_mounts" = 1 ] && target_matches_urv_inode && urv_mounts=1
     [ "$total_mounts" = "$urv_mounts" ] || return 1
     [ "$attempts" -lt 16 ] || return 1
     if ! umount "$URV_STOCK_PATH"; then
       # Re-check the visible stack before lazy detach. Another root tool can race
       # UPM even while UPM's own package lock is held.
-      ownership="$(target_mount_counts)" || return 1
-      total_mounts="${ownership%%:*}"
-      urv_mounts="${ownership##*:}"
+      read_redirect_layout || return 2
+      [ "$redirect_layout" != 0:0 ] || return 0
+      total_mounts="${redirect_layout%%:*}"
+      urv_mounts="${redirect_layout##*:}"
       [ "$total_mounts" = 1 ] && target_matches_urv_inode && urv_mounts=1
-      if [ "$total_mounts" -gt 0 ]; then
-        [ "$total_mounts" = "$urv_mounts" ] || return 1
-        umount -l "$URV_STOCK_PATH" || return 1
-      fi
+      [ "$total_mounts" = "$urv_mounts" ] || return 1
+      umount -l "$URV_STOCK_PATH" || return 1
     fi
     attempts=$((attempts + 1))
   done
 }
 
 remove_failed_urv_mounts() {
-  remove_nomount_rule || return 1
-  remove_zygote_payload_mounts || return 1
-  ownership="$(target_mount_counts)" || return 1
-  total_mounts="${ownership%%:*}"
-  urv_mounts="${ownership##*:}"
-  [ "$total_mounts" -gt 0 ] || return 0
-  if [ "$total_mounts" = "$urv_mounts" ]; then
-    remove_target_mounts || return 1
+  prepare_mount_cleanup failed || return $?
+  read_redirect_layout || return 2
+  [ "$redirect_layout" != 0:0 ] || return 0
+  if [ "${redirect_layout%%:*}" = "${redirect_layout##*:}" ]; then
+    remove_target_mounts || return $?
   elif target_matches_urv_inode; then
     # The UPM layer is currently on top, so peeling exactly one layer cannot remove a foreign mount.
-    if ! umount "$URV_STOCK_PATH" && target_is_mounted; then
+    if ! umount "$URV_STOCK_PATH"; then
+      read_redirect_layout || return 2
+      [ "$redirect_layout" != 0:0 ] || return 0
       target_matches_urv_inode || return 1
       umount -l "$URV_STOCK_PATH" || return 1
     fi
   fi
-  ownership="$(target_mount_counts)" || return 1
-  [ "${ownership##*:}" = 0 ]
+  read_redirect_layout || return 2
+  [ "$redirect_layout" = 0:0 ]
 }
 
 stop_and_wait() {
   installed_users="$(installed_user_ids)" || return 1
-  stop_package_uids=''
+  # Cleanup may follow an uninstall. Mounting requires the committed user's UID.
+  # Status 1 means observation failed, 2 a confirmed owner or target change,
+  # and 3 a process still present after the stop deadline.
+  if [ "$#" != 0 ]; then
+    # Cleanup passes the full owner snapshot, which can be empty or multiline.
+    if [ "${2:-}" != cleanup ]; then
+      case "$1" in ''|*[!0-9]*) return 2 ;; esac
+    fi
+    [ "$installed_users" = "$1" ] || return 2
+  fi
+  # Android gives each owner the same app ID in a separate 100000-UID range.
+  # Only a confirmed uninstall permits checking process names alone.
+  stop_app_id=-1
   for stop_user in $installed_users; do
     stop_uid_dump="$(timeout 10 pm list packages --user "$stop_user" -U "$URV_PACKAGE" 2>/dev/null)" || return 1
-    stop_user_uid="$(printf '%s\n' "$stop_uid_dump" | awk -v pkg="package:$URV_PACKAGE" '
-      $1 == pkg { for (i=2; i<=NF; i++) if ($i ~ /^uid:[0-9]+$/) { sub(/^uid:/, "", $i); print $i } }
+    stop_user_app_id="$(printf '%s\n' "$stop_uid_dump" | awk -v pkg="$URV_PACKAGE" -v user="$stop_user" '
+      NF != 2 || $1 !~ /^package:[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+$/ || !index($1, pkg) || $2 !~ /^uid:[0-9]+$/ { exit 1 }
+      $1 == "package:" pkg {
+        uid=substr($2, 5) + 0
+        if (found++ || uid > 2147483647 || int(uid / 100000) != user || uid % 100000 == 0) exit 1
+        print uid % 100000
+      }
+      END { if (!found) exit 1 }
     ')" || return 1
-    case "$stop_user_uid" in ''|*[!0-9]*) return 1 ;; esac
-    stop_package_uids="$stop_package_uids $stop_user_uid"
+    [ "$stop_app_id" = -1 ] || [ "$stop_app_id" = "$stop_user_app_id" ] || return 1
+    stop_app_id=$stop_user_app_id
   done
   stop_started="$(awk '{print int($1)}' /proc/uptime)" || return 1
   stop_attempted=0
   while :; do
     process_list="$(timeout 2 /system/bin/ps -A -o UID,ARGS 2>/dev/null)" || return 1
     # Custom manifest process names need UID matching; retain name matching for isolated children.
-    package_processes="$(printf '%s\n' "$process_list" | awk -v pkg="$URV_PACKAGE" -v uids="$stop_package_uids" '
-      BEGIN { count=split(uids, ids, " "); for (i=1; i<=count; i++) owned[ids[i]]=1 }
-      $1 in owned || $2 == pkg || index($2, pkg ":") == 1 { print }
+    package_processes="$(printf '%s\n' "$process_list" | awk -v pkg="$URV_PACKAGE" -v app_id="$stop_app_id" '
+      NR == 1 && $1 == "UID" { next }
+      !NF { next }
+      NF < 2 || $1 !~ /^[0-9]+$/ { exit 1 }
+      { seen=1 }
+      $1 % 100000 == app_id || $2 == pkg || index($2, pkg ":") == 1 { print }
+      END { if (!seen) exit 1 }
     ')" || return 1
-    [ -n "$package_processes" ] || [ "$stop_attempted" = 0 ] || return 0
+    # UID and process discovery can outlive the first ownership check.
+    if [ "$#" != 0 ] && { [ "$stop_attempted" = 1 ] || [ "${2:-}" = redirect ]; }; then
+      installed_users="$(installed_user_ids)" || return 1
+      [ "$installed_users" = "$1" ] || return 2
+    fi
+    if [ "${2:-}" = redirect ]; then
+      # Require the new redirect before every stop and before accepting exit.
+      # A failed read cannot cancel independent proof of drift.
+      redirect_path_ready=0
+      if split_set_matches refresh; then
+        redirect_path_ready=1
+      elif [ "$?" != 2 ]; then
+        return 2
+      fi
+      stop_rule="$(nomount_state)" || stop_rule=unknown
+      case "$stop_rule" in
+        clear) pending_redirect=''; return 2 ;;
+        conflict) return 2 ;;
+      esac
+      read_redirect_layout || return 1
+      [ "$redirect_layout" = 0:0 ] || return 2
+      [ "$redirect_path_ready" = 1 ] && [ "$stop_rule" = owned ] || return 1
+    fi
+    if [ -z "$package_processes" ] && [ "$stop_attempted" = 1 ]; then
+      # No survivor means no next force-stop. Recheck the target before the
+      # caller removes the old mount, mutates stock or accepts a bind stop.
+      case "${2:-}" in
+        fresh|stale|bind) check_bind_target "$2" || return $? ;;
+      esac
+      # A pre-repair stop expects namespace drift. A final stop must prove
+      # every Zygote still sees the repaired bind before it can be retired.
+      [ "${3:-}" != final ] || zygote_mounts_verified || return 1
+      return 0
+    fi
     if [ -z "$installed_users" ]; then
       [ -z "$package_processes" ]
       return $?
     fi
     stop_now="$(awk '{print int($1)}' /proc/uptime)" || return 1
     stop_remaining=$((15 - stop_now + stop_started))
-    [ "$stop_remaining" -gt 0 ] || return 1
+    if [ "$stop_remaining" -le 0 ]; then
+      [ "$stop_attempted" = 1 ] && [ -n "$package_processes" ] && return 3
+      return 1
+    fi
     # Attempt force-stop even when idle to suppress component restarts during mounting.
-    stop_attempted=1
     for installed_user in $installed_users; do
+      # Other managers can change the target before the first stop, between
+      # users or while we wait for a survivor. Recheck each time.
+      if [ "$#" != 0 ] && [ "${2:-}" != redirect ] &&
+         { [ "$stop_attempted" = 1 ] || [ -n "${2:-}" ]; }; then
+        if [ "${2:-}" = cleanup ]; then
+          stop_owners="$(installed_user_ids)" || return 1
+          [ "$stop_owners" = "$1" ] || return 2
+          check_user_cleanup_rules && remove_zygote_payload_mounts preflight || return 1
+          read_redirect_layout cleanup || return 1
+        else
+          if [ "${2:-}" = bind ] && [ "$stop_attempted" = 1 ]; then
+            remove_zygote_payload_mounts preflight rebind || return 1
+          fi
+          check_bind_target "${2:-stale}" || return $?
+        fi
+        stop_now="$(awk '{print int($1)}' /proc/uptime)" || return 1
+        stop_remaining=$((15 - stop_now + stop_started))
+        [ "$stop_remaining" -gt 0 ] || return 1
+      fi
+      stop_attempted=1
       # HyperOS can reject ActivityManager Binder calls while boot is settling.
       # Check the actual processes and retry within one deadline, even if am fails.
       timeout "$stop_remaining" am force-stop --user "$installed_user" "$URV_PACKAGE" ||
@@ -354,9 +635,13 @@ stop_and_wait() {
   done
 }
 
-zygote_pids() {
-  { pidof zygote64 2>/dev/null || true; pidof zygote 2>/dev/null || true; } |
-    tr ' ' '\n' | awk '/^[0-9]+$/ && $0 > 1' | sort -n -u
+# Only confirmed drift requires repair. Keep a survivor or a failed
+# process inspection pending without reporting a failure during retries.
+record_pending_stop() {
+  case "$1" in
+    2) using_nomount=0; write_boot_status REPAIR_REQUIRED ;;
+    *) write_boot_status DEFERRED ;;
+  esac
 }
 
 validate_zygote() {
@@ -369,113 +654,117 @@ validate_zygote() {
 }
 
 live_zygote_pids() {
-  for pid in $(zygote_pids); do
-    validate_zygote "$pid" && echo "$pid"
-  done | paste -sd ' ' -
+  # Verification and cleanup both need a complete snapshot of both ABIs.
+  live_pids=''
+  for zygote_name in zygote64 zygote; do
+    candidates="$(pidof "$zygote_name" 2>&1)" || {
+      # Only a silent no-match identifies an absent ABI.
+      [ "$?" = 1 ] && [ -z "$candidates" ] && continue
+      return 2
+    }
+    case "$candidates" in *[!0-9[:space:]]*) return 2 ;; esac
+    set -- $candidates
+    [ "$#" -gt 0 ] || return 2
+    for candidate do
+      [ "$candidate" -gt 1 ] && validate_zygote "$candidate" || return 2
+      live_pids="$live_pids $candidate"
+    done
+  done
+  [ -n "$live_pids" ] || return 2
+  printf '%s\n' $live_pids | sort -nu
 }
 
 namespace_mount_ownership() {
   pid="$1"
-  allowed_sources="$(known_mount_sources)" || return 1
-  URV_ALLOWED_SOURCES="$allowed_sources" nsenter --mount="/proc/$pid/ns/mnt" -- awk \
-    -v target="$URV_STOCK_PATH" '
-      BEGIN { count=split(ENVIRON["URV_ALLOWED_SOURCES"], candidates, "\n") }
-      $5 == target {
+  # Rollback, backup and legacy layers are removable, not current payloads.
+  case "${2:-}" in
+    payload|shadow)
+      patched_root="$(mountinfo_root_alias "$URV_PATCHED_PATH")" || return 1
+      shadow_root="$(mountinfo_root_alias "$URV_STOCK_SHADOW_PATH")" || return 1
+      allowed_sources='' ;;
+    *) allowed_sources="$(known_mount_sources)" || return 1 ;;
+  esac
+  # Deleted sources identify stale layers for cleanup, never a healthy bind.
+  URV_NS_PATCHED="$URV_PATCHED_PATH" URV_NS_PATCHED_ROOT="${patched_root:-}" \
+  URV_NS_SHADOW="$URV_STOCK_SHADOW_PATH" URV_NS_SHADOW_ROOT="${shadow_root:-}" \
+  URV_ALLOWED_SOURCES="$allowed_sources" URV_NS_MODE="${2:-verify}" \
+    nsenter --mount="/proc/$pid/ns/mnt" -- awk -v target="$URV_STOCK_PATH" "$mountinfo_rows"'
+      BEGIN {
+        count=split(ENVIRON["URV_ALLOWED_SOURCES"], candidates, "\n")
+        mode=ENVIRON["URV_NS_MODE"]
+        cleanup=(mode == "cleanup")
+        patched=ENVIRON["URV_NS_PATCHED"]
+        patched_root=ENVIRON["URV_NS_PATCHED_ROOT"]
+        shadow=ENVIRON["URV_NS_SHADOW"]
+        shadow_root=ENVIRON["URV_NS_SHADOW_ROOT"]
+      }
+      {
         total++
-        separator=0
-        for (i=1; i<=NF; i++) if ($i == "-") { separator=i; break }
-        root=$4
-        source=(separator > 0 ? $(separator+2) : "")
-        matched=0
+        deleted=sub(/ \(deleted\)$/, "", root)
+        deleted+=sub(/ \(deleted\)$/, "", source)
+        if (deleted && !cleanup) next
+        if (mode == "payload" || mode == "shadow") {
+          if (root == patched || root == patched_root || source == patched || source == patched_root) patches++
+          else if (shadow != "" && (root == shadow || root == shadow_root ||
+              source == shadow || source == shadow_root)) shadows++
+          next
+        }
         for (candidate=1; candidate<=count; candidate++) {
           if (root == candidates[candidate] || source == candidates[candidate]) {
-            matched=1
+            owned++
             break
           }
         }
-        if (matched) owned++
       }
-      END { print total+0 ":" owned+0 }
+      END {
+        if (invalid || !has_root) exit 1
+        if (mode == "payload" && patches == 1 && shadows <= 1) owned=patches+shadows
+        if (mode == "shadow") owned=shadows
+        if (!cleanup) print total+0 ":" owned+0
+        else if (!total) print "clear"
+        else if (!owned && total == 1) print "foreign"
+        else if (total == owned && total <= 16) print "owned"
+        else exit 1
+      }
     ' /proc/self/mountinfo
 }
 
 namespace_matches_payload() {
   pid="$1"
-  namespace_splits_match "$pid" || return 1
-  ownership="$(namespace_mount_ownership "$pid")" || return 1
+  namespace_splits_match "$pid" || return $?
+  ownership="$(namespace_mount_ownership "$pid" payload)" && [ -n "$ownership" ] || return 2
   expected_ownership="1:1"
   [ "$URV_PRESERVE_STOCK" = 1 ] && expected_ownership="2:2"
   [ "$ownership" = "$expected_ownership" ] || return 1
-  source_inode="$(stat -c '%d:%i' "$URV_PATCHED_PATH" 2>/dev/null)" || return 1
-  target_inode="$(nsenter --mount="/proc/$pid/ns/mnt" -- stat -c '%d:%i' "$URV_STOCK_PATH" 2>/dev/null)" || return 1
+  source_inode="$(stat -c '%d:%i' "$URV_PATCHED_PATH" 2>/dev/null)" || return 2
+  target_inode="$(nsenter --mount="/proc/$pid/ns/mnt" -- stat -c '%d:%i' "$URV_STOCK_PATH" 2>/dev/null)" || return 2
+  valid_bind_inode "$source_inode" && valid_bind_inode "$target_inode" || return 2
   [ "$source_inode" = "$target_inode" ] || return 1
-  mounted_hash="$(nsenter --mount="/proc/$pid/ns/mnt" -- sha256sum "$URV_STOCK_PATH" 2>/dev/null | awk '{print $1}')" || return 1
+  mounted_hash="$(apk_hash nsenter --mount="/proc/$pid/ns/mnt" -- sha256sum "$URV_STOCK_PATH")" || return 2
   [ "$mounted_hash" = "$URV_PATCHED_SHA256" ]
 }
 
 namespace_matches_shadow() {
   pid="$1"
   [ "$URV_PRESERVE_STOCK" = 1 ] || return 1
-  ownership="$(namespace_mount_ownership "$pid")" || return 1
+  ownership="$(namespace_mount_ownership "$pid" shadow)" && [ -n "$ownership" ] || return 2
   [ "$ownership" = "1:1" ] || return 1
-  source_inode="$(stat -c '%d:%i' "$URV_STOCK_SHADOW_PATH" 2>/dev/null)" || return 1
-  target_inode="$(nsenter --mount="/proc/$pid/ns/mnt" -- stat -c '%d:%i' "$URV_STOCK_PATH" 2>/dev/null)" || return 1
+  source_inode="$(stat -c '%d:%i' "$URV_STOCK_SHADOW_PATH" 2>/dev/null)" || return 2
+  target_inode="$(nsenter --mount="/proc/$pid/ns/mnt" -- stat -c '%d:%i' "$URV_STOCK_PATH" 2>/dev/null)" || return 2
+  valid_bind_inode "$source_inode" && valid_bind_inode "$target_inode" || return 2
   [ "$source_inode" = "$target_inode" ]
 }
 
-namespace_target_is_mounted() {
-  pid="$1"
-  nsenter --mount="/proc/$pid/ns/mnt" -- awk -v target="$URV_STOCK_PATH" \
-    '$5 == target { found=1 } END { exit !found }' /proc/self/mountinfo
-}
-
 namespace_target_clear() {
-  ! namespace_target_is_mounted "$1"
-}
-
-namespace_visible_matches_urv_inode() {
-  pid="$1"
-  target_inode="$(nsenter --mount="/proc/$pid/ns/mnt" -- stat -c '%d:%i' "$URV_STOCK_PATH" 2>/dev/null)" || return 1
-  rollback_path="${MODDIR%/*}/.$URV_PACKAGE-revanced.urv-rollback/$URV_PACKAGE.apk"
-  backup_path="/data/adb/urv/transactions/$URV_PACKAGE/backup/module/$URV_PACKAGE.apk"
-  rollback_shadow_path="${MODDIR%/*}/.$URV_PACKAGE-revanced.urv-rollback/$URV_PACKAGE-stock.apk"
-  backup_shadow_path="/data/adb/urv/transactions/$URV_PACKAGE/backup/module/$URV_PACKAGE-stock.apk"
-  legacy_path="/data/adb/revanced/$URV_PACKAGE/$URV_PACKAGE.apk"
-  for source in "$URV_PATCHED_PATH" "$URV_STOCK_SHADOW_PATH" "$rollback_path" "$backup_path" \
-      "$rollback_shadow_path" "$backup_shadow_path" "$legacy_path"; do
-    [ -f "$source" ] || continue
-    [ "$(stat -c '%d:%i' "$source" 2>/dev/null)" = "$target_inode" ] && return 0
-  done
-  return 1
-}
-
-namespace_has_urv_layer() {
-  pid="$1"
-  allowed_sources="$(known_mount_sources)" || return 1
-  URV_ALLOWED_SOURCES="$allowed_sources" nsenter --mount="/proc/$pid/ns/mnt" -- awk -v target="$URV_STOCK_PATH" '
-    BEGIN { count=split(ENVIRON["URV_ALLOWED_SOURCES"], candidates, "\n") }
-    $5 == target {
-      separator=0
-      for (i=1; i<=NF; i++) if ($i == "-") { separator=i; break }
-      root=$4
-      source=(separator > 0 ? $(separator+2) : "")
-      sub(/\\040\(deleted\)$/, "", root)
-      sub(/\\040\(deleted\)$/, "", source)
-      sub(/ \(deleted\)$/, "", root)
-      sub(/ \(deleted\)$/, "", source)
-      for (candidate=1; candidate<=count; candidate++) {
-        if (root == candidates[candidate] || source == candidates[candidate]) owned=1
-      }
-    }
-    END { exit !owned }
-  ' /proc/self/mountinfo
+  ownership="$(namespace_mount_ownership "$1")" && [ -n "$ownership" ] || return 2
+  [ "$ownership" = 0:0 ]
 }
 
 mount_and_verify_zygotes() {
   preflight_stable=0
   preflight_attempt=0
   while [ "$preflight_attempt" -lt 20 ]; do
-    before="$(live_zygote_pids)"
+    before="$(live_zygote_pids)" || return 2
     if [ -z "$before" ]; then
       preflight_attempt=$((preflight_attempt + 1))
       sleep 0.1
@@ -486,15 +775,17 @@ mount_and_verify_zygotes() {
     # temporarily covering a mount owned by another root tool.
     for pid in $before; do
       validate_zygote "$pid" || { zygote_changed=1; continue; }
-      namespace_splits_match "$pid" || return 1
-      if ! namespace_matches_payload "$pid" &&
-         ! namespace_matches_shadow "$pid" &&
-         ! namespace_target_clear "$pid"; then
-        validate_zygote "$pid" || { zygote_changed=1; continue; }
-        return 1
-      fi
+      namespace_splits_match "$pid" || return $?
+      namespace_matches_payload "$pid" && continue
+      [ "$?" = 1 ] || return 2
+      namespace_matches_shadow "$pid" && continue
+      [ "$?" = 1 ] || return 2
+      namespace_target_clear "$pid" && continue
+      [ "$?" = 1 ] || return 2
+      validate_zygote "$pid" || { zygote_changed=1; continue; }
+      return 1
     done
-    after="$(live_zygote_pids)"
+    after="$(live_zygote_pids)" || return 2
     if [ "$zygote_changed" = 0 ] && [ "$before" = "$after" ]; then
       preflight_stable=1
       break
@@ -502,12 +793,12 @@ mount_and_verify_zygotes() {
     preflight_attempt=$((preflight_attempt + 1))
     sleep 0.1
   done
-  [ "$preflight_stable" = 1 ] || return 1
+  [ "$preflight_stable" = 1 ] || return 2
 
   mount_stable=0
   mount_attempt=0
   while [ "$mount_attempt" -lt 20 ]; do
-    pids="$(live_zygote_pids)"
+    pids="$(live_zygote_pids)" || return 2
     if [ -z "$pids" ]; then
       mount_attempt=$((mount_attempt + 1))
       sleep 0.1
@@ -516,10 +807,13 @@ mount_and_verify_zygotes() {
     zygote_changed=0
     for pid in $pids; do
       validate_zygote "$pid" || { zygote_changed=1; continue; }
-      if ! namespace_matches_payload "$pid"; then
+      namespace_matches_payload "$pid" || {
+        [ "$?" = 1 ] || return 2
         shadow_ready=0
-        if [ "$URV_PRESERVE_STOCK" = 1 ] && namespace_matches_shadow "$pid"; then
+        if namespace_matches_shadow "$pid"; then
           shadow_ready=1
+        elif [ "$?" = 2 ]; then
+          return 2
         elif namespace_target_clear "$pid"; then
           if [ "$URV_PRESERVE_STOCK" = 1 ]; then
             if ! nsenter --mount="/proc/$pid/ns/mnt" -- mount -o bind "$URV_STOCK_SHADOW_PATH" "$URV_STOCK_PATH"; then
@@ -529,6 +823,7 @@ mount_and_verify_zygotes() {
             shadow_ready=1
           fi
         else
+          [ "$?" = 1 ] || return 2
           validate_zygote "$pid" || { zygote_changed=1; continue; }
           return 1
         fi
@@ -542,13 +837,14 @@ mount_and_verify_zygotes() {
           validate_zygote "$pid" || { zygote_changed=1; continue; }
           return 1
         fi
-      fi
-      if ! namespace_matches_payload "$pid"; then
+      }
+      namespace_matches_payload "$pid" || {
+        [ "$?" = 1 ] || return 2
         validate_zygote "$pid" || { zygote_changed=1; continue; }
         return 1
-      fi
+      }
     done
-    after="$(live_zygote_pids)"
+    after="$(live_zygote_pids)" || return 2
     if [ "$zygote_changed" = 0 ] && [ "$pids" = "$after" ]; then
       mount_stable=1
       break
@@ -556,35 +852,82 @@ mount_and_verify_zygotes() {
     mount_attempt=$((mount_attempt + 1))
     sleep 0.1
   done
-  [ "$mount_stable" = 1 ]
+  [ "$mount_stable" = 1 ] || return 2
+}
+
+mount_namespace_id() {
+  link="$(readlink "/proc/$1/ns/mnt")" || return 1
+  ns_id="${link#mnt:\[}"
+  ns_id="${ns_id%\]}"
+  case "$ns_id" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$link" = "mnt:[$ns_id]" ] || return 1
+  printf '%s\n' "$ns_id"
+}
+
+cleanup_namespaces() {
+  pids="$(live_zygote_pids)" && [ -n "$pids" ] || return 1
+  for pid in $pids; do
+    ns_id="$(mount_namespace_id "$pid")" || return 1
+    printf '%s:%s\n' "$pid" "$ns_id"
+  done
+}
+
+same_zygote_namespace() {
+  validate_zygote "$1" && current_namespace="$(mount_namespace_id "$1")" && [ "$current_namespace" = "$2" ]
+}
+
+# A single unrecognized source can still be an alias of a UPM payload.
+# Never use the visible inode to authorize a stack with unknown lower layers.
+resolve_zygote_stack() {
+  if [ "$stack" = foreign ]; then
+    if target_matches_urv_inode nsenter --mount="/proc/$1/ns/mnt" --; then
+      stack=owned
+    else
+      [ "$?" = 1 ] || return 1
+    fi
+  fi
+  same_zygote_namespace "$1" "$2"
 }
 
 remove_zygote_payload_mounts() {
-  for pid in $(zygote_pids); do
-    validate_zygote "$pid" || continue
-    [ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/$pid/ns/mnt)" ] || continue
+  cleanup_before="$(cleanup_namespaces)" || return 1
+  root_namespace="$(mount_namespace_id self)" || return 1
+  for entry in $cleanup_before; do
+    pid=${entry%%:*}
+    namespace=${entry#*:}
+    validate_zygote "$pid" || return 1
+    [ "$root_namespace" != "$namespace" ] || continue
     attempts=0
-    while namespace_target_is_mounted "$pid"; do
-      if namespace_visible_matches_urv_inode "$pid"; then
-        [ "$attempts" -lt 16 ] || return 1
-        if ! nsenter --mount="/proc/$pid/ns/mnt" -- umount "$URV_STOCK_PATH" &&
-           namespace_target_is_mounted "$pid"; then
-          # Match Manager cleanup semantics: prove the visible layer is still UPM-owned
-          # immediately before using lazy detach.
-          namespace_visible_matches_urv_inode "$pid" || return 1
-          nsenter --mount="/proc/$pid/ns/mnt" -- umount -l "$URV_STOCK_PATH" || return 1
-        fi
-        attempts=$((attempts + 1))
-      elif namespace_has_urv_layer "$pid"; then
-        # A foreign layer hides a UPM layer. Do not peel another owner's mount.
-        return 1
-      else
-        # A foreign-only mount is unrelated to UPM and must remain untouched.
-        break
+    while :; do
+      same_zygote_namespace "$pid" "$namespace" || return 1
+      stack="$(namespace_mount_ownership "$pid" cleanup)" || return 1
+      # Recheck the namespace after the table and any inode reads.
+      resolve_zygote_stack "$pid" "$namespace" || return 1
+      case "$stack" in
+        clear) break ;;
+        foreign)
+          # Nothing of ours to detach here. Only a planned rebind needs a
+          # clear target. A failed bind elsewhere still needs to be unwound.
+          [ "${2:-}" != rebind ] || return 1
+          break ;;
+        owned) [ "${1:-}" != preflight ] || break ;;
+        *) return 1 ;;
+      esac
+      [ "$attempts" -lt 16 ] || return 1
+      if ! nsenter --mount="/proc/$pid/ns/mnt" -- umount "$URV_STOCK_PATH"; then
+        # A failed detach can race another root tool. Check the same namespace
+        # and every layer again before requesting a lazy detach.
+        same_zygote_namespace "$pid" "$namespace" || return 1
+        stack="$(namespace_mount_ownership "$pid" cleanup)" || return 1
+        resolve_zygote_stack "$pid" "$namespace" || return 1
+        [ "$stack" != clear ] || break
+        [ "$stack" = owned ] || return 1
+        nsenter --mount="/proc/$pid/ns/mnt" -- umount -l "$URV_STOCK_PATH" || return 1
       fi
+      attempts=$((attempts + 1))
     done
-    namespace_has_urv_layer "$pid" && return 1
   done
+  cleanup_after="$(cleanup_namespaces)" && [ "$cleanup_before" = "$cleanup_after" ] || return 1
   return 0
 }
 
@@ -610,18 +953,47 @@ load_state() {
 }
 
 load_state || exit 0
+# Keep the first transaction even if lock setup fails before the readiness wait.
+original_transaction="${original_transaction:-$URV_TRANSACTION_ID}"
 locked_package="$URV_PACKAGE"
 
 lock_dir="/data/adb/urv/locks"
 lock_path="$lock_dir/$URV_PACKAGE.lock.d"
 lock_owner="$lock_path/owner"
 transaction_dir="/data/adb/urv/transactions/$URV_PACKAGE"
-boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" || boot_id=''
 boot_started_epoch="$(date +%s 2>/dev/null || echo 0)"
 boot_started_uptime="$(awk '{print int($1)}' /proc/uptime)"
 mkdir -p "$transaction_dir" || exit 0
 
 write_boot_status() {
+  # A bind retry must leave Manager's exact checkpoint intact while waiting
+  # for the lock, inspecting the mount or deferring an inconclusive read.
+  if [ -n "${pending_bind_stop:-}" ]; then
+    case "$1:${boot_status:-}" in
+      WAITING_*|DEFERRED:WAITING_*|DEFERRED:VERIFYING) boot_status=$1; return 0 ;;
+      VERIFYING:*)
+        if [ "$pending_bind_stop" = "$URV_TRANSACTION_ID" ]; then boot_status=$1; return 0; fi
+        pending_bind_stop='' ;;
+    esac
+  fi
+  # Manager may have restored this transaction and acknowledged the current
+  # checkpoint while we waited. Progress alone must not reopen that stop.
+  # This never grants a handoff or verifies a mount. MOUNTING retires the ack.
+  case "$1:${boot_status:-}" in
+    WAITING_*|VERIFYING:*|DEFERRED:WAITING_*|DEFERRED:VERIFYING)
+      status_ack="$transaction_dir/nomount-stop-ack"
+      status_file="$transaction_dir/boot-status"
+      if [ -f "$status_ack" ] && [ ! -L "$status_ack" ] && [ -f "$status_file" ] && [ ! -L "$status_file" ] &&
+         [ -n "$boot_id" ] && [ -n "$URV_TRANSACTION_ID" ] &&
+         grep -Fxq "boot_id=$boot_id" "$status_file" && grep -Fxq "transaction_id=$URV_TRANSACTION_ID" "$status_file"; then
+        # On a comparison error leave the evidence for Manager to read again.
+        if cmp "$status_file" "$status_ack" >/dev/null 2>&1 || [ "$?" != 1 ]; then
+          boot_status=$1
+          return 0
+        fi
+      fi ;;
+  esac
   status_epoch="$(date +%s 2>/dev/null || echo 0)"
   status_elapsed_ms="$(awk '{printf "%.0f", $1 * 1000}' /proc/uptime)" || return 1
   status_uptime=$((status_elapsed_ms / 1000))
@@ -633,7 +1005,11 @@ write_boot_status() {
       printf 'boot_id=%s\nsource=service\ntransaction_id=%s\n' "$boot_id" "$URV_TRANSACTION_ID"
       printf 'started_epoch_seconds=%s\nupdated_epoch_seconds=%s\nelapsed_seconds=%s\n' \
         "$boot_started_epoch" "$status_epoch" "$((status_uptime - boot_started_uptime))"
-    } >"$status_temp" && mv -f "$status_temp" "$transaction_dir/boot-status"
+    } >"$status_temp" && [ ! -d "$transaction_dir/boot-status" ] &&
+      mv -f "$status_temp" "$transaction_dir/boot-status" &&
+      # Two mutations can produce identical timestamps. Retire the old proof
+      # under the package lock before allowing a new mount to start.
+      { [ "$1" != MOUNTING ] || rm -f "$transaction_dir/nomount-stop-ack"; }
   ) || {
     rm -f "$status_temp"
     log_status "Unable to record boot recovery status: $1"
@@ -680,11 +1056,29 @@ notify_boot_result() {
 }
 
 finish_boot_service() {
-  case "$boot_status" in
-    WAITING_*|VERIFYING|MOUNTING) write_boot_status DEFERRED ;;
+  case "${boot_status:-}" in
+    ''|WAITING_*|VERIFYING|MOUNTING) write_boot_status DEFERRED || boot_status=DEFERRED ;;
   esac
-  # Publish the final pass result, not an early verification checkpoint.
-  (umask 077; printf '%s\n' "$boot_status" >"$MODDIR/boot-result") ||
+  [ "${1:-}" != checkpoint ] || return 0
+  # A fresh pass would stop the app and tear down the live redirect. Leave
+  # its checkpoint and user feedback intact for Manager's non-destructive check.
+  pass_result="$boot_status"
+  case "${using_nomount:-0}:$boot_status" in
+    1:DEFERRED|1:REPAIR_REQUIRED) pass_result=NOMOUNT_HANDOFF ;;
+    0:DEFERRED|0:REPAIR_REQUIRED)
+      # A fresh shell cannot infer a completed stop from a healthy namespace.
+      [ -z "${pending_bind_stop:-}" ] || pass_result="BIND_STOP_PENDING:$pending_bind_stop" ;;
+  esac
+  (
+    umask 077
+    {
+      printf '%s\n' "$pass_result" || exit 1
+      if [ -n "${original_transaction:-}" ]; then
+        # The first line remains the pass result. Only the launcher reads the IDs.
+        printf '%s\n' "$original_transaction" "${pending_redirect:-}"
+      fi
+    } >"$MODDIR/boot-result"
+  ) ||
     log_status "Unable to record the boot recovery pass result"
   notify_boot_result
 }
@@ -792,11 +1186,73 @@ if [ -f "$transaction_dir/active.json" ]; then
   exit 0
 fi
 
+# These checks return 1 for a mismatch and 2 for an inconclusive inspection.
+# Check the producer before parsing, including for reads inside a namespace.
+apk_hash() {
+  hash_line="$("$@" 2>/dev/null)" || return 2
+  hash_value="${hash_line%% *}"
+  case "$hash_value" in ''|*[!0-9a-f]*) return 2 ;; esac
+  [ "${#hash_value}" = 64 ] || return 2
+  # The last argument is the input path, even for timeout and nsenter.
+  for hash_file in "$@"; do :; done
+  case "$hash_line" in
+    "$hash_value"|"$hash_value  $hash_file"|"$hash_value $hash_file"|"$hash_value *$hash_file") ;;
+    *) return 2 ;;
+  esac
+  printf '%s\n' "$hash_value"
+}
+
+mounted_hashes_match() {
+  for payload in patched shadow; do
+    if [ "$payload" = patched ]; then
+      hash_path="$URV_STOCK_PATH"
+      hash_expected="$URV_PATCHED_SHA256"
+    else
+      [ "$URV_PRESERVE_STOCK" = 1 ] || break
+      hash_path="$URV_STOCK_SHADOW_PATH"
+      hash_expected="$URV_STOCK_SHADOW_SHA256"
+    fi
+    hash_value="$(apk_hash sha256sum "$hash_path")" || return 2
+    [ "$hash_value" = "$hash_expected" ] || return 1
+  done
+  return 0
+}
+
+read_apk_paths() {
+  # Cleanup may try another owner after a failed command (1), but must not
+  # use a malformed successful response (2) to rule out a competing mount.
+  path_dump="$(timeout 10 pm path --user "${1:-$URV_USER_ID}" "$URV_PACKAGE" 2>/dev/null)" || return 1
+  # A valid base followed by a partial row is not proof of a new split.
+  # Validate every row before publishing either the base or the count.
+  path_summary="$(printf '%s\n' "$path_dump" | awk -F/ '
+    $0 !~ /^package:\/[^[:cntrl:]:]+\.apk$/ || /\/\// || /\/\.\.?\// ||
+      $NF == ".apk" || seen[$0]++ { exit 1 }
+    {
+      directory=substr($0, 1, length($0)-length($NF))
+      if (NR == 1) { first=$0; parent=directory }
+      else if (directory != parent) exit 1
+    }
+    $NF == "base.apk" { base=$0 }
+    $NF !~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*\.apk$/ { invalid_split=1 }
+    END {
+      # A single package-directory row can be a split. Only a monolithic
+      # APK outside these install roots can have a name other than base.apk.
+      if (!NR || (NR > 1 && (!base || invalid_split))) exit 1
+      if (!base && first ~ /^package:\/(data\/app|mnt\/expand\/[^\/]+\/app)\//) exit 1
+      print NR ":" (base ? base : first)
+    }
+  ')" || return 2
+  path_count=${path_summary%%:*}
+  apk_base=${path_summary#*:package:}
+  [ -n "$apk_base" ] && [ "$apk_base" != "$path_summary" ] || return 2
+}
+
 split_set_matches() {
   if [ "${1:-}" = refresh ]; then
-    path_dump="$(timeout 10 pm path --user "$URV_USER_ID" "$URV_PACKAGE" 2>/dev/null)" || return 1
-    printf '%s\n' "$path_dump" | grep -Fx "package:$current_path" >/dev/null || return 1
-    path_count="$(printf '%s\n' "$path_dump" | grep -c '^package:')"
+    read_apk_paths || return 2
+    # A moved base (3) invalidates the rule preflight. Unlike a split
+    # mismatch (1) or unreadable path (2), it needs a new target check.
+    [ "$apk_base" = "$current_path" ] || return 3
   fi
   split_count=0
   seen_splits=' '
@@ -810,8 +1266,8 @@ split_set_matches() {
     seen_splits="$seen_splits$split_name "
     split_path="${current_path%/*}/$split_name"
     printf '%s\n' "$path_dump" | grep -Fx "package:$split_path" >/dev/null || return 1
-    actual_split_hash="$(timeout 60 sha256sum "$split_path" 2>/dev/null)" || return 1
-    [ "${actual_split_hash%% *}" = "$split_hash" ] || return 1
+    actual_split_hash="$(apk_hash timeout 60 sha256sum "$split_path")" || return 2
+    [ "$actual_split_hash" = "$split_hash" ] || return 1
     split_count=$((split_count + 1))
   done
   [ "$path_count" = "$((split_count + 1))" ] || return 1
@@ -826,45 +1282,67 @@ split_set_matches() {
 namespace_splits_match() {
   for entry in ${URV_STOCK_SPLITS:-}; do
     split_path="${URV_STOCK_PATH%/*}/${entry%%:*}"
-    split_source_inode="$(stat -c '%d:%i' "$split_path" 2>/dev/null)" || return 1
-    split_target_inode="$(nsenter --mount="/proc/$1/ns/mnt" -- stat -c '%d:%i' "$split_path" 2>/dev/null)" || return 1
+    split_source_inode="$(stat -c '%d:%i' "$split_path" 2>/dev/null)" || return 2
+    split_target_inode="$(nsenter --mount="/proc/$1/ns/mnt" -- stat -c '%d:%i' "$split_path" 2>/dev/null)" || return 2
+    valid_bind_inode "$split_source_inode" && valid_bind_inode "$split_target_inode" || return 2
     [ "$split_source_inode" = "$split_target_inode" ] || return 1
   done
   return 0
 }
 
+package_snapshot_matches() {
+  [ "$current_path" = "$URV_STOCK_PATH" ] &&
+    [ "$current_version_name" = "$URV_VERSION_NAME" ] &&
+    [ "$current_version_code" = "$URV_VERSION_CODE" ] &&
+    [ "$current_enabled" = "$URV_ENABLED" ] && [ "$split_compatible" = 1 ]
+}
+
 read_package_state() {
+  # A later unavailable field cannot erase a mismatch we already observed.
+  package_drift=0
   installed_users="$(installed_user_ids)" || return 1
-  # A successful ownership query can prove removal without querying an absent app.
-  if ! echo "$installed_users" | grep -Fx "$URV_USER_ID" >/dev/null; then
-    # Early PackageManager queries can see an incomplete package registry.
-    [ "$(getprop sys.boot_completed 2>/dev/null)" = 1 ] || return 1
+  # An extra owner is enough to require cleanup. Do not let an unrelated
+  # path lookup hide it. Only trust an absent owner after boot completes.
+  if [ "$installed_users" != "$URV_USER_ID" ]; then
+    [ "$(getprop sys.boot_completed 2>/dev/null)" = 1 ] ||
+      echo "$installed_users" | grep -Fx "$URV_USER_ID" >/dev/null || return 1
     return 0
   fi
-  path_dump="$(timeout 10 pm path --user "$URV_USER_ID" "$URV_PACKAGE" 2>/dev/null)" || return 1
-  current_path="$(printf '%s\n' "$path_dump" | awk -F/ '/^package:/ && $NF ~ /^base/ { sub(/^package:/, ""); print; exit }')"
-  [ -n "$current_path" ] || current_path="$(printf '%s\n' "$path_dump" | sed -n 's/^package://p' | head -n 1)"
-  [ -n "$current_path" ] || return 1
-  path_count="$(echo "$path_dump" | grep -c '^package:')"
-  split_compatible=0
-  split_set_matches && split_compatible=1
+  read_apk_paths || return 1
+  current_path=$apk_base
+  [ "$current_path" = "$URV_STOCK_PATH" ] || package_drift=1
+  split_compatible=1
+  split_set_matches || {
+    [ "$?" = 1 ] || return 1
+    split_compatible=0
+    package_drift=1
+  }
   version_dump="$(timeout 10 dumpsys package "$URV_PACKAGE" 2>/dev/null)" || return 1
   current_version_name="$(echo "$version_dump" | sed -n 's/^[[:space:]]*versionName=//p' | head -n 1)"
-  current_version_code="$(echo "$version_dump" | sed -n 's/^[[:space:]]*versionCode=\([0-9]*\).*/\1/p' | head -n 1)"
+  # Require a complete numeric token, followed only by an optional field separator.
+  current_version_code="$(printf '%s\n' "$version_dump" | awk '
+    /^[[:space:]]*versionCode=/ {
+      value=$0
+      sub(/^[[:space:]]*versionCode=/, "", value)
+      if (value !~ /^[0-9]+([ \t].*)?$/) exit 1
+      sub(/[ \t].*$/, "", value)
+      print value
+      exit
+    }
+  ')" || return 1
   [ -n "$current_version_name" ] && [ -n "$current_version_code" ] || return 1
+  [ "$current_version_name" = "$URV_VERSION_NAME" ] &&
+    [ "$current_version_code" = "$URV_VERSION_CODE" ] || package_drift=1
   disabled_packages="$(timeout 10 pm list packages -d --user "$URV_USER_ID" "$URV_PACKAGE" 2>/dev/null)" || return 1
-  if echo "$disabled_packages" | grep -Fx "package:$URV_PACKAGE" >/dev/null; then
-    current_enabled=0
-  else
-    current_enabled=1
-  fi
+  enabled_snapshot="$(printf '%s\n' "$disabled_packages" | awk -v pkg="$URV_PACKAGE" '
+    $0 != "" && ($0 !~ /^package:[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+$/ || !index($0, pkg)) { exit 1 }
+    $0 == "package:" pkg { if (disabled++) exit 1 }
+    END { print (disabled ? 0 : 1) }
+  ')" || return 1
+  current_enabled=$enabled_snapshot
   if [ "$(getprop sys.boot_completed 2>/dev/null)" != 1 ]; then
     # Mount early only from a matching snapshot; defer negative conclusions until boot completes.
-    [ "$current_path" = "$URV_STOCK_PATH" ] &&
-      [ "$current_version_name" = "$URV_VERSION_NAME" ] &&
-      [ "$current_version_code" = "$URV_VERSION_CODE" ] &&
-      [ "$current_enabled" = "$URV_ENABLED" ] &&
-      [ "$split_compatible" = 1 ] || return 1
+    package_snapshot_matches || return 1
   fi
 }
 
@@ -914,22 +1392,70 @@ acquire_ready_package_lock() {
   return 1
 }
 
+# Check both targets against the locked snapshot. Only stale cleanup may
+# start with an owned redirect or a previously confirmed package move.
+check_bind_target() {
+  read_apk_paths "$URV_USER_ID" || return 1
+  [ "$apk_base" = "$current_path" ] || return 1
+  [ "${1:-}" = stale ] || [ "$apk_base" = "$URV_STOCK_PATH" ] || return 1
+  if find_nomount; then
+    bind_rule="$(nomount_state "$apk_base")" || return 1
+    case "$bind_rule:${1:-}" in
+      clear:*|owned:stale) ;;
+      conflict:fresh|conflict:stale) return 2 ;;
+      *) return 1 ;;
+    esac
+  elif [ "$?" != 1 ]; then
+    return 1
+  fi
+  case "${1:-}" in
+    fresh|shadow)
+      split_set_matches && remove_zygote_payload_mounts preflight rebind && read_redirect_layout || return 1
+      case "$1:$redirect_layout" in fresh:0:0|shadow:1:1) ;; *) return 1 ;; esac ;;
+    stale) read_redirect_layout cleanup || return 1 ;;
+    bind) read_redirect_layout cleanup && [ "$redirect_layout" != 0:0 ] || return 1 ;;
+  esac
+  stop_owners="$(installed_user_ids)" || return 1
+  [ "$stop_owners" = "$URV_USER_ID" ] || return 2
+}
+
 zygote_mounts_verified() {
-  checked_zygote_pids="$(live_zygote_pids)" || return 1
-  [ -n "$checked_zygote_pids" ] || return 1
+  checked_zygote_pids="$(live_zygote_pids)" || return 2
+  [ -n "$checked_zygote_pids" ] || return 2
+  namespace_status=0
   for checked_zygote_pid in $checked_zygote_pids; do
-    validate_zygote "$checked_zygote_pid" &&
-      namespace_matches_payload "$checked_zygote_pid" &&
-      namespace_splits_match "$checked_zygote_pid" || return 1
+    validate_zygote "$checked_zygote_pid" || return 2
+    namespace_matches_payload "$checked_zygote_pid" &&
+      namespace_splits_match "$checked_zygote_pid" || {
+        [ "$?" = 1 ] || return 2
+        # A later unreadable namespace makes the whole check inconclusive.
+        namespace_status=1
+      }
   done
-  [ "$checked_zygote_pids" = "$(live_zygote_pids)" ]
+  # A mismatch alone is not permission to stop. Require every private
+  # namespace to be clear or safely removable before attempting a repair.
+  if [ "$namespace_status" = 1 ]; then
+    remove_zygote_payload_mounts preflight rebind || return 2
+  fi
+  # A mismatch in a disappearing namespace cannot authorize a process stop.
+  final_zygote_pids="$(live_zygote_pids)" || return 2
+  [ "$checked_zygote_pids" = "$final_zygote_pids" ] || return 2
+  return "$namespace_status"
 }
 
 finish_verified_mount() {
   write_boot_status VERIFIED || return 1
+  # This is the last point guaranteed to hold the original transaction lock.
+  # Do not update a replacement module after waiting for boot completion.
+  if [ "$boot_lock_held" = 1 ] && [ ! -f "$transaction_dir/active.json" ] &&
+     [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; then
+    update_module_info "$MODDIR" "$URV_PACKAGE" "${using_nomount:-0}" ||
+      log_status "Could not update module description"
+  fi
   [ "$(getprop sys.boot_completed 2>/dev/null)" != 1 ] || return 0
   verified_transaction="$URV_TRANSACTION_ID"
-  verified_state_hash="$(sha256sum "$state_file" 2>/dev/null)" || return 1
+  # A failed observation must not overwrite the stop just verified under lock.
+  verified_state_hash="$(apk_hash sha256sum "$state_file")" || { boot_status=DEFERRED; return 0; }
   release_package_lock || return 1
   boot_lock_held=0
   # Keep the early mount usable without holding up Manager operations. A Zygote
@@ -938,7 +1464,7 @@ finish_verified_mount() {
   while [ "$(getprop sys.boot_completed 2>/dev/null)" != 1 ]; do
     [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ] &&
       [ ! -f "$transaction_dir/active.json" ] || { boot_status=DEFERRED; return 0; }
-    [ "$(sha256sum "$state_file" 2>/dev/null)" = "$verified_state_hash" ] ||
+    [ "$(apk_hash sha256sum "$state_file")" = "$verified_state_hash" ] ||
       { boot_status=DEFERRED; return 0; }
     final_now="$(awk '{print int($1)}' /proc/uptime)" || return 1
     [ "${boot_recovery_deadline:-0}" = 0 ] ||
@@ -953,74 +1479,145 @@ finish_verified_mount() {
   boot_lock_held=1
   [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ] &&
     [ ! -f "$transaction_dir/active.json" ] || { boot_status=DEFERRED; return 0; }
-  [ "$(sha256sum "$state_file" 2>/dev/null)" = "$verified_state_hash" ] ||
+  [ "$(apk_hash sha256sum "$state_file")" = "$verified_state_hash" ] ||
     { boot_status=DEFERRED; return 0; }
-  load_state || return 1
+  load_state || { boot_status=DEFERRED; return 0; }
   [ "$URV_PACKAGE" = "$locked_package" ] &&
     [ "$URV_TRANSACTION_ID" = "$verified_transaction" ] || { boot_status=DEFERRED; return 0; }
-  read_package_state &&
-    [ "$installed_users" = "$URV_USER_ID" ] &&
-    [ "$current_path" = "$URV_STOCK_PATH" ] &&
-    [ "$current_version_name" = "$URV_VERSION_NAME" ] &&
-    [ "$current_version_code" = "$URV_VERSION_CODE" ] &&
-    [ "$current_enabled" = "$URV_ENABLED" ] &&
-    root_mount_layout_valid &&
-    split_set_matches refresh &&
-    [ "$(sha256sum "$URV_STOCK_PATH" 2>/dev/null | awk '{print $1}')" = "$URV_PATCHED_SHA256" ] || return 1
-  if [ "$URV_PRESERVE_STOCK" = 1 ]; then
-    [ "$(sha256sum "$URV_STOCK_SHADOW_PATH" 2>/dev/null | awk '{print $1}')" = "$URV_STOCK_SHADOW_SHA256" ] || return 1
+  package_ready=1
+  if ! read_package_state; then
+    [ "${package_drift:-0}" = 0 ] || { using_nomount=0; return 1; }
+    # Still check for a vanished rule before deferring the late package read.
+    [ "${using_nomount:-0}" = 1 ] || { boot_status=DEFERRED; return 0; }
+    package_ready=0
+  elif [ "$installed_users" != "$URV_USER_ID" ] || ! package_snapshot_matches; then
+    # A later failed inspection cannot undo confirmed drift. The next locked
+    # pass must recheck rule ownership before it can perform any cleanup.
+    using_nomount=0
+    return 1
   fi
+  root_mount_layout_valid || {
+    [ "$?" = 2 ] || return 1
+    package_ready=0
+  }
+  [ "$package_ready" = 1 ] || { boot_status=DEFERRED; return 0; }
+  # An unreadable refresh does not invalidate the stop already persisted.
+  split_set_matches refresh && mounted_hashes_match || {
+    if [ "$?" != 2 ]; then
+      using_nomount=0
+      return 1
+    fi
+    boot_status=DEFERRED
+    return 0
+  }
   # An unchanged Zygote already launches the patched app. Stop processes only
   # when namespace drift requires repair, so a healthy early launch stays open.
-  if [ "${using_nomount:-0}" != 1 ] && ! zygote_mounts_verified; then
-    stop_and_wait && mount_and_verify_zygotes && stop_and_wait &&
-      root_mount_layout_valid && split_set_matches refresh || return 1
+  if [ "${using_nomount:-0}" != 1 ]; then
+    zygote_mounts_verified || {
+      [ "$?" != 2 ] || { boot_status=DEFERRED; return 0; }
+      write_boot_status MOUNTING && stop_and_wait "$URV_USER_ID" bind || return 1
+      pending_bind_stop=$URV_TRANSACTION_ID
+      mount_and_verify_zygotes || { [ "$?" = 2 ] || return 1; return 0; }
+      stop_and_wait "$URV_USER_ID" bind final || { record_pending_stop "$?"; return 0; }
+      pending_bind_stop=''
+      root_mount_layout_valid && split_set_matches refresh && mounted_hashes_match || {
+        [ "$?" = 2 ] || return 1
+        # Leave MOUNTING for the exit trap to defer without failure feedback.
+        return 0
+      }
+    }
   fi
   log_status "Boot completion root and Zygote mounts verified"
   write_boot_status VERIFIED
 }
 
+# __MODULE_INFO__
+
 complete_verified_mount() {
-  finish_verified_mount || {
+  if ! finish_verified_mount; then
     log_status "Boot completion verification deferred; another service pass is required"
     # Manager may own the lock now; do not overwrite its recovery checkpoint.
     if [ "$boot_lock_held" = 0 ]; then
       boot_status=DEFERRED
     else
-      write_boot_status REPAIR_REQUIRED
+      # A failed write must not report the earlier VERIFIED result.
+      write_boot_status REPAIR_REQUIRED || boot_status=DEFERRED
     fi
-  }
+  fi
+}
+
+release_package_lock_after_checkpoint() {
+  # Manager can acknowledge these exact bytes as soon as the lock is free.
+  # Defer an unfinished attempt now, but deliver feedback only after release.
+  finish_boot_service checkpoint
+  release_package_lock
 }
 
 boot_lock_held=0
-trap '[ "$boot_lock_held" = 0 ] || release_package_lock || log_status "Unable to release transaction lock cleanly"; finish_boot_service' EXIT
+trap '[ "$boot_lock_held" = 0 ] || release_package_lock_after_checkpoint || log_status "Unable to release transaction lock cleanly"; finish_boot_service' EXIT
 trap 'exit 0' HUP INT TERM
 if ! acquire_ready_package_lock; then
   log_status "PackageManager not ready, transaction lock busy, or module changed; deferring verification"
   exit 0
 fi
 write_boot_status VERIFYING
-if ! echo "$installed_users" | grep -Fx "$URV_USER_ID" >/dev/null; then
-  log_status "Committed Android user no longer owns the package; removing UPM mounts"
-  if ! stop_and_wait || ! remove_target_mounts; then
+
+check_user_cleanup_rules() {
+  if find_nomount; then
+    # Android shares one installed APK across users. Query a remaining owner,
+    # even if the committed user has gone. Never reuse an unlocked path.
+    cleanup_path="$URV_STOCK_PATH"
+    if [ -n "$installed_users" ]; then
+      cleanup_path=''
+      for owner in $installed_users; do
+        read_apk_paths "$owner" || {
+          [ "$?" = 1 ] && continue
+          log_status "Invalid APK path listing; deferring user cleanup"
+          return 1
+        }
+        cleanup_path=$apk_base
+        break
+      done
+    fi
+    # Do not downgrade a known target to an unknown one during cleanup.
+    [ -z "$current_path" ] || [ -n "$cleanup_path" ] || return 1
+    current_path=$cleanup_path
+    cleanup_rule="$(nomount_state "$current_path")" || {
+      log_status "Cannot establish NoMount ownership; deferring user cleanup"
+      return 1
+    }
+    case "$cleanup_rule" in
+      clear|owned) ;;
+      *) log_status "Foreign NoMount rule; refusing user cleanup"
+         write_boot_status REPAIR_REQUIRED; return 1 ;;
+    esac
+  elif [ "$?" != 1 ]; then
+    log_status "NoMount probe failed; deferring user cleanup"
+    return 1
+  fi
+}
+
+if [ "$installed_users" != "$URV_USER_ID" ]; then
+  # Discard the unlocked path even if the CLI only appears after the stop.
+  current_path=''
+  check_user_cleanup_rules || exit 0
+  read_redirect_layout cleanup && remove_zygote_payload_mounts preflight || exit 0
+  if echo "$installed_users" | grep -Fx "$URV_USER_ID" >/dev/null; then
+    log_status "Package is installed for another Android user; removing UPM mounts"
+  else
+    log_status "Committed Android user no longer owns the package; removing UPM mounts"
+  fi
+  # A failed UID or process read is not a cleanup failure. Retry with fresh
+  # ownership checks and keep the module enabled until the redirect is gone.
+  stop_and_wait "$installed_users" cleanup || exit 0
+  check_user_cleanup_rules || exit 0
+  if remove_target_mounts; then
+    write_boot_status REPATCH_REQUIRED
+    disable_module || log_status "Unable to persist module disable marker"
+  elif [ "$?" != 2 ]; then
     log_status "Unable to remove the stale user mount safely"
     write_boot_status REPAIR_REQUIRED
-  else
-    write_boot_status REPATCH_REQUIRED
   fi
-  disable_module || log_status "Unable to persist module disable marker"
-  exit 0
-fi
-other_users="$(echo "$installed_users" | awk -v committed="$URV_USER_ID" '$1 != committed')"
-if [ -n "$other_users" ]; then
-  log_status "Package is installed for another Android user; removing UPM mounts"
-  if ! stop_and_wait || ! remove_target_mounts; then
-    log_status "Unable to remove the cross-user mount safely"
-    write_boot_status REPAIR_REQUIRED
-  else
-    write_boot_status REPATCH_REQUIRED
-  fi
-  disable_module || log_status "Unable to persist module disable marker"
   exit 0
 fi
 
@@ -1033,14 +1630,13 @@ for entry in ${URV_STOCK_SPLITS:-}; do expected_path_count=$((expected_path_coun
 clear_competing_mounts() (
   legacy="/adb/revanced/$URV_PACKAGE/$URV_PACKAGE.apk"
   other="/adb/modules/$URV_PACKAGE-ReVanced/$URV_PACKAGE.apk"
-  ownership_check='
-    $5 == target {
+  ownership_check="$mountinfo_rows"'
+    {
       total++
-      root=$4
-      sub(/\\040\(deleted\)$/, "", root)
+      sub(/ \(deleted\)$/, "", root)
       if (root == legacy || root == other || root == "/data" legacy || root == "/data" other) found++
     }
-    END { exit !(found && found == total) }
+    END { exit (invalid || !has_root || !found || found != total) }
   '
   for info in /proc/[0-9]*/mountinfo; do
     [ -r "$info" ] || continue
@@ -1069,145 +1665,311 @@ clear_competing_mounts() (
     [ "$detached" -eq 0 ] || log_status "Removed $detached competing ReVanced APK bind(s) from pid $pid"
   done
 )
+# An owned rule alone can still hide an incompatible stock APK. Only a
+# replacement transaction, a checked service add, or Manager's verified
+# activation for this boot and transaction can justify a quiet handoff.
+redirect_handoff_allowed() {
+  activation_file="$transaction_dir/nomount-activation"
+  if [ -e "$activation_file" ] || [ -L "$activation_file" ]; then
+    [ -n "$boot_id" ] && [ -n "$URV_TRANSACTION_ID" ] &&
+      [ -f "$activation_file" ] && [ ! -L "$activation_file" ] && [ -r "$activation_file" ] || return 2
+    # Compare bytes, including the final newline. A read error is not a mismatch.
+    printf 'boot_id=%s\ntransaction_id=%s\n' "$boot_id" "$URV_TRANSACTION_ID" |
+      cmp - "$activation_file" >/dev/null 2>&1 && return 0
+    [ "$?" = 1 ] || return 2
+  fi
+  [ -n "$URV_TRANSACTION_ID" ] || return 1
+  [ "${pending_redirect:-}" = "$URV_TRANSACTION_ID" ] ||
+    { [ -n "${original_transaction:-}" ] && [ "$original_transaction" != "$URV_TRANSACTION_ID" ]; }
+}
+
 # Always verify the installed stock file, never a saved hash or a redirected view.
 if find_nomount; then
-  case "$(nomount_state)" in
-    clear) ;;
-    owned) stop_and_wait && remove_nomount_rule || { write_boot_status REPAIR_REQUIRED; exit 0; } ;;
+  initial_rule="$(nomount_state "$current_path")" || {
+    log_status "NoMount rule list unavailable; deferring verification"
+    exit 0
+  }
+  case "$initial_rule" in
+    clear) pending_redirect='' ;;
+    owned)
+      if [ "$URV_PREFER_NOMOUNT" = 1 ] && package_snapshot_matches && redirect_handoff_allowed; then
+        read_redirect_layout || { using_nomount=1; exit 0; }
+        if [ "$redirect_layout" = 0:0 ]; then
+          hash_status=0
+          mounted_hashes_match || hash_status=$?
+          if [ "$hash_status" != 1 ]; then
+            using_nomount=1
+            log_status "Owned redirect activated during boot; leaving final verification to Manager"
+            exit 0
+          fi
+        fi
+      elif [ "$?" = 2 ]; then
+        log_status "NoMount activation record unavailable; retrying under lock"
+        exit 0
+      fi
+      read_redirect_layout cleanup || exit 0
+      stop_and_wait "$URV_USER_ID" stale || { record_pending_stop "$?"; exit 0; }
+      read_redirect_layout cleanup || exit 0
+      remove_nomount_rule || { [ "$?" = 2 ] || write_boot_status REPAIR_REQUIRED; exit 0; }
+      pending_redirect='' ;;
     *) log_status "NoMount rules unreadable or foreign; leaving target unchanged"
        write_boot_status REPAIR_REQUIRED; exit 0 ;;
   esac
+elif [ "$?" != 1 ]; then
+  log_status "NoMount probe failed; leaving target unchanged"
+  exit 0
 fi
 
 if [ "$current_path" = "$URV_STOCK_PATH" ]; then
+  read_redirect_layout || exit 0
   clear_competing_mounts
 fi
 
-mount_count="$(awk -v target="$URV_STOCK_PATH" '$5 == target { count++ } END { print count+0 }' /proc/self/mountinfo)"
-mounted_hash=""
-[ "$mount_count" -gt 0 ] && mounted_hash="$(sha256sum "$URV_STOCK_PATH" 2>/dev/null | awk '{print $1}')"
-
+# Take total and ownership from the same snapshot, after competing cleanup.
+read_redirect_layout || exit 0
+mount_count=${redirect_layout%%:*}
 if [ "$mount_count" -gt 0 ]; then
-  ownership="$(target_mount_counts)"
-  urv_mount_count="${ownership##*:}"
-  [ "$mount_count" = 1 ] && target_matches_urv_inode && urv_mount_count=1
+  urv_mount_count=${redirect_layout##*:}
+  if [ "$redirect_layout" = 1:0 ]; then
+    if target_matches_urv_inode; then
+      urv_mount_count=1
+    elif [ "$?" != 1 ]; then
+      log_status "Cannot inspect single mount ownership; deferring verification"
+      exit 0
+    fi
+  fi
   if [ "$mount_count" != "$urv_mount_count" ]; then
     log_status "Non-UPM mount conflict at stock target; leaving it unchanged"
     write_boot_status REPAIR_REQUIRED
     disable_module || log_status "Unable to persist module disable marker"
     exit 0
   fi
-  if root_mount_layout_valid && [ "$mounted_hash" = "$URV_PATCHED_SHA256" ]; then
-    if [ "$current_path" = "$URV_STOCK_PATH" ] &&
-       [ "$current_version_name" = "$URV_VERSION_NAME" ] &&
-       [ "$current_version_code" = "$URV_VERSION_CODE" ] &&
-       [ "$path_count" = "$expected_path_count" ] &&
-       [ "$split_compatible" = 1 ] &&
-       [ "$current_enabled" = "$URV_ENABLED" ]; then
-      if zygote_mounts_verified && root_mount_layout_valid && split_set_matches refresh &&
-         [ "$(sha256sum "$URV_STOCK_PATH" 2>/dev/null | awk '{print $1}')" = "$URV_PATCHED_SHA256" ]; then
+  if root_mount_layout_valid existing && mounted_hashes_match; then
+    if package_snapshot_matches && [ "$path_count" = "$expected_path_count" ]; then
+      # Even a proven namespace mismatch cannot authorize a stop on a new
+      # package path. Recheck the bind and package before acting on it.
+      zygote_status=0
+      zygote_mounts_verified || zygote_status=$?
+      if [ "$zygote_status" -gt 1 ] || ! root_mount_layout_valid ||
+         ! split_set_matches refresh || ! mounted_hashes_match; then
+        log_status "Existing mount changed or inspection incomplete; retrying under the package lock"
+        exit 0
+      fi
+      if [ "$zygote_status" = 0 ]; then
+        # Only this transaction's unfinished mutation requires a stop on retry.
+        if [ -n "${pending_bind_stop:-}" ] && [ "$pending_bind_stop" = "$URV_TRANSACTION_ID" ]; then
+          # Manager can observe natural exit and acknowledge this stop while
+          # the service sleeps. Do not stop a later launch on the same bind.
+          checkpoint="$transaction_dir/boot-status"
+          ack="$transaction_dir/nomount-stop-ack"
+          if [ -e "$ack" ] || [ -L "$ack" ]; then
+            [ -f "$ack" ] && [ ! -L "$ack" ] && [ -f "$checkpoint" ] && [ ! -L "$checkpoint" ] || exit 0
+            if cmp "$checkpoint" "$ack" >/dev/null 2>&1; then
+              [ -n "$boot_id" ] && grep -Fxq "boot_id=$boot_id" "$checkpoint" &&
+                grep -Fxq "transaction_id=$URV_TRANSACTION_ID" "$checkpoint" || exit 0
+              pending_bind_stop=''
+            elif [ "$?" != 1 ]; then
+              exit 0
+            fi
+          fi
+          if [ -n "$pending_bind_stop" ]; then
+            stop_and_wait "$URV_USER_ID" bind final || exit 0
+            pending_bind_stop=''
+            root_mount_layout_valid && split_set_matches refresh && mounted_hashes_match || exit 0
+          fi
+        fi
         log_status "Early root and Zygote mounts verified"
         complete_verified_mount
         exit 0
       fi
       log_status "Zygote namespace verification failed; retrying after package quiescence"
-      stop_and_wait || {
+      stop_and_wait "$URV_USER_ID" bind || {
         log_status "Unable to quiesce package; existing root mount left for Manager recovery"
         exit 0
       }
-      if mount_and_verify_zygotes && root_mount_layout_valid && split_set_matches refresh &&
-         [ "$(sha256sum "$URV_STOCK_PATH" 2>/dev/null | awk '{print $1}')" = "$URV_PATCHED_SHA256" ]; then
-        stop_and_wait || {
-          log_status "Repaired mounts verified but package is busy; leaving mounts for Manager recovery"
-          write_boot_status REPAIR_REQUIRED
+      write_boot_status MOUNTING || exit 0
+      pending_bind_stop=$URV_TRANSACTION_ID
+      if mount_and_verify_zygotes; then
+        # Keep the pending stop if the package moved during the repair.
+        stop_and_wait "$URV_USER_ID" bind final || {
+          record_pending_stop "$?"
+          log_status "Cannot confirm package stop after repair; leaving mounts for recovery"
           exit 0
         }
-        log_status "Early Zygote namespace repair succeeded"
-        complete_verified_mount
+        pending_bind_stop=''
+        if root_mount_layout_valid && split_set_matches refresh && mounted_hashes_match; then
+          log_status "Early Zygote namespace repair succeeded"
+          complete_verified_mount
+          exit 0
+        elif [ "$?" != 1 ]; then
+          log_status "Package moved or repaired mount inspection incomplete; retrying under the package lock"
+          exit 0
+        fi
+      elif [ "$?" = 2 ]; then
+        log_status "Zygote inspection incomplete; leaving mounts for another pass"
         exit 0
       fi
+      # A failed repair can also have changed a namespace. Recheck before
+      # detaching the old target and falling through to another mount.
+      check_bind_target || exit 0
       log_status "Zygote namespace repair failed; falling back to verified stock"
       remove_target_mounts || { log_status "Failed to remove every stale mount"; exit 0; }
       mount_count=0
     fi
+  elif [ "$?" = 2 ]; then
+    log_status "Existing root mount inspection incomplete; deferring verification"
+    exit 0
   fi
   if [ "$mount_count" -gt 0 ]; then
+    # Preflight before stopping a running app. Cleanup repeats the inspection
+    # after the stop and before each detach, including lazy retries.
+    read_redirect_layout cleanup && remove_zygote_payload_mounts preflight rebind || {
+      log_status "Cannot safely clean up root or Zygote mounts; deferring without stopping the package"
+      exit 0
+    }
     log_status "Early mount metadata mismatch; removing stale mount"
-    stop_and_wait || { log_status "Unable to quiesce package; stale mount left for Manager recovery"; exit 0; }
-    remove_target_mounts || { log_status "Failed to remove every stale mount"; exit 0; }
+    stop_and_wait "$URV_USER_ID" stale || { log_status "Unable to quiesce package; stale mount left for Manager recovery"; exit 0; }
+    remove_target_mounts rebind || { log_status "Failed to remove every stale mount"; exit 0; }
     mount_count=0
   fi
 fi
 
-stock_hash="$(sha256sum "$URV_STOCK_PATH" 2>/dev/null | awk '{print $1}')"
-shadow_hash="$(sha256sum "$URV_STOCK_SHADOW_PATH" 2>/dev/null | awk '{print $1}')"
-payload_hash="$(sha256sum "$URV_PATCHED_PATH" 2>/dev/null | awk '{print $1}')"
+stock_hash="$(apk_hash sha256sum "$URV_STOCK_PATH")" || {
+  # A moved package can leave no file at the committed location. Preserve
+  # confirmed incompatibility, but never treat a failed read alone as drift.
+  if package_snapshot_matches; then
+    log_status "Installed stock APK hash unavailable; retrying verification"
+    exit 0
+  fi
+}
 
-repair_payload_file() {
+# A redirect or mount added after the initial listing changes what root reads.
+# Confirm the target is still clear before treating a different digest as drift.
+if [ -n "$stock_hash" ] && [ "$stock_hash" != "$URV_STOCK_SHA256" ]; then
+  nm_status=0
+  find_nomount || nm_status=$?
+  if [ "$nm_status" = 0 ]; then
+    stock_rule="$(nomount_state "$current_path")" || {
+      log_status "NoMount rule list unavailable after stock hash changed; retrying verification"
+      exit 0
+    }
+    [ "$stock_rule" = clear ] || {
+      log_status "NoMount rule changed while reading stock; retrying verification"
+      exit 0
+    }
+  elif [ "$nm_status" != 1 ]; then
+    log_status "NoMount probe failed after stock hash changed; retrying verification"
+    exit 0
+  fi
+  read_redirect_layout || exit 0
+  [ "$redirect_layout" = 0:0 ] || {
+    log_status "APK target gained a mount while reading stock; retrying verification"
+    exit 0
+  }
+fi
+
+# An empty digest means confirmed absence, not a failed read. Require a
+# successful parent scan that reports the directory itself but not the file.
+module_payload_hash() {
+  [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; } || return 2
+  apk_hash sha256sum "$1" && return 0
+  missing=$1
+  while [ ! -e "$missing" ] && [ ! -L "$missing" ]; do
+    parent=${missing%/*}
+    if [ -d "$parent" ] && [ ! -L "$parent" ]; then
+      listing="$(find "$parent" -maxdepth 1 \( -path "$parent" -o -name "${missing##*/}" \) -print 2>/dev/null)" || return 2
+      [ "$listing" = "$parent" ] && [ ! -e "$missing" ] && [ ! -L "$missing" ] || return 2
+      return 0
+    fi
+    # Older modules can lack the entire canonical backup directory.
+    case "$parent" in
+      "$canonical_dir"|"$transaction_dir/backup") missing=$parent ;;
+      *) return 2 ;;
+    esac
+  done
+  return 2
+}
+
+module_hashes_match() {
+  payload_hash="$(module_payload_hash "$URV_PATCHED_PATH")" || return 2
+  if [ "$URV_PRESERVE_STOCK" = 1 ]; then
+    shadow_hash="$(module_payload_hash "$URV_STOCK_SHADOW_PATH")" || return 2
+    [ "$shadow_hash" = "$URV_STOCK_SHADOW_SHA256" ] || return 1
+  fi
+  [ "$payload_hash" = "$URV_PATCHED_SHA256" ]
+}
+
+repair_payload_file() (
   source="$1"
   target="$2"
   expected_hash="$3"
-  [ -f "$source" ] && [ ! -L "$source" ] || return 1
-  [ "$(sha256sum "$source" 2>/dev/null | awk '{print $1}')" = "$expected_hash" ] || return 1
+  source_hash="$(module_payload_hash "$source")" || return 2
+  [ "$source_hash" = "$expected_hash" ] || return 1
   next="$target.urv-repair"
-  rm -f "$next"
-  cp "$source" "$next" || return 1
-  chmod 644 "$next" || return 1
-  chown 0:0 "$next" || return 1
-  chcon u:object_r:apk_data_file:s0 "$next" || return 1
-  [ "$(sha256sum "$next" 2>/dev/null | awk '{print $1}')" = "$expected_hash" ] || return 1
-  sync -f "$next" 2>/dev/null || sync
-  mv -f "$next" "$target" || return 1
-}
+  rm -f "$next" || return 2
+  trap 'rm -f "$next"' EXIT
+  cp "$source" "$next" || return 2
+  chmod 644 "$next" || return 2
+  chown 0:0 "$next" || return 2
+  chcon u:object_r:apk_data_file:s0 "$next" || return 2
+  next_hash="$(apk_hash sha256sum "$next")" || return 2
+  [ "$next_hash" = "$expected_hash" ] || return 2
+  sync -f "$next" 2>/dev/null || sync || return 2
+  mv -f "$next" "$target" || return 2
+  trap - EXIT
+)
 
 repair_module_payloads() {
+  module_hashes_match && return 0
+  [ "$?" = 1 ] || return 2
   [ "$payload_hash" = "$URV_PATCHED_SHA256" ] ||
-    repair_payload_file "$canonical_patched" "$URV_PATCHED_PATH" "$URV_PATCHED_SHA256" || return 1
+    repair_payload_file "$canonical_patched" "$URV_PATCHED_PATH" "$URV_PATCHED_SHA256" || return $?
   if [ "$URV_PRESERVE_STOCK" = 1 ] && [ "$shadow_hash" != "$URV_STOCK_SHADOW_SHA256" ]; then
-    repair_payload_file "$canonical_stock" "$URV_STOCK_SHADOW_PATH" "$URV_STOCK_SHADOW_SHA256" || return 1
+    repair_payload_file "$canonical_stock" "$URV_STOCK_SHADOW_PATH" "$URV_STOCK_SHADOW_SHA256" || return $?
   fi
+  module_hashes_match || return $?
+  log_status "Restored altered module payloads from verified canonical copies"
+  return 0
 }
 
-if [ "$payload_hash" != "$URV_PATCHED_SHA256" ] ||
-   { [ "$URV_PRESERVE_STOCK" = 1 ] && [ "$shadow_hash" != "$URV_STOCK_SHADOW_SHA256" ]; }; then
-  if repair_module_payloads; then
-    log_status "Restored altered module payloads from verified canonical copies"
-    payload_hash="$(sha256sum "$URV_PATCHED_PATH" 2>/dev/null | awk '{print $1}')"
-    shadow_hash="$(sha256sum "$URV_STOCK_SHADOW_PATH" 2>/dev/null | awk '{print $1}')"
-  else
-    log_status "Module payload integrity changed and no verified canonical copy could restore it"
-  fi
-fi
-
-if [ "$current_path" != "$URV_STOCK_PATH" ] ||
-   [ "$split_compatible" != 1 ] ||
-   [ "$current_version_name" != "$URV_VERSION_NAME" ] ||
-   [ "$current_version_code" != "$URV_VERSION_CODE" ] ||
-   [ "$path_count" != "$expected_path_count" ] ||
-   [ "$current_enabled" != "$URV_ENABLED" ] ||
-   [ "$stock_hash" != "$URV_STOCK_SHA256" ] ||
-   { [ "$URV_PRESERVE_STOCK" = 1 ] && [ "$shadow_hash" != "$URV_STOCK_SHADOW_SHA256" ]; } ||
-   [ "$payload_hash" != "$URV_PATCHED_SHA256" ]; then
+# Do not repair a payload for an already incompatible installation.
+if ! package_snapshot_matches || [ "$path_count" != "$expected_path_count" ] ||
+   [ "$stock_hash" != "$URV_STOCK_SHA256" ]; then
+  repatch=1
   [ "$current_path" = "$URV_STOCK_PATH" ] || log_status "Compatibility mismatch: installed base path changed"
   [ "$current_version_name" = "$URV_VERSION_NAME" ] || log_status "Compatibility mismatch: version name changed"
   [ "$current_version_code" = "$URV_VERSION_CODE" ] || log_status "Compatibility mismatch: version code changed"
   [ "$path_count" = "$expected_path_count" ] || log_status "Compatibility mismatch: APK topology changed"
   [ "$split_compatible" = 1 ] || log_status "Compatibility mismatch: split APK set changed"
   [ "$current_enabled" = "$URV_ENABLED" ] || log_status "Compatibility mismatch: enabled state changed"
-  [ "$stock_hash" = "$URV_STOCK_SHA256" ] ||
+  [ -z "$stock_hash" ] || [ "$stock_hash" = "$URV_STOCK_SHA256" ] ||
     log_status "Compatibility mismatch: installed stock APK changed (expected $URV_STOCK_SHA256, found $stock_hash)"
+elif repair_module_payloads; then
+  repatch=0
+elif [ "$?" != 1 ]; then
+  log_status "Module payload inspection or copy incomplete; retrying verification"
+  exit 0
+else
+  repatch=1
   [ "$URV_PRESERVE_STOCK" = 0 ] || [ "$shadow_hash" = "$URV_STOCK_SHADOW_SHA256" ] ||
     log_status "Compatibility mismatch: stock-shadow payload changed"
   [ "$payload_hash" = "$URV_PATCHED_SHA256" ] || log_status "Compatibility mismatch: patched payload changed"
+fi
+if [ "$repatch" = 1 ]; then
   log_status "Compatibility changed; stock left active and repatching is required"
   write_boot_status REPATCH_REQUIRED
   disable_module || log_status "Unable to persist module disable marker"
   exit 0
 fi
 
-write_boot_status MOUNTING
-stop_and_wait || {
-  log_status "Package processes did not exit; leaving stock active"
+# Manager must be able to detect an interrupted post-redirect stop.
+write_boot_status MOUNTING || {
+  log_status "Cannot record pending mount verification; leaving stock active"
+  exit 0
+}
+stop_and_wait "$URV_USER_ID" fresh || {
+  record_pending_stop "$?"
+  log_status "Package ownership or process stop could not be confirmed; leaving stock active"
   exit 0
 }
 if [ "$URV_PRESERVE_STOCK" = 1 ]; then
@@ -1222,29 +1984,78 @@ else
   }
 fi
 
+# Context changes and an unsuccessful redirect attempt can each outlive the
+# checks made at process exit. Do not cover a newly claimed target.
+check_bind_target fresh || exit 0
 if redirect_patched; then
   using_nomount=1
-  mounted_hash="$(sha256sum "$URV_STOCK_PATH" 2>/dev/null | awk '{print $1}')"
-  post_mount_shadow_hash=""
-  [ "$URV_PRESERVE_STOCK" = 0 ] ||
-    post_mount_shadow_hash="$(sha256sum "$URV_STOCK_SHADOW_PATH" 2>/dev/null | awk '{print $1}')"
-  if target_is_mounted || [ "$(nomount_state)" != owned ] ||
-     { [ "$URV_PRESERVE_STOCK" = 1 ] && [ "$post_mount_shadow_hash" != "$URV_STOCK_SHADOW_SHA256" ]; } ||
-     ! split_set_matches refresh ||
-     [ "$mounted_hash" != "$URV_PATCHED_SHA256" ]; then
-    log_status "Late NoMount redirect verification failed; restoring stock"
-    if remove_failed_urv_mounts && ! target_is_mounted; then
-      write_boot_status VERIFY_FAILED
+  pending_redirect=$URV_TRANSACTION_ID
+  # Keep independent observations separate. An unreadable check cannot erase
+  # positive drift or authorize cleanup of a target whose owner is unknown.
+  split_status=0
+  hash_status=0
+  split_set_matches refresh || split_status=$?
+  if [ "$split_status" = 3 ]; then
+    log_status "Installed base moved after redirect installation; rechecking both targets under lock"
+    using_nomount=0
+    exit 0
+  fi
+  mounted_hashes_match || hash_status=$?
+  post_add_rule="$(nomount_state)" || post_add_rule=unknown
+  case "$post_add_rule" in
+    clear)
+      pending_redirect=''
+      log_status "NoMount redirect disappeared before verification; retrying recovery"
+      using_nomount=0
+      write_boot_status REPAIR_REQUIRED
+      exit 0 ;;
+    conflict)
+      log_status "Foreign NoMount rule after installation; leaving target unchanged"
+      write_boot_status REPAIR_REQUIRED
+      exit 0 ;;
+  esac
+  read_redirect_layout || redirect_layout=''
+  if [ "$post_add_rule" != owned ] || [ -z "$redirect_layout" ] ||
+     [ "$split_status" = 2 ] || [ "$hash_status" = 2 ]; then
+    if [ "$split_status" = 1 ] || [ "$hash_status" = 1 ] ||
+       { [ -n "$redirect_layout" ] && [ "$redirect_layout" != 0:0 ]; } ||
+       { installed_users="$(installed_user_ids)" && [ "$installed_users" != "$URV_USER_ID" ]; }; then
+      log_status "NoMount state changed during verification; retrying under the package lock"
+      using_nomount=0
+      write_boot_status REPAIR_REQUIRED
     else
+      log_status "Cannot verify NoMount installation; leaving verification pending"
+      write_boot_status DEFERRED
+    fi
+    exit 0
+  fi
+  if [ "$redirect_layout" != 0:0 ] || [ "$split_status" != 0 ] || [ "$hash_status" != 0 ]; then
+    log_status "Late NoMount redirect verification failed; restoring stock"
+    # A failed cleanup cannot erase proven drift. Keep the checked add as
+    # evidence for a healthy retry, but do not hand off an unverified rule.
+    using_nomount=0
+    if remove_failed_urv_mounts; then
+      write_boot_status VERIFY_FAILED
+      disable_module || log_status "Unable to persist module disable marker"
+    elif [ "$?" != 2 ]; then
       log_status "Unable to remove the failed NoMount redirect; repair is required"
       write_boot_status REPAIR_REQUIRED
     fi
-    disable_module || log_status "Unable to persist module disable marker"
     exit 0
   fi
-  stop_and_wait || {
-    log_status "NoMount redirect verified but package restarted; leaving redirect for Manager recovery"
-    write_boot_status REPAIR_REQUIRED
+  stop_and_wait "$URV_USER_ID" redirect || {
+    record_pending_stop "$?"
+    log_status "Cannot confirm exclusive ownership and process exit after NoMount installation"
+    exit 0
+  }
+  # The redirect may still be ours while its payload changed during the stop.
+  mounted_hashes_match || {
+    if [ "$?" = 1 ]; then
+      using_nomount=0
+      write_boot_status REPAIR_REQUIRED
+    else
+      write_boot_status DEFERRED
+    fi
     exit 0
   }
   log_status "Late NoMount redirect verified; app remains stopped"
@@ -1252,6 +2063,11 @@ if redirect_patched; then
   exit 0
 else
   redirect_status=$?
+  if [ "$redirect_status" = 3 ]; then
+    log_status "NoMount inspection unavailable; retrying without bind fallback"
+    write_boot_status DEFERRED
+    exit 0
+  fi
   if [ "$redirect_status" != 1 ]; then
     log_status "NoMount target not clear; refusing bind fallback"
     write_boot_status REPAIR_REQUIRED
@@ -1259,6 +2075,8 @@ else
   fi
 fi
 
+check_bind_target fresh || exit 0
+pending_bind_stop=$URV_TRANSACTION_ID
 if [ "$URV_PRESERVE_STOCK" = 1 ]; then
   mount -o bind "$URV_STOCK_SHADOW_PATH" "$URV_STOCK_PATH" || {
     log_status "Stock shadow bind mount failed; leaving real stock active"
@@ -1267,17 +2085,25 @@ if [ "$URV_PRESERVE_STOCK" = 1 ]; then
   # BusyBox accepts --make-private; Android Toybox needs the -o form.
   mount --make-private "$URV_STOCK_PATH" 2>/dev/null ||
     mount -o private none "$URV_STOCK_PATH" || {
+    check_bind_target || exit 0
     log_status "Failed to isolate the stock shadow bind; restoring stock"
-    remove_failed_urv_mounts || log_status "Unable to remove the partial stock-shadow mount"
+    remove_failed_urv_mounts || {
+      [ "$?" != 2 ] || exit 0
+      log_status "Unable to remove the partial stock-shadow mount"
+    }
     write_boot_status VERIFY_FAILED
     disable_module || log_status "Unable to persist module disable marker"
     exit 0
   }
+  check_bind_target shadow || exit 0
 fi
 mount -o bind "$URV_PATCHED_PATH" "$URV_STOCK_PATH" || {
+  check_bind_target || exit 0
   log_status "Late patched bind mount failed; removing any stock-shadow layer"
-  if remove_failed_urv_mounts && ! target_is_mounted; then
+  if remove_failed_urv_mounts; then
     write_boot_status VERIFY_FAILED
+  elif [ "$?" = 2 ]; then
+    exit 0
   else
     log_status "Unable to remove the partial root mount; repair is required"
     write_boot_status REPAIR_REQUIRED
@@ -1286,30 +2112,34 @@ mount -o bind "$URV_PATCHED_PATH" "$URV_STOCK_PATH" || {
   exit 0
 }
 
-mounted_hash="$(sha256sum "$URV_STOCK_PATH" 2>/dev/null | awk '{print $1}')"
-post_mount_shadow_hash=""
-[ "$URV_PRESERVE_STOCK" = 0 ] ||
-  post_mount_shadow_hash="$(sha256sum "$URV_STOCK_SHADOW_PATH" 2>/dev/null | awk '{print $1}')"
-if { [ "$URV_PRESERVE_STOCK" = 1 ] && [ "$post_mount_shadow_hash" != "$URV_STOCK_SHADOW_SHA256" ]; } ||
-   ! split_set_matches refresh ||
-   [ "$mounted_hash" != "$URV_PATCHED_SHA256" ] || ! mount_and_verify_zygotes ||
-   ! root_mount_layout_valid; then
+# Preserve the outstanding stop across a failed observation. Only a confirmed
+# mismatch or failed mount operation warrants ownership-checked cleanup.
+split_set_matches refresh && mounted_hashes_match &&
+    mount_and_verify_zygotes && root_mount_layout_valid || {
+  if [ "$?" != 1 ]; then
+    log_status "Package moved or fresh bind inspection incomplete; retrying under the package lock"
+    exit 0
+  fi
+  check_bind_target || exit 0
   log_status "Late root or Zygote mount verification failed; restoring stock"
-  remove_zygote_payload_mounts || log_status "Unable to remove every Zygote mount"
-  if remove_failed_urv_mounts && ! target_is_mounted; then
+  if remove_failed_urv_mounts; then
     write_boot_status VERIFY_FAILED
+  elif [ "$?" = 2 ]; then
+    exit 0
   else
     log_status "Unable to prove an unmounted stock target; repair is required"
     write_boot_status REPAIR_REQUIRED
   fi
   disable_module || log_status "Unable to persist module disable marker"
   exit 0
-fi
+}
 
-stop_and_wait || {
-  log_status "Mounts verified but package restarted; leaving mounts for Manager recovery"
-  write_boot_status REPAIR_REQUIRED
+stop_and_wait "$URV_USER_ID" bind final || {
+  record_pending_stop "$?"
+  log_status "Cannot confirm package stop after bind mount; leaving mounts for recovery"
   exit 0
 }
+pending_bind_stop=''
+root_mount_layout_valid && split_set_matches refresh && mounted_hashes_match || exit 0
 log_status "Late root and Zygote mounts verified; app remains stopped"
 complete_verified_mount

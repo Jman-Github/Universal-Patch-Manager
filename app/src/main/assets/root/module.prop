@@ -2,5 +2,5 @@ id=__PKG_NAME__-revanced
 name=__LABEL__ UPM
 version=__VERSION__
 versionCode=__VERSION_CODE__
-author=ReVanced
-description=Mounts or redirects the patched APK over the original one
+author=Universal Patch Manager
+description=UPM patched APK. Mount method not yet verified.

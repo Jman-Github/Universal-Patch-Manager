@@ -1,5 +1,6 @@
 package app.universal.patch.manager.domain.installer.root
 
+import java.io.File
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -24,6 +25,35 @@ class RootNoMountTest {
     }
 
     @Test
+    fun `a broken version probe is not cached as an empty rule table`() = runBlocking {
+        val bash = System.getenv("URV_TEST_SHELL")
+            ?: File("C:/Program Files/Git/bin/bash.exe").takeIf { it.isFile }?.path ?: "bash"
+        // Run the actual probe with a failing executable, then one returning no version.
+        for (binary in listOf("/bin/false", "/bin/true")) {
+            var probes = 0
+            val nm = RootNoMount(object : RootShellGateway {
+                override suspend fun run(command: String): RootCommandResult {
+                    if (command.endsWith(" rule list")) {
+                        return RootCommandResult(0, listOf("$TARGET -> $PATCHED [UID: 0-4294967295 excl 1000]"), emptyList())
+                    }
+                    check(command.startsWith("for nm in"))
+                    if (++probes > 1) return RootCommandResult(0, listOf("$BINARY 22 (605)"), emptyList())
+                    val script = command.replaceBefore("; do", "for nm in $binary")
+                    val process = ProcessBuilder(bash, "-s").redirectErrorStream(true).start()
+                    process.outputStream.bufferedWriter().use { it.write("[ -x $binary ] || exit 99\n$script\n") }
+                    val lines = process.inputStream.bufferedReader().readLines()
+                    val status = process.waitFor()
+                    check(status != 99)
+                    return RootCommandResult(status, lines, emptyList())
+                }
+            })
+            kotlin.test.assertFailsWith<RootCommandException> { nm.ruleState(TARGET, PATCHED) }
+            assertEquals(RootNoMount.RuleState.OWNED, nm.ruleState(TARGET, PATCHED))
+            assertEquals(2, probes)
+        }
+    }
+
+    @Test
     fun `redirect adds a scoped rule without deleting unrelated rules`() = runBlocking {
         val shell = FakeShell("$BINARY 22 (605)")
         assertTrue(RootNoMount(shell).redirect(TARGET, PATCHED))
@@ -38,6 +68,33 @@ class RootNoMountTest {
         kotlin.test.assertFailsWith<IllegalStateException> { nm.verifiedRedirect(TARGET, PATCHED) }
         kotlin.test.assertFailsWith<IllegalStateException> { nm.removeRules(setOf(TARGET), PATCHED) }
         assertFalse(shell.commands.any { it.contains("rule del") })
+    }
+
+    @Test
+    fun `a later conflicting target prevents every rule deletion`() = runBlocking {
+        val stale = "/data/app/old/base.apk"
+        val shell = FakeShell("$BINARY 22 (605)", "$TARGET -> $PATCHED [UID: 0-4294967295 excl 1000]\n$stale -> /other.apk")
+        kotlin.test.assertFailsWith<IllegalStateException> {
+            RootNoMount(shell).removeRules(linkedSetOf(TARGET, stale), PATCHED)
+        }
+        assertFalse(shell.commands.any { "rule del" in it })
+    }
+
+    @Test
+    fun `conflicts explain how to release the redirect without changing it`() = runBlocking {
+        val shell = FakeShell("$BINARY 22 (605)", "$TARGET -> /other.apk [UID: 0-4294967295 excl 1000]")
+        val nm = RootNoMount(shell)
+        val failures = listOf(
+            kotlin.test.assertFailsWith<IllegalStateException> { nm.verifiedRedirect(TARGET, PATCHED) },
+            kotlin.test.assertFailsWith<IllegalStateException> { nm.redirect(TARGET, PATCHED) },
+            kotlin.test.assertFailsWith<IllegalStateException> { nm.removeRules(setOf(TARGET), PATCHED) }
+        )
+        assertFalse(shell.commands.any { it.contains("rule add") || it.contains("rule del") })
+        failures.forEach { failure ->
+            val message = failure.message.orEmpty()
+            assertTrue(message.contains("NoMount") && message.contains(TARGET), message)
+            assertTrue(message.contains("unmount", ignoreCase = true) && message.contains("manager"), message)
+        }
     }
 
     @Test
@@ -61,13 +118,27 @@ class RootNoMountTest {
         assertFalse(nm.anyRule(setOf(TARGET)))
     }
 
+    @Test
+    fun `a partial row naming only the target rejects the rule listing`() = runBlocking {
+        val owned = "$TARGET -> $PATCHED [UID: 0-4294967295 excl 1000]"
+        for (rule in listOf(TARGET, "$owned\n$TARGET")) {
+            val shell = FakeShell("$BINARY 22 (605)", rule)
+            val nm = RootNoMount(shell)
+            kotlin.test.assertFailsWith<RootInspectionException> { nm.verifiedRedirect(TARGET, PATCHED) }
+            kotlin.test.assertFailsWith<RootInspectionException> { nm.anyRule(setOf(TARGET)) }
+            kotlin.test.assertFailsWith<RootInspectionException> { nm.removeRules(setOf(TARGET), PATCHED) }
+            kotlin.test.assertFailsWith<RootInspectionException> { nm.redirect(TARGET, PATCHED) }
+            assertFalse(shell.commands.any { it.contains("rule add") || it.contains("rule del") })
+        }
+    }
+
     private class FakeShell(private val probe: String, private var rule: String = "", private val applyRule: Boolean = true, private val loseAck: Boolean = false) : RootShellGateway {
         val commands = mutableListOf<String>()
         override suspend fun run(command: String): RootCommandResult {
             commands += command
             val output = when {
                 command.startsWith("for nm in") -> listOf(probe)
-                command.endsWith(" rule list") -> listOf(rule)
+                command.endsWith(" rule list") -> rule.lines()
                 command.contains("rule add") -> {
                     if (applyRule) rule = "$TARGET -> $PATCHED [UID: 0-4294967295 excl 1000]"
                     emptyList()

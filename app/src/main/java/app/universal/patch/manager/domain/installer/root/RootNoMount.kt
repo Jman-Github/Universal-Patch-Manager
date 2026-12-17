@@ -41,10 +41,16 @@ class RootNoMount(
         return cachedBinary
     }
 
-    private suspend fun rules(binary: String, target: String): List<String> =
-        shell.runIsolatedBounded(
+    private suspend fun rules(binary: String, target: String): List<String> {
+        val output = shell.runIsolatedBounded(
             "${shellQuote(binary)} rule list", PROBE_TIMEOUT_SECONDS, "NoMount rule check"
-        ).requireSuccess("Read NoMount rules").stdout.filter { it.startsWith("$target ") }
+        ).requireSuccess("Read NoMount rules").stdout
+        // A truncated row naming only the target is not an empty rule table.
+        return inspectRootState {
+            check(target !in output) { "Incomplete NoMount rule listing for $target" }
+            output.filter { it.startsWith("$target ") || it.startsWith("$target\t") }
+        }
+    }
 
     private fun ownedRule(target: String, payload: String) =
         "$target -> $payload [UID: 0-4294967295 excl 1000]"
@@ -62,11 +68,16 @@ class RootNoMount(
         else -> RuleState.CONFLICT
     }
 
+    private fun conflict(target: String): Nothing = error(
+        "A conflicting NoMount rule already redirects this app. Unmount it in the manager that created " +
+            "the rule, then retry in UPM. If the old module restores the rule at boot, disable it first. Target: $target"
+    )
+
     suspend fun verifiedRedirect(stockPath: String, patchedPath: String): Boolean =
-        when (ruleState(stockPath, patchedPath)) {
+        when (inspectRootState { ruleState(stockPath, patchedPath) }) {
             RuleState.CLEAR -> false
             RuleState.OWNED -> true
-            RuleState.CONFLICT -> error("Conflicting NoMount rules at $stockPath")
+            RuleState.CONFLICT -> conflict(stockPath)
         }
 
     suspend fun anyRule(stockPaths: Set<String>): Boolean {
@@ -78,7 +89,7 @@ class RootNoMount(
         val binary = available() ?: return false
         val existing = rules(binary.path, stockPath)
         if (existing == listOf(ownedRule(stockPath, patchedPath))) return true
-        check(existing.isEmpty()) { "Foreign NoMount rule at $stockPath" }
+        if (existing.isNotEmpty()) conflict(stockPath)
         val added = mutationResult(
             "chcon u:object_r:apk_data_file:s0 ${shellQuote(patchedPath)} && " +
                 ruleAddCommand(binary.path, stockPath, patchedPath),
@@ -92,16 +103,20 @@ class RootNoMount(
                 check(!added) { "NoMount did not install the requested redirect at $stockPath" }
                 false
             }
-            RuleState.CONFLICT -> error("Conflicting NoMount rules at $stockPath")
+            RuleState.CONFLICT -> conflict(stockPath)
         }
     }
 
     suspend fun removeRules(stockPaths: Set<String>, patchedPath: String) {
         val binary = available() ?: return
+        // Check the whole set before the first deletion, then recheck each rule at mutation.
+        if (stockPaths.size > 1) {
+            for (target in stockPaths) verifiedRedirect(target, patchedPath)
+        }
         for (target in stockPaths) {
             val existing = rules(binary.path, target)
             if (existing.isEmpty()) continue
-            check(existing == listOf(ownedRule(target, patchedPath))) { "Foreign NoMount rule at $target" }
+            if (existing != listOf(ownedRule(target, patchedPath))) conflict(target)
             mutationResult(
                 "${shellQuote(binary.path)} rule del $SCOPE ${shellQuote(target)}",
                 "NoMount rule cleanup"
@@ -139,11 +154,13 @@ class RootNoMount(
         val PROBE_COMMAND = """
             for nm in /data/adb/modules/nomount/bin/nm /data/adb/ksu/bin/nm /data/adb/ap/bin/nm; do
               [ -x "${'$'}nm" ] || continue
-              version="${'$'}("${'$'}nm" version 2>/dev/null)" || continue
+              version="${'$'}("${'$'}nm" version 2>/dev/null)" || { probe_failed=1; continue; }
               protocol="${'$'}{version%% *}"
-              case "${'$'}protocol" in ''|*[!0-9]*) continue ;; esac
-              if [ "${'$'}protocol" -ge $MIN_PROTOCOL ]; then echo "${'$'}nm ${'$'}version"; break; fi
+              case "${'$'}protocol" in ''|*[!0-9]*) probe_failed=1; continue ;; esac
+              if [ "${'$'}protocol" -ge $MIN_PROTOCOL ]; then echo "${'$'}nm ${'$'}version"; exit 0; fi
             done
+            # No installed CLI or an old protocol permits a bind. A failed probe does not.
+            [ "${'$'}{probe_failed:-0}" = 0 ]
         """.trimIndent()
     }
 }

@@ -536,7 +536,7 @@ fun InstalledAppInfoScreen(
             onDismiss = { savedAppMountPromptMode = null },
             onMount = {
                 savedAppMountPromptMode = null
-                viewModel.mountOrUnmount()
+                viewModel.remountSavedInstallation()
             },
             onChooseDifferentInstaller = {
                 savedAppMountPromptMode = null

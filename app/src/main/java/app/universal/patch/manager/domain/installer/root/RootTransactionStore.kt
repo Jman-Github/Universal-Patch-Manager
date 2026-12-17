@@ -4,6 +4,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.Base64
+import java.util.UUID
 
 class RootTransactionStore(private val shell: RootShellGateway) : RootTransactionStorage {
     private val json = Json {
@@ -61,6 +62,62 @@ class RootTransactionStore(private val shell: RootShellGateway) : RootTransactio
             RootPaths.committed(packageName),
             "Inspect root mount committed state"
         )
+
+    private fun isBootId(value: String): Boolean =
+        runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
+
+    override suspend fun pendingBootStop(packageName: String, transactionId: String): String? {
+        val dir = RootPaths.transaction(packageName)
+        val status = shellQuote("$dir/boot-status")
+        val ack = shellQuote("$dir/nomount-stop-ack")
+        // A retry can replace REPAIR_REQUIRED with an intermediate checkpoint. Only
+        // VERIFIED proves that the service finished its post-redirect process check.
+        val result = runStoreCommand(
+            "set -eu; [ -f $status ] || exit $NO_RECORD_STATUS; " +
+                // Compare the files directly. Command substitution drops trailing newlines.
+                "if [ -f $ack ]; then " +
+                "if cmp $status $ack >/dev/null 2>&1; then exit $NO_RECORD_STATUS; " +
+                "elif [ \"\$?\" != 1 ]; then exit 1; fi; fi; " +
+                "boot=\$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || boot=''; " +
+                "printf 'boot_id=%s\\n' \"\$boot\"; cat $status"
+        )
+        if (result.status == NO_RECORD_STATUS) return null
+        result.requireSuccess("Read NoMount boot checkpoint")
+        val currentBoot = result.stdout.firstOrNull()?.takeIf { it.startsWith("boot_id=") }?.substringAfter('=')
+        val checkpoint = result.stdout.drop(1)
+        // The service writes its timestamp after the transaction ID. A truncated ID
+        // must not look like proof that the checkpoint belongs to another mount.
+        val recordedBoot = checkpoint.singleOrNull { it.startsWith("boot_id=") }?.substringAfter('=')
+        val transaction = checkpoint.singleOrNull { it.startsWith("transaction_id=") }
+        val updated = checkpoint.singleOrNull { it.startsWith("updated_epoch_seconds=") }
+        check(
+            currentBoot != null && recordedBoot != null &&
+                checkpoint.first().matches(Regex("[A-Z_]+")) &&
+                checkpoint.singleOrNull { it.startsWith("source=") } == "source=service" &&
+                transaction != null && transaction.substringAfter('=').isNotBlank() &&
+                updated?.substringAfter('=')?.toLongOrNull() != null &&
+                checkpoint.indexOf(updated) > checkpoint.indexOf(transaction)
+        ) { "Incomplete NoMount boot checkpoint" }
+        if (checkpoint.first() == "VERIFIED" || transaction != "transaction_id=$transactionId") return null
+        // A partial boot ID cannot prove the survivor belonged to an earlier boot.
+        if (recordedBoot != currentBoot && isBootId(recordedBoot) && isBootId(currentBoot)) return null
+        return checkpoint.joinToString("\n")
+    }
+
+    // Keep the service's diagnostics intact. A later retry must not inherit this acknowledgement.
+    override suspend fun acknowledgeBootStop(packageName: String, checkpoint: String) =
+        atomicWrite("${RootPaths.transaction(packageName)}/nomount-stop-ack", "$checkpoint\n")
+
+    override suspend fun recordNoMountActivation(packageName: String, transactionId: String) {
+        require(transactionId.isNotBlank() && transactionId.none { it.isISOControl() })
+        val boot = runStoreCommand("cat /proc/sys/kernel/random/boot_id")
+            .requireSuccess("Read boot ID for NoMount activation").stdout.singleOrNull()
+        check(boot != null && isBootId(boot)) { "Invalid boot ID" }
+        atomicWrite(
+            "${RootPaths.transaction(packageName)}/nomount-activation",
+            "boot_id=$boot\ntransaction_id=$transactionId\n"
+        )
+    }
 
     override suspend fun complete(journal: RootMountJournal, committed: RootCommittedState?) {
         writeActive(
@@ -192,9 +249,9 @@ class RootTransactionStore(private val shell: RootShellGateway) : RootTransactio
     private suspend inline fun <reified T> readJson(path: String): T? {
         val result = runStoreCommand(
             "set -eu; if [ -f ${shellQuote(path)} ]; then cat ${shellQuote(path)}; " +
-                "else exit $MISSING_JSON_STATUS; fi"
+                "else exit $NO_RECORD_STATUS; fi"
         )
-        if (result.status == MISSING_JSON_STATUS) return null
+        if (result.status == NO_RECORD_STATUS) return null
         result.requireSuccess("Read ${path.substringAfterLast('/')}")
         if (result.stdout.isEmpty()) return null
         return runCatching { json.decodeFromString<T>(result.stdout.joinToString("\n")) }.getOrNull()
@@ -227,7 +284,8 @@ class RootTransactionStore(private val shell: RootShellGateway) : RootTransactio
     }
 
     private companion object {
-        const val MISSING_JSON_STATUS = 44
+        // The namespace wrapper can fail before the store command runs. Reserve a distinct exit code for absence.
+        const val NO_RECORD_STATUS = 45
         const val STORE_TIMEOUT_SECONDS = 30L
     }
 }
