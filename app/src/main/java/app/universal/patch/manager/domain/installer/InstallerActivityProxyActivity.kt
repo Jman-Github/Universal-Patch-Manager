@@ -3,6 +3,7 @@ package app.universal.patch.manager.domain.installer
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -64,7 +65,9 @@ class InstallerActivityProxyActivity : ComponentActivity(), KoinComponent {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra(EXTRA_TARGET_INTENT)
         }
-        if (requestId == null || targetIntent == null) {
+        if (requestId == null || targetIntent == null ||
+            (recoveryRequestId == null && requestId?.let(pendingResults::containsKey) != true)
+        ) {
             finishWithResult(ActivityResult(Activity.RESULT_CANCELED, null))
             return
         }
@@ -75,8 +78,10 @@ class InstallerActivityProxyActivity : ComponentActivity(), KoinComponent {
                     removeFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             )
-        }.onFailure {
-            finishWithResult(ActivityResult(Activity.RESULT_CANCELED, null))
+        }.onFailure { error ->
+            // Failure to open the installer is not a dismissal by the user.
+            finishWithResult(ActivityResult(Activity.RESULT_FIRST_USER,
+                Intent().putExtra(PackageInstaller.EXTRA_STATUS_MESSAGE, error.message ?: error.javaClass.simpleName)))
         }
     }
 
@@ -238,7 +243,7 @@ class InstallerActivityProxyActivity : ComponentActivity(), KoinComponent {
                 return result
             } catch (error: Throwable) {
                 pending.callerWillFinalize.complete(false)
-                if (!proxyStarted) pendingResults.remove(requestId, pending)
+                if (!proxyStarted || recoveryRequestId == null) pendingResults.remove(requestId, pending)
                 throw error
             }
         }

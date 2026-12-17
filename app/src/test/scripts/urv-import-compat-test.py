@@ -83,10 +83,14 @@ def models(directory, legacy=False):
           constructor(source("domain/repository/PatchProfileRepository", legacy), "PatchProfileExportEntry")
           + "\ntypealias SerializedSelection = Map<String, List<String>>"
           + "\ntypealias SerializedOptions = Map<String, Map<String, Map<String, Option.SerializedValue>>>")
-    dto = source("network/dto/ReVancedAsset", legacy)
-    write("Asset.kt", "network.dto",
-          "import kotlinx.serialization.SerialName\nimport kotlinx.datetime.LocalDateTime",
-          constructor(dto, "ReVancedAsset"))
+    if legacy:
+        dto = source("network/dto/ReVancedAsset", legacy)
+        write("Asset.kt", "network.dto",
+              "import kotlinx.serialization.SerialName\nimport kotlinx.datetime.LocalDateTime",
+              constructor(dto, "ReVancedAsset"))
+    else:
+        # The current asset uses a private timestamp serializer in the same file.
+        files.append(ROOT / "app/src/main/java/app/universal/patch/manager/network/dto/ReVancedAsset.kt")
     write("Changelog.kt", "domain.bundles", "",
           constructor(source("domain/bundles/PatchBundleChangelogEntry", legacy), "PatchBundleChangelogEntry"))
     vm = source("ui/viewmodel/ImportExportViewModel", legacy)

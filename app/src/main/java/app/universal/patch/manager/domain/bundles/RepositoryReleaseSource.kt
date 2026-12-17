@@ -2,6 +2,7 @@ package app.universal.patch.manager.domain.bundles
 
 import app.universal.patch.manager.network.api.ExternalBundlesEndpoints
 import io.ktor.http.Url
+import io.ktor.http.decodeURLPart
 import java.net.URI
 
 internal sealed interface RepositoryReleaseSource {
@@ -9,10 +10,16 @@ internal sealed interface RepositoryReleaseSource {
     data class GitLab(
         val repositoryPath: String,
         val origin: String = "https://gitlab.com"
-    ) : RepositoryReleaseSource
+    ) : RepositoryReleaseSource {
+        // A numeric Files API project ID is valid for API calls, not a browser repository path.
+        val webUrl: String? get() = repositoryPath.takeIf { '/' in it }?.let { "$origin/$it" }
+    }
     data class Forgejo(val origin: String, val repositoryPath: String) : RepositoryReleaseSource {
         val repositoryUrl: String get() = "$origin/$repositoryPath"
         val apiUrl: String get() = "$origin/api/v1/repos/$repositoryPath"
+
+        // A self-hosted root can turn out to be GitLab. Forgejo retains its encoded path.
+        fun asGitLab(): GitLab? = RepositoryReleaseSourceParser.gitLabWebProject(repositoryPath.split('/'), origin)
     }
 }
 
@@ -25,15 +32,22 @@ internal object RepositoryReleaseSourceParser {
         val origin = "${parsed.protocol.name}://${uri.rawAuthority}"
         val segments = parsed.encodedPath.trim('/').split('/').filter(String::isNotBlank)
 
+        // The Files and release-asset APIs use the project ID or percent-encoded project path
+        // as one segment. Losing it hides release selection for the very same imported index.
+        fun apiProject() = if (segments.size >= 6 && segments.take(3) == listOf("api", "v4", "projects") &&
+            (segments.subList(4, 6) == listOf("repository", "files") || segments[4] == "releases")) {
+            RepositoryReleaseSource.GitLab(segments[3].decodeURLPart(), origin)
+        } else null
         return when (parsed.host.lowercase()) {
             "github.com", "raw.githubusercontent.com" -> parseGitHub(segments)
             "api.github.com" -> {
                 val repositoriesIndex = segments.indexOf("repos")
                 if (repositoriesIndex < 0) null else parseGitHub(segments.drop(repositoriesIndex + 1))
             }
-            "gitlab.com" -> parseGitLab(segments)
+            "gitlab.com" -> apiProject() ?: parseGitLab(segments, origin)
             else -> {
                 if (ExternalBundlesEndpoints.isExternalBundlesHost(parsed.host)) return null
+                apiProject()?.let { return it }
                 if (segments.lastOrNull()?.endsWith(".json", ignoreCase = true) == true &&
                     segments.getOrNull(2) !in setOf("src", "raw", "releases") &&
                     segments.indexOf("-") < 2
@@ -52,9 +66,7 @@ internal object RepositoryReleaseSourceParser {
                         parseForgejo(origin, segments)
                     segments.size > 2 && segments.none {
                         it in setOf(".", "..", "src", "raw", "releases", "api", "issues", "pulls", "wiki", "actions", "settings", "projects")
-                    } -> RepositoryReleaseSource.GitLab(
-                        segments.dropLast(1).plus(segments.last().removeSuffix(".git")).joinToString("/"), origin
-                    )
+                    } -> gitLabWebProject(segments, origin)
                     else -> null
                 }
             }
@@ -77,12 +89,20 @@ internal object RepositoryReleaseSourceParser {
         val separatorIndex = segments.indexOf("-")
         if (separatorIndex < 2) return null
 
-        val repositorySegments = segments.take(separatorIndex).toMutableList()
-        repositorySegments[repositorySegments.lastIndex] =
-            repositorySegments.last().removeSuffix(".git")
-        if (repositorySegments.any(String::isBlank)) return null
+        return gitLabWebProject(segments.take(separatorIndex), origin)
+    }
 
-        return RepositoryReleaseSource.GitLab(repositorySegments.joinToString("/"), origin)
+    // API callers encode the entire project once. Decode web components separately so
+    // an escaped separator cannot turn a project name into a different namespace.
+    fun gitLabWebProject(segments: List<String>, origin: String): RepositoryReleaseSource.GitLab? {
+        val project = segments.mapIndexed { index, part ->
+            val decoded = part.decodeURLPart()
+            val name = if (index == segments.lastIndex) decoded.removeSuffix(".git") else decoded
+            if (name.isBlank() || name == "." || name == ".." ||
+                name.any { it in "/\\?#%" || it.isISOControl() }) return null
+            name
+        }
+        return RepositoryReleaseSource.GitLab(project.joinToString("/"), origin)
     }
 
     private fun parseForgejo(origin: String, segments: List<String>): RepositoryReleaseSource.Forgejo? {

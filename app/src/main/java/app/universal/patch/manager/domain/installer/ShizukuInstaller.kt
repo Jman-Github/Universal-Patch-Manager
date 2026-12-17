@@ -17,6 +17,8 @@ import app.universal.patch.manager.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -124,6 +126,7 @@ class ShizukuInstaller(private val app: Application) {
         }
         PackageInstallerCompat.applyFlags(params)
 
+        currentCoroutineContext().ensureActive()
         val sessionId = packageInstallerWrapper.createSession(params)
         val sessionBinder = IPackageInstallerSession.Stub.asInterface(
             ShizukuBinderWrapper(packageInstaller.openSession(sessionId).asBinder())
@@ -136,7 +139,7 @@ class ShizukuInstaller(private val app: Application) {
                 val splitName = if (index == 0) BASE_APK_NAME else "split-$index.apk"
                 sourceFile.inputStream().use { input ->
                     session.openWrite(splitName, 0, sourceFile.length()).use { output ->
-                        input.copyTo(output)
+                        input.copyInstallPayloadTo(output)
                         session.fsync(output)
                     }
                 }
@@ -150,6 +153,7 @@ class ShizukuInstaller(private val app: Application) {
                 resultDeferred.complete(OperationResult(status, message))
             }
 
+            currentCoroutineContext().ensureActive()
             session.commit(intentSender)
             committed = true
             val result = try {

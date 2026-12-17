@@ -123,6 +123,7 @@ import app.universal.patch.manager.ui.component.CenteredDialogTitle
 fun AppSelectorScreen(
     onSelect: (String) -> Unit,
     onStorageSelect: (SelectedApp.Local) -> Unit,
+    onSearchDiscovery: (String) -> Unit,
     onBackClick: () -> Unit,
     autoOpenStorage: Boolean = false,
     returnToDashboardOnStorage: Boolean = false,
@@ -249,7 +250,8 @@ fun AppSelectorScreen(
         }
     }
 
-    val appList by vm.appList.collectAsStateWithLifecycle(initialValue = emptyList())
+    val loadedApps by vm.appList.collectAsStateWithLifecycle<List<AppInfo>?>(initialValue = null)
+    val appList = loadedApps.orEmpty()
     val notInstalledLabel = stringResource(R.string.not_installed)
     // Keep names for this list even after the bounded repository cache evicts them.
     // Replacing the list or leaving the screen releases this screen-owned data.
@@ -372,7 +374,7 @@ fun AppSelectorScreen(
                         }
                     }
                 }
-            } else if (appList.isEmpty()) {
+            } else if (loadedApps == null) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -397,10 +399,11 @@ fun AppSelectorScreen(
                     )
 
                     Text(
-                        text = stringResource(R.string.type_anything),
+                        text = stringResource(if (filterText.isBlank()) R.string.type_anything else R.string.app_filter_no_results),
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    SearchDiscoveryButton(filterText, onSearchDiscovery)
                 }
             }
         }
@@ -536,7 +539,7 @@ fun AppSelectorScreen(
                 }
             }
 
-            if (appList.isNotEmpty()) {
+            if (loadedApps != null) {
                 items(
                     items = filteredAppList,
                     key = { it.packageName }
@@ -665,6 +668,7 @@ fun AppSelectorScreen(
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            SearchDiscoveryButton(filterText, onSearchDiscovery)
                         }
                     }
                 }
@@ -688,6 +692,14 @@ fun AppSelectorScreen(
 
     if (vm.storageSelectionInProgress) {
         TransparentLoadingDialog()
+    }
+}
+
+@Composable
+private fun SearchDiscoveryButton(query: String, onSearchDiscovery: (String) -> Unit) {
+    if (query.isBlank()) return
+    TextButton(onClick = { onSearchDiscovery(query) }) {
+        Text(stringResource(R.string.app_picker_search_discovery))
     }
 }
 

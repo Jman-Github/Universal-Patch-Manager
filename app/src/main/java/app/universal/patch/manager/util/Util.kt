@@ -110,33 +110,48 @@ suspend fun <T> Context.withRepeatingToast(
     @StringRes messageRes: Int,
     repeatIntervalMillis: Long = 2_500L,
     block: suspend () -> T
-): T =
-    withContext(Dispatchers.Main.immediate) {
-        coroutineScope {
-            val message = getString(messageRes)
-            var icon = managerToastIcon()
-            var progressToast = createManagerToast(message, Toast.LENGTH_SHORT, icon).apply { show() }
-            val repeater = launch {
-                while (isActive) {
-                    delay(repeatIntervalMillis)
-                    val nextIcon = managerToastIcon()
-                    if (nextIcon != icon) {
-                        progressToast.cancel()
-                        icon = nextIcon
-                        progressToast = createManagerToast(message, Toast.LENGTH_SHORT, icon)
-                    }
-                    // Reusing the toast lets Android refresh its existing queue entry.
-                    progressToast.show()
-                }
+): T = repeatToast(messageRes, repeatIntervalMillis, { ToastAppearance(managerToastIcon()) }, block)
+
+internal suspend fun <T> Context.withRepeatingInstallToast(
+    @StringRes messageRes: Int,
+    block: suspend () -> T
+): T = repeatToast(messageRes, 2_500L, { currentInstallProgressToastAppearance() }, block)
+
+private suspend fun <T> Context.repeatToast(
+    @StringRes messageRes: Int,
+    repeatIntervalMillis: Long,
+    appearance: () -> ToastAppearance?,
+    block: suspend () -> T
+): T = withContext(Dispatchers.Main.immediate) {
+    coroutineScope {
+        val message = getString(messageRes)
+        var previous: ToastAppearance? = null
+        var toast: Toast? = null
+        fun refresh() {
+            val next = appearance()
+            if (previous != next) {
+                toast?.cancel()
+                toast = next?.let { createManagerToast(message, Toast.LENGTH_SHORT, it.icon) }
+                previous = next
             }
-            try {
-                block()
-            } finally {
-                repeater.cancel()
-                progressToast.cancel()
+            // Reuse the active queue entry; don't request a native toast while suppressed.
+            toast?.show()
+        }
+        refresh()
+        val repeater = launch {
+            while (isActive) {
+                delay(repeatIntervalMillis)
+                refresh()
             }
         }
+        try {
+            block()
+        } finally {
+            repeater.cancel()
+            toast?.cancel()
+        }
     }
+}
 
 /**
  * Safely perform an operation that may fail to avoid crashing the app.

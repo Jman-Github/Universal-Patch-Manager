@@ -82,7 +82,7 @@ val prReleaseVersionCode = if (prTestBuild) {
     }
     code
 } else null
-val managerDatabaseVersion = 22
+val managerDatabaseVersion = 23
 val devVersionNameSuffix = if (resolvedProjectVersion.contains('-')) "" else "-$devVersionSuffix"
 val libraryVersions = extensions.getByType<VersionCatalogsExtension>().named("libs")
 fun libraryVersion(alias: String): String =
@@ -426,11 +426,11 @@ android {
 
 // The launcher and Shared Support image must come from the same OpenJDK release.
 // https://github.com/MorpheApp/morphe-manager/pull/1565
-val embeddedJvmRelease = "jdk-25.0.5.1-1"
+val embeddedJvmRelease = "jdk-25.0.5.1-3"
 val jvmLauncherTasks = mapOf(
-    "arm64-v8a" to ("aarch64" to "6706c3d07b5c9d378bc55f2d7f4fd7073106e1852a994237e6a1cf40b10b347e"),
-    "armeabi-v7a" to ("arm" to "2919d1d34df22d968f2554435ed7927ae8603e744e9d05f113d0634d77d34da7"),
-    "x86_64" to ("x86_64" to "139563de162d0030863d6098dc7a05036761b84e19b81409bd3df2b1654a5e3f")
+    "arm64-v8a" to ("aarch64" to "eb40bfc0f032fc2850c47d6d6dfeadd8aaa482ac67e0f20e65cc414596c4b5f3"),
+    "armeabi-v7a" to ("arm" to "5278a39d0db903e341d0c8a5b71587b9e7a7457ca02d7eca6fe784721329a186"),
+    "x86_64" to ("x86_64" to "909a4e87c7b7c1ac4b589a2765c623707f30182e6eef273ca8127d3604515303")
 ).map { (targetAbi, build) ->
     val (arch, digest) = build
     tasks.register<PrepareJvmLauncherTask>("prepareJvmLauncher" + targetAbi.replace("-", "").replace("_", "")) {

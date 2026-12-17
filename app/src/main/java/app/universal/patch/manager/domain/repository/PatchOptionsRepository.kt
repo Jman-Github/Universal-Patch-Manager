@@ -4,7 +4,8 @@ import android.util.Log
 import app.universal.patch.manager.data.room.AppDatabase
 import app.universal.patch.manager.data.room.options.Option
 import app.universal.patch.manager.data.room.options.OptionGroup
-import app.universal.patch.manager.patcher.patch.PatchInfo
+import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.patcher.patch.PatchBundleInfo
 import app.universal.patch.manager.util.Options
 import app.universal.patch.manager.util.tag
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -28,46 +29,30 @@ class PatchOptionsRepository(
             packageName = packageName
         ).also { dao.createOptionGroup(it) }.uid
 
-    suspend fun getOptions(
+    internal suspend fun getOptionConfiguration(
         packageName: String,
-        bundlePatches: Map<Int, Map<String, PatchInfo>>
-    ): Options {
-        val options = dao.getOptions(packageName)
-        // Bundle -> Patches
-        return buildMap<Int, MutableMap<String, MutableMap<String, Any?>>>(options.size) {
-            options.forEach { (sourceUid, bundlePatchOptionsList) ->
-                // Patches -> Patch options
-                this[sourceUid] =
-                    bundlePatchOptionsList.fold(mutableMapOf()) { bundlePatchOptions, dbOption ->
-                        val deserializedPatchOptions =
-                            bundlePatchOptions.getOrPut(dbOption.patchName, ::mutableMapOf)
+        scopedBundles: Map<Int, PatchBundleInfo.Scoped>,
+    ): PatchProfileConfiguration = storedOptionPayload(packageName).toConfiguration(scopedBundles, emptyMap())
 
-                        val option =
-                            bundlePatches[sourceUid]?.get(dbOption.patchName)?.options?.find { it.key == dbOption.key }
-                        if (option != null) {
-                            try {
-                                deserializedPatchOptions[option.key] =
-                                    dbOption.value.deserializeFor(option)
-                            } catch (e: Option.SerializationException) {
-                                Log.w(
-                                    tag,
-                                    "Option ${dbOption.patchName}:${option.key} could not be deserialized",
-                                    e
-                                )
-                            }
-                        }
-
-                        bundlePatchOptions
-                    }
+    internal suspend fun storedOptionPayload(packageName: String): PatchProfilePayload {
+        val bundles = dao.getOptions(packageName).map { (uid, rows) ->
+            val stored = rows.groupBy(Option::patchName).mapValues { (_, options) ->
+                options.associate { it.key to it.value }
             }
+            PatchProfilePayload.Bundle(uid, emptyList(), stored)
         }
+        // Profiles and Room both store serialized options under historical patch keys.
+        return PatchProfilePayload(bundles)
     }
 
     suspend fun saveOptions(packageName: String, options: Options, preserve: Map<Int, Set<String>> = emptyMap()) {
         patchOptionInputManager.updateReferences {
             val keepByGroup = mutableMapOf<Int, Set<String>>()
-            dao.updateOptions(options.entries.associate { (sourceUid, bundlePatchOptions) ->
-                val groupId = getOrCreateGroup(sourceUid, packageName)
+            dao.updateOptions(options.entries.mapNotNull group@{ (sourceUid, bundlePatchOptions) ->
+                // An explicit reset must clear an existing group, not manufacture a saved one.
+                val groupId = if (bundlePatchOptions.isEmpty()) {
+                    dao.getGroupId(sourceUid, packageName) ?: return@group null
+                } else getOrCreateGroup(sourceUid, packageName)
 
                 preserve[sourceUid]?.let { keepByGroup[groupId] = it }
                 groupId to bundlePatchOptions.flatMap { (patchName, patchOptions) ->
@@ -82,7 +67,7 @@ class PatchOptionsRepository(
                         Option(groupId, patchName, key, serialized)
                     }
                 }
-            }, keepByGroup)
+            }.toMap(), keepByGroup)
         }
     }
 

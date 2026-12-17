@@ -29,24 +29,28 @@ import app.universal.patch.manager.domain.batch.BatchInstallPolicy
 import app.universal.patch.manager.domain.batch.BatchItemState
 import app.universal.patch.manager.domain.batch.BatchPatchCoordinator
 import app.universal.patch.manager.domain.batch.BatchPatchItem
+import app.universal.patch.manager.domain.batch.BatchPatchReview
 import app.universal.patch.manager.domain.batch.BatchPlanRequestKey
 import app.universal.patch.manager.domain.batch.BatchRootDowngradeRequest
 import app.universal.patch.manager.domain.batch.BatchPhase
+import app.universal.patch.manager.domain.batch.BatchQueueOrigin
 import app.universal.patch.manager.domain.batch.ManualBatchPatchQueue
 import app.universal.patch.manager.domain.batch.PendingRequestRegistry
 import app.universal.patch.manager.domain.batch.batchPlanRequestKey
 import app.universal.patch.manager.domain.batch.blocksBatchReplacement
 import app.universal.patch.manager.domain.batch.canOpenBatchPlan
 import app.universal.patch.manager.domain.batch.isUserBatchSelectionAllowed
+import app.universal.patch.manager.domain.batch.matchesRequest
 import app.universal.patch.manager.domain.batch.matchesBatchPlanRequest
 import app.universal.patch.manager.domain.installer.InstallerManager
+import app.universal.patch.manager.domain.installer.copyInstallPayloadTo
 import app.universal.patch.manager.domain.repository.DownloadedAppRepository
 import app.universal.patch.manager.domain.repository.DownloaderPluginRepository
 import app.universal.patch.manager.network.downloader.LoadedDownloaderPlugin
 import app.universal.patch.manager.network.downloader.ParceledDownloaderData
 import app.universal.patch.manager.patcher.logger.isVerbosePatcherExportLog
-import app.universal.patch.manager.patcher.split.SplitApkInspector
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
+import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
 import app.universal.patch.manager.plugin.downloader.DownloadUrl
 import app.universal.patch.manager.plugin.downloader.GetScope
 import app.universal.patch.manager.plugin.downloader.PluginHostApi
@@ -54,6 +58,7 @@ import app.universal.patch.manager.plugin.downloader.Package as DownloaderPackag
 import app.universal.patch.manager.plugin.downloader.UserInteractionException
 import app.universal.patch.manager.ui.BatchActivityProxyActivity
 import app.universal.patch.manager.ui.model.SelectedApp
+import app.universal.patch.manager.util.APK_FILE_EXTENSIONS
 import app.universal.patch.manager.util.Options
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.PatchSelection
@@ -68,6 +73,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -76,6 +82,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -199,8 +206,12 @@ class BatchPatcherViewModel(
     var attachTarget: String? by mutableStateOf(null)
         private set
 
-    /** Key of the queue item whose patches are open for editing. */
+    private var editingReview: BatchPatchReview? = null
     var editingItemKey: String? = null
+        set(value) {
+            field = value
+            editingReview = state.value?.items?.firstOrNull { it.key == value }?.patchReview
+        }
     private var pluginAction: ActiveBatchPluginAction? by mutableStateOf(null)
     private var pluginActivityRequestId: String? = null
     val activePluginAction get() = pluginAction?.plugin?.id
@@ -215,6 +226,7 @@ class BatchPatcherViewModel(
     val requestStorageSelection = storageSelectionChannel.receiveAsFlow()
     private var initialized = false
     private var manualPlan = false
+    private val ownsManualQueue get() = manualPlan && state.value?.queueOrigin == BatchQueueOrigin.LIVE_MANUAL
     private var activeRequestKey: BatchPlanRequestKey? = null
     private val ownedWorkspacePaths = mutableSetOf<String>()
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -357,10 +369,8 @@ class BatchPatcherViewModel(
         )
         val current = state.value
         val canOpen = current?.items?.none { it.saving } != false && canOpenBatchPlan(
-            currentPhase = current?.phase,
+            current = current,
             currentRequestKey = activeRequestKey,
-            currentPackageNames = current?.items.orEmpty().map { it.packageName },
-            currentScheduled = current?.scheduled ?: false,
             requestedKey = requestedKey
         )
         if (!canOpen) {
@@ -418,11 +428,10 @@ class BatchPatcherViewModel(
         }
 
         val existingState = state.value
-        if (
-            requestId != null &&
-            existingState?.requestId == requestId &&
-            existingState.scheduled == scheduled &&
-            existingState.items.map { it.packageName }.toSet() == packages.toSet()
+        if (existingState != null && existingState.matchesRequest(requestKey) &&
+            (requestId != null && existingState.requestId == requestId ||
+                // A result notification has a fresh navigation UUID. Do not clear matching live user outputs.
+                showExistingResult && !existingState.scheduled && !existingState.restored)
         ) {
             initialized = true
             manualPlan = false
@@ -433,12 +442,9 @@ class BatchPatcherViewModel(
             return
         }
 
-        if (initialized) {
-            if (state.value?.phase?.blocksBatchReplacement == true) return
-            coordinator.clear()
-            resetPlanState()
-            cleanupOwnedWorkspaceFiles()
-        }
+        if (existingState?.phase?.blocksBatchReplacement == true) return
+        val reuseResult = !initialized && showExistingResult && existingState?.matchesRequest(requestKey) == true
+        if (!reuseResult && (initialized || existingState != null) && !clearPlan()) return
         initialized = true
         manualPlan = false
         activeRequestKey = requestKey
@@ -456,13 +462,8 @@ class BatchPatcherViewModel(
         }
         val current = state.value
         if (showExistingResult) {
-            if (
-                current?.phase == BatchPhase.FINISHED &&
-                current.scheduled == scheduled &&
-                current.items.map { it.packageName }.toSet() == packages.toSet()
-            ) return
-            coordinator.clear()
-            if (!coordinator.restoreLastResult(packages, scheduled = scheduled)) {
+            if (current?.matchesRequest(requestKey) == true) return
+            if (!coordinator.restoreLastResult(requestKey)) {
                 coordinator.showUnavailableResult(
                     packages,
                     app.getString(R.string.batch_patch_result_unavailable)
@@ -471,24 +472,8 @@ class BatchPatcherViewModel(
             return
         }
 
-        if (current?.phase?.blocksBatchReplacement == true) return
-        if (
-            current?.phase == BatchPhase.PREFLIGHT &&
-            current.items.map { it.packageName } == packages
-        ) {
-            if (startImmediately) coordinator.start()
-            return
-        }
-        if (current != null) coordinator.clear()
         if (packages.isEmpty()) return
-        if (
-            requestId != null &&
-            coordinator.restoreLastResult(
-                packageNames = packages,
-                scheduled = scheduled,
-                requestId = requestId
-            )
-        ) return
+        if (requestId != null && coordinator.restoreLastResult(requestKey)) return
 
         val accepted = handleBatchPlanRequestResult(
             coordinator.plan(
@@ -517,9 +502,9 @@ class BatchPatcherViewModel(
         requestId: String? = null
     ) {
         val entries = manualQueue.snapshot()
-        val packages = entries.map { it.input.packageName }
-            .ifEmpty { packageNames }
-            .distinct()
+        val entryPackages = entries.map { it.input.packageName }.distinct()
+        // A restored navigation entry denotes its original queue, not whichever queue is live now.
+        val packages = packageNames.ifEmpty { entryPackages }.distinct()
         val requestKey = batchPlanRequestKey(
             packageNames = packages,
             manualQueue = true,
@@ -540,9 +525,7 @@ class BatchPatcherViewModel(
         val existingState = state.value
         if (
             requestId != null &&
-            existingState?.requestId == requestId &&
-            !existingState.scheduled &&
-            existingState.items.map { it.packageName }.toSet() == packages.toSet()
+            existingState?.requestId == requestId && existingState.matchesRequest(requestKey)
         ) {
             initialized = true
             manualPlan = true
@@ -553,24 +536,17 @@ class BatchPatcherViewModel(
             return
         }
 
-        if (initialized) {
-            if (state.value?.phase?.blocksBatchReplacement == true) return
-            coordinator.clear()
-            resetPlanState()
-            cleanupOwnedWorkspaceFiles()
-        }
+        if (existingState?.phase?.blocksBatchReplacement == true) return
+        if ((initialized || existingState != null) && !clearPlan()) return
         initialized = true
         manualPlan = true
         activeRequestKey = requestKey
 
-        if (state.value != null) coordinator.clear()
-        if (
-            requestId != null &&
-            coordinator.restoreLastResult(
-                packageNames = packages,
-                requestId = requestId
-            )
-        ) return
+        if (requestId != null && coordinator.restoreLastResult(requestKey)) return
+        if (entries.isNotEmpty() && packages.toSet() != entryPackages.toSet()) {
+            coordinator.showUnavailableResult(packages, app.getString(R.string.batch_patch_result_unavailable))
+            return
+        }
         if (!isUserBatchSelectionAllowed(entries.size)) {
             coordinator.showUnavailableResult(
                 packages,
@@ -595,7 +571,11 @@ class BatchPatcherViewModel(
         }
     }
 
+    private fun attachmentItem(key: String?): BatchPatchItem? = state.value?.takeIf { it.phase == BatchPhase.PREFLIGHT }
+        ?.items?.firstOrNull { it.key == key && it.canAttachInput }
+
     fun requestAttach(key: String) {
+        if (attachmentItem(key) == null) return
         cancelPluginAction()
         attachTarget = key
     }
@@ -610,99 +590,95 @@ class BatchPatcherViewModel(
     }
 
     fun onApkPicked(uri: Uri?) {
-        val key = attachTarget ?: return
-        if (uri == null) return
-        viewModelScope.launch {
-            val copied = withContext(Dispatchers.IO) { copyToWorkspace(uri) }
-            if (copied == null) {
-                app.toast(app.getString(R.string.failed_to_load_apk))
-                return@launch
-            }
-            val previousInput = state.value?.items
-                ?.firstOrNull { it.key == key }
-                ?.input
-            val resolved = coordinator.attachApk(key, copied)
-            resolved?.let { syncManualQueueEntry(it, copied) }
-            deleteOwnedInput(previousInput, except = copied)
-            dismissAttachSelector()
-        }
+        if (uri != null) attachPickedApk { copyToWorkspace(uri) }
     }
 
     fun onApkFilePicked(file: File?) {
-        val key = attachTarget ?: return
-        if (file == null) return
+        if (file != null) attachPickedApk { copyToWorkspace(file) }
+    }
+
+    private fun attachPickedApk(copy: suspend () -> File) {
+        val target = attachmentItem(attachTarget) ?: return
+        attachLocalApk(target, moveStagedCopy = true, resolveInput = copy)
+    }
+
+    private fun attachLocalApk(
+        target: BatchPatchItem,
+        moveStagedCopy: Boolean,
+        fallbackVersion: String? = null,
+        resolveInput: suspend () -> File
+    ) {
         viewModelScope.launch {
-            val copied = withContext(Dispatchers.IO) { copyToWorkspace(file) }
-            if (copied == null) {
+            var pending: File? = null
+            try {
+                val local = withContext(Dispatchers.IO) {
+                    val source = resolveInput()
+                    val checkCancelled = coroutineContext::ensureActive
+                    val input = try {
+                        SplitApkPreparer.prepareLocalInput(
+                            source = source,
+                            workspace = fs.uiTempDir,
+                            checkCancelled = checkCancelled,
+                            moveStagedCopy = moveStagedCopy,
+                            readPackage = pm::getPatchInputInfo
+                        ) ?: throw IOException("Could not read selected APK")
+                    } catch (error: Throwable) {
+                        if (moveStagedCopy) source.delete()
+                        throw error
+                    }
+                    // Register the final path before cancellation can discard the IO result.
+                    if (moveStagedCopy || input.file != source) {
+                        ownWorkspaceFile(input.file)
+                        pending = input.file
+                    }
+                    val info = input.standalonePackage ?: SplitArchiveDisplayResolver.resolvePackageInfo(
+                        input.file, fs.tempDir, pm, checkCancelled
+                    ) ?: throw IOException("Could not read split APK metadata")
+                    checkCancelled()
+                    if (info.packageName != target.packageName) throw IOException("APK does not match the batch app")
+                    SelectedApp.Local(
+                        packageName = info.packageName,
+                        version = info.versionName?.takeIf(String::isNotBlank) ?: fallbackVersion.orEmpty(),
+                        file = input.file,
+                        temporary = false,
+                        versionCode = pm.getVersionCode(info)
+                    )
+                }
+                val resolved = coordinator.attachSource(target, local)
+                if (resolved != null && resolved.input == null && target.input != null) {
+                    if (coordinator.replacePreflightAttachment(resolved, target)) {
+                        app.toast(app.getString(R.string.failed_to_load_apk))
+                    }
+                    return@launch
+                }
+                val owned = pending
+                pending = null // finishAttachment owns stale results and queue rollbacks.
+                finishAttachment(target, resolved, owned)
+                dismissAttachSelector()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(TAG, "Failed to attach selected APK", error)
                 app.toast(app.getString(R.string.failed_to_load_apk))
-                return@launch
+            } finally {
+                // The coordinator can fail while reconciling an already published row.
+                pending?.let { file ->
+                    if (state.value?.items.orEmpty().none { (it.input as? SelectedApp.Local)?.file == file }) {
+                        deleteOwnedFile(file)
+                    }
+                }
             }
-            val previousInput = state.value?.items
-                ?.firstOrNull { it.key == key }
-                ?.input
-            val resolved = coordinator.attachApk(key, copied)
-            resolved?.let { syncManualQueueEntry(it, copied) }
-            deleteOwnedInput(previousInput, except = copied)
-            dismissAttachSelector()
         }
     }
 
     fun selectDownloadedApp(downloadedApp: DownloadedApp) {
-        val key = attachTarget ?: return
-        val packageName = state.value?.items
-            ?.firstOrNull { it.key == key }
-            ?.packageName
-            ?: return
-        if (downloadedApp.packageName != packageName) return
+        val target = attachmentItem(attachTarget) ?: return
+        if (downloadedApp.packageName != target.packageName) return
         cancelPluginAction()
-        viewModelScope.launch {
-            val previousInput = state.value?.items
-                ?.firstOrNull { it.key == key }
-                ?.input
-            runCatching {
-                val file = downloadedAppRepository.getApkFileForApp(downloadedApp)
-                withContext(Dispatchers.IO) {
-                    downloadedAppRepository.get(
-                        downloadedApp.packageName,
-                        downloadedApp.version,
-                        markUsed = true
-                    )
-                }
-                val packageInfo = withContext(Dispatchers.IO) {
-                    if (SplitApkPreparer.isSplitArchive(file)) {
-                        val extracted = SplitApkInspector.extractRepresentativeApk(
-                            source = file,
-                            workspace = fs.tempDir
-                        )
-                        try {
-                            extracted?.file?.let(pm::getPatchInputInfo)
-                        } finally {
-                            extracted?.cleanup?.invoke()
-                        }
-                    } else {
-                        pm.getPatchInputInfo(file)
-                    }
-                }
-                val resolved = coordinator.attachSource(
-                    key,
-                    SelectedApp.Local(
-                        packageName = packageName,
-                        version = packageInfo?.versionName
-                            ?.takeIf(String::isNotBlank)
-                            ?: downloadedApp.version,
-                        file = file,
-                        temporary = false,
-                        versionCode = packageInfo?.let(pm::getVersionCode)
-                    )
-                )
-                resolved?.let { syncManualQueueEntry(it) }
-                deleteOwnedInput(previousInput)
-            }.onSuccess {
-                dismissAttachSelector()
-            }.onFailure { error ->
-                Log.e(TAG, "Failed to select downloaded app", error)
-                app.toast(app.getString(R.string.failed_to_load_apk))
-            }
+        attachLocalApk(target, moveStagedCopy = false, fallbackVersion = downloadedApp.version) {
+            val file = downloadedAppRepository.getApkFileForApp(downloadedApp)
+            downloadedAppRepository.get(downloadedApp.packageName, downloadedApp.version, markUsed = true)
+            file
         }
     }
 
@@ -719,16 +695,12 @@ class BatchPatcherViewModel(
     }
 
     fun searchUsingPlugin(plugin: LoadedDownloaderPlugin) {
-        val key = attachTarget ?: return
-        val target = state.value?.items?.firstOrNull { it.key == key } ?: return
+        val target = attachmentItem(attachTarget)?.takeIf { it.canAttachDownloader } ?: return
         val packageName = target.packageName
         val requestedVersion = target.version
         cancelPluginAction()
         val actionToken = Any()
         val actionJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            val previousInput = state.value?.items
-                ?.firstOrNull { it.key == key }
-                ?.input
             try {
                 val scope = object : GetScope {
                     override val hostPackageName = app.packageName
@@ -761,7 +733,7 @@ class BatchPatcherViewModel(
                     requestedVersion = requestedVersion
                 )
                 val resolved = coordinator.attachSource(
-                    key,
+                    target,
                     SelectedApp.Download(
                         packageName = packageName,
                         version = metadata.versionName,
@@ -769,8 +741,11 @@ class BatchPatcherViewModel(
                         versionCode = metadata.versionCode
                     )
                 )
-                resolved?.let { syncManualQueueEntry(it) }
-                deleteOwnedInput(previousInput)
+                if (resolved == null && attachmentItem(attachTarget) === target) {
+                    app.toast(app.getString(R.string.batch_patch_attach_build_apk))
+                    return@launch
+                }
+                finishAttachment(target, resolved)
             } catch (error: UserInteractionException.Activity) {
                 app.toast(error.message!!)
             } catch (error: CancellationException) {
@@ -831,7 +806,7 @@ class BatchPatcherViewModel(
     fun setPolicy(policy: BatchInstallPolicy) = coordinator.setPolicy(policy)
     fun reorder(keys: List<String>) {
         coordinator.reorder(keys)
-        if (manualPlan) manualQueue.reorder(keys)
+        if (ownsManualQueue) manualQueue.reorder(keys)
     }
     fun start() = coordinator.start()
     fun install(key: String) = coordinator.install(key)
@@ -1060,21 +1035,30 @@ class BatchPatcherViewModel(
             ?.patchedFile
             ?.takeIf(File::isFile)
 
-    fun updateConfiguration(
+    internal fun updateConfiguration(
         key: String,
-        patches: PatchSelection?,
-        options: Options
+        selection: PatchSelection,
+        followsDefaults: Boolean,
+        allowUniversal: Boolean,
+        options: Options,
+        edit: PickerSelectionEdit,
     ) {
-        val selection = patches.orEmpty()
-        coordinator.updateConfiguration(key, selection, options)
-        if (manualPlan) {
-            manualQueue.updateConfiguration(key, selection, options)
+        val plan = state.value ?: return
+        val item = plan.items.firstOrNull { it.key == key } ?: return
+        if (plan.phase != BatchPhase.PREFLIGHT || !item.canEditPatches) return
+        if (editingReview !== item.patchReview) return
+        coordinator.updateConfiguration(key, selection, options, followsDefaults,
+            edit.remainingPendingOptions(item.pendingMorpheOptions), editingReview, allowUniversal)
+        if (ownsManualQueue) {
+            val updated = state.value?.items?.firstOrNull { it.key == key } ?: return
+            manualQueue.updateConfiguration(key, updated.selection, updated.requestOptions, updated.preserveOnAttach,
+                updated.pendingMorpheOptions, updated.downloadScope)
         }
     }
 
     fun retryFailed() {
         coordinator.retryFailed(
-            manualEntries = manualQueue.snapshot().takeIf { manualPlan }
+            manualEntries = if (ownsManualQueue) manualQueue.snapshot() else null
         )
     }
 
@@ -1089,26 +1073,24 @@ class BatchPatcherViewModel(
     fun cancelAndLeave(onCancelled: () -> Unit) {
         viewModelScope.launch {
             coordinator.cancel()
-            coordinator.clear()
-            resetPlanState()
-            cleanupOwnedWorkspaceFiles()
-            onCancelled()
+            if (clearPlan()) onCancelled()
         }
     }
 
     fun leave(onLeave: () -> Unit) {
+        if (!clearPlan()) return
         cancelPluginAction()
         attachTarget = null
-        coordinator.clear()
-        resetPlanState()
-        cleanupOwnedWorkspaceFiles()
         onLeave()
     }
 
-    fun clear() {
-        coordinator.clear()
+    fun clear() { clearPlan() }
+
+    private fun clearPlan(): Boolean {
+        if (!coordinator.clear()) return false
         resetPlanState()
         cleanupOwnedWorkspaceFiles()
+        return true
     }
 
     private fun resetPlanState() {
@@ -1117,48 +1099,56 @@ class BatchPatcherViewModel(
         activeRequestKey = null
     }
 
-    private fun copyToWorkspace(uri: Uri): File? {
-        var target: File? = null
-        return runCatching {
-            val displayName = app.contentResolver.query(uri, null, null, null, null)
-                ?.use { cursor ->
-                    val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (cursor.moveToFirst() && column >= 0) cursor.getString(column)
-                    else null
-                }
-            val extension = displayName?.substringAfterLast('.', "apk") ?: "apk"
-            target = fs.uiTempDir.resolve(
-                "batch_input_${UUID.randomUUID()}.$extension"
-            )
-            val copied = app.contentResolver.openInputStream(uri)?.use { input ->
-                target!!.outputStream().use(input::copyTo)
-            } ?: 0L
-            target!!.takeIf { copied > 0L }?.also(::ownWorkspaceFile)
-        }.getOrNull().also { result ->
-            if (result == null) target?.let { runCatching(it::delete) }
+    private suspend fun copyToWorkspace(uri: Uri): File {
+        val displayName = app.contentResolver.query(uri, null, null, null, null)
+            ?.use { cursor ->
+                val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (cursor.moveToFirst() && column >= 0) cursor.getString(column) else null
+            }
+        return copyToWorkspace(displayName?.substringAfterLast('.', "")) {
+            app.contentResolver.openInputStream(uri)
         }
     }
 
-    private fun copyToWorkspace(file: File): File? {
-        if (!file.isFile) return null
-        var target: File? = null
-        return runCatching {
-            val extension = file.extension.ifBlank { "apk" }
-            target = fs.uiTempDir.resolve(
-                "batch_input_${UUID.randomUUID()}.$extension"
-            )
-            file.copyTo(target!!, overwrite = true)
-            target!!.takeIf { it.length() > 0L }?.also(::ownWorkspaceFile)
-        }.getOrNull().also { result ->
-            if (result == null) target?.let { runCatching(it::delete) }
+    private suspend fun copyToWorkspace(file: File): File =
+        copyToWorkspace(file.extension) { file.inputStream() }
+
+    private suspend fun copyToWorkspace(extension: String?, open: () -> InputStream?): File {
+        val suffix = extension?.lowercase()?.takeIf { it in APK_FILE_EXTENSIONS } ?: "apk"
+        val target = File.createTempFile("batch_input_", ".$suffix", fs.uiTempDir)
+        try {
+            val stream = open() ?: throw IOException("Could not open selected APK")
+            stream.use { input -> target.outputStream().use { input.copyInstallPayloadTo(it) } }
+            if (target.length() == 0L) throw IOException("Selected APK is empty")
+            return target
+        } catch (error: Throwable) {
+            target.delete()
+            throw error
         }
+    }
+
+    private suspend fun finishAttachment(target: BatchPatchItem, resolved: BatchPatchItem?, copied: File? = null) {
+        if (copied != null && resolved?.input == null) deleteOwnedFile(copied)
+        if (resolved == null) return // Stale result: the old input can still be needed by a worker.
+        try {
+            syncManualQueueEntry(resolved, copied)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            // Restore only our own update. A worker or a newer attachment may already use the file.
+            if (coordinator.replacePreflightAttachment(resolved, target)) copied?.let(::deleteOwnedFile)
+            Log.e(TAG, "Could not retain batch attachment", error)
+            app.toast(app.getString(R.string.failed_to_load_apk))
+            return
+        }
+        deleteOwnedInput(target.input, except = (resolved.input as? SelectedApp.Local)?.file)
     }
 
     private suspend fun syncManualQueueEntry(
         item: BatchPatchItem,
         ownedFile: File? = null
     ) {
-        if (!manualPlan) return
+        if (!ownsManualQueue) return
         val input = item.input ?: return
         val queueInput = if (
             input is SelectedApp.Local &&
@@ -1173,11 +1163,14 @@ class BatchPatcherViewModel(
         manualQueue.upsert(
             input = queueInput,
             selection = item.selection,
-            options = item.options,
+            options = item.requestOptions,
             useMount = item.useMount,
             signatureWorkflow = item.signatureWorkflow,
             sourceEntryKey = item.sourceEntryKey,
             key = item.key,
+            pendingMorpheOptions = item.pendingMorpheOptions,
+            downloadScope = item.downloadScope,
+            preserveOnAttach = item.preserveOnAttach,
         )
     }
 
@@ -1189,9 +1182,12 @@ class BatchPatcherViewModel(
 
     private fun deleteOwnedInput(input: SelectedApp?, except: File? = null) {
         val file = (input as? SelectedApp.Local)?.file ?: return
+        if (except != null && canonicalPath(file) == canonicalPath(except)) return
+        deleteOwnedFile(file)
+    }
+
+    private fun deleteOwnedFile(file: File) {
         val path = canonicalPath(file)
-        val exceptPath = except?.let(::canonicalPath)
-        if (path == exceptPath) return
         val owned = synchronized(ownedWorkspacePaths) {
             ownedWorkspacePaths.remove(path)
         }

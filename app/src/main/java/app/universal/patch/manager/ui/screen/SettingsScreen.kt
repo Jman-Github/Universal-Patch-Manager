@@ -170,6 +170,7 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
                     R.string.announcement_system_enabled,
                     R.string.api_url,
                     R.string.github_pat,
+                    R.string.gitlab_bundle_token,
                     R.string.include_github_pat_in_exports_label,
                     R.string.search_engine_host_title,
                     R.string.disable_apk_signature_checks,
@@ -240,6 +241,7 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
                     R.string.download_settings,
                     R.string.downloader_auto_save_title,
                     R.string.downloader_auto_save_latest_only_title,
+                    R.string.batch_download_missing_title,
                     R.string.downloader_plugins,
                     R.string.downloaded_apps,
                     R.string.downloaded_apps_export
@@ -442,6 +444,7 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
             SearchEntry(R.string.bundle_changelog_storage_limit, R.string.bundle_changelog_storage_limit_description, R.string.updates, Settings.Updates),
             SearchEntry(R.string.downloader_auto_save_title, R.string.downloader_auto_save_description, R.string.downloads, Settings.Downloads),
             SearchEntry(R.string.downloader_auto_save_latest_only_title, R.string.downloader_auto_save_latest_only_description, R.string.downloads, Settings.Downloads),
+            SearchEntry(R.string.batch_download_missing_title, R.string.batch_download_missing_description, R.string.downloads, Settings.Downloads),
             SearchEntry(R.string.downloader_plugins, null, R.string.downloads, Settings.Downloads),
             SearchEntry(
                 R.string.downloader_catalog_title, R.string.downloader_catalog_description,
@@ -513,6 +516,7 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
             SearchEntry(R.string.reset_patch_options, R.string.reset_patch_options_description, R.string.import_export, Settings.ImportExport),
             SearchEntry(R.string.api_url, R.string.api_url_description, R.string.advanced_system, Settings.AdvancedSystem),
             SearchEntry(R.string.github_pat, R.string.github_pat_description, R.string.advanced_system, Settings.AdvancedSystem),
+            SearchEntry(R.string.gitlab_bundle_token, R.string.gitlab_bundle_token_description, R.string.advanced_system, Settings.AdvancedSystem),
             SearchEntry(R.string.include_github_pat_in_exports_label, R.string.include_github_pat_in_exports_supporting, R.string.advanced_system, Settings.AdvancedSystem),
             SearchEntry(R.string.disable_apk_signature_checks, R.string.disable_apk_signature_checks_description, R.string.installer_section, Settings.AdvancedSystem),
             SearchEntry(R.string.installer_choose_per_install_title, R.string.installer_choose_per_install_description, R.string.advanced_system, Settings.AdvancedSystem),

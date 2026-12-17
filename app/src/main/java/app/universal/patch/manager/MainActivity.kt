@@ -78,6 +78,7 @@ import app.universal.patch.manager.ui.model.navigation.KeystoreCreator
 import app.universal.patch.manager.ui.model.navigation.InstalledApplicationInfo
 import app.universal.patch.manager.ui.model.navigation.MergeSplitApk
 import app.universal.patch.manager.ui.model.navigation.Patcher
+import app.universal.patch.manager.domain.bundles.BundleDiscoveryStateStore
 import app.universal.patch.manager.ui.model.navigation.PatchBundleDiscovery
 import app.universal.patch.manager.ui.model.navigation.PatchBundleDiscoveryPatches
 import app.universal.patch.manager.ui.model.navigation.SelectedApplicationInfo
@@ -129,6 +130,7 @@ import app.universal.patch.manager.ui.viewmodel.InstalledAppInfoViewModel
 import app.universal.patch.manager.ui.viewmodel.InstalledAppsViewModel
 import app.universal.patch.manager.ui.viewmodel.MainViewModel
 import app.universal.patch.manager.ui.viewmodel.PatcherViewModel
+import app.universal.patch.manager.ui.viewmodel.PatchesSelectorViewModel
 import app.universal.patch.manager.ui.viewmodel.SelectedAppInfoViewModel
 import app.universal.patch.manager.ui.viewmodel.ThemePreset
 import app.universal.patch.manager.util.EventEffect
@@ -145,6 +147,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.androidx.compose.koinViewModel
 import org.koin.androidx.compose.navigation.koinNavViewModel
+import app.universal.patch.manager.ui.component.PendingInstallDialog
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
 import org.koin.androidx.viewmodel.ext.android.getViewModel as getActivityViewModel
@@ -285,6 +288,7 @@ class MainActivity : AppCompatActivity() {
                             vm = vm,
                             disableScreenSlideTransitions = !customBackgroundImageUri.isNullOrBlank()
                         )
+                        PendingInstallDialog()
                     }
                 }
             }
@@ -463,7 +467,11 @@ private fun ReVancedManager(
                     manualBatchQueue.upsert(
                         input = params.selectedApp,
                         selection = params.selectedPatches,
+                        downloadScope = params.downloadScope,
                         options = params.options,
+                        pendingMorpheOptions = params.pendingMorpheOptionJson?.let {
+                            kotlinx.serialization.json.Json.decodeFromString(PatchProfilePayload.serializer(), it)
+                        },
                         useMount = params.useMount,
                         signatureWorkflow = PatchProfilePayload.SignatureWorkflow(
                             enabled = params.injectSignatureMetadata,
@@ -795,18 +803,22 @@ private fun ReVancedManager(
         composable<BatchPatchesSelector> {
             val data =
                 it.getComplexArg<SelectedApplicationInfo.PatchesSelector.ViewModelParams>()
+            val picker = koinViewModel<PatchesSelectorViewModel> { parametersOf(data) }
             PatchesSelectorScreen(
                 onBackClick = { navController.popCurrentEntry(it) },
-                onSave = save@{ patches, options, _ ->
+                onSave = save@{ patches, options, _, _, _ ->
                     if (navController.currentBackStackEntry !== it) return@save
                     batchPatcherVm.updateConfiguration(
                         key = batchPatcherVm.editingItemKey ?: data.app.packageName,
-                        patches = patches,
-                        options = options
+                        selection = patches ?: picker.getDisplayedSelection(),
+                        followsDefaults = patches == null,
+                        allowUniversal = picker.allowUniversalPatches,
+                        options = options,
+                        edit = picker.scopedSelectionEdit(patches),
                     )
                     navController.popCurrentEntry(it)
                 },
-                viewModel = koinViewModel { parametersOf(data) }
+                viewModel = picker
             )
         }
 
@@ -852,7 +864,12 @@ private fun ReVancedManager(
         composable<AppSelector> {
             val args = it.toRoute<AppSelector>()
             val manualEntries by manualBatchQueue.entries.collectAsStateWithLifecycle()
+            val discoveryStore = koinInject<BundleDiscoveryStateStore>()
             AppSelectorScreen(
+                onSearchDiscovery = { query ->
+                    discoveryStore.update { it.searchAppsFromPicker(query) }
+                    navController.navigate(PatchBundleDiscovery)
+                },
                 onSelect = { packageName ->
                     vm.selectApp(packageName, batchQueue = args.batchQueue)
                 },
@@ -1178,13 +1195,16 @@ private fun ReVancedManager(
                 PatchesSelectorScreen(
                     onBackClick = { navController.popCurrentEntry(it) },
                     recommendedBundleUid = recommendedBundleUid,
-                    onSave = save@{ patches, options, pendingInputs ->
+                    onSave = save@{ patches, options, pendingInputs, resetBundles, resetOptions ->
                         // An exiting selector can still receive taps during its animation.
                         if (navController.currentBackStackEntry !== it) return@save
                         selectedAppInfoVm.updateConfiguration(
                             patches,
                             options,
-                            pendingInputs = pendingInputs
+                            pendingInputs = pendingInputs,
+                            resetSelectionBundles = resetBundles,
+                            resetOptionPatches = resetOptions,
+                            initialSelection = data.currentSelection
                         )
                         navController.popCurrentEntry(it)
                     },
@@ -1211,7 +1231,8 @@ private fun ReVancedManager(
                             selectedAppInfoVm.updateConfiguration(
                                 patches,
                                 options,
-                                pendingInputs = pendingInputs
+                                pendingInputs = pendingInputs,
+                                initialSelection = data.currentSelection
                             )
                         }
                     },

@@ -18,8 +18,11 @@ internal object SplitManifestInspector {
     fun directoryOrder(directory: File, checkCancelled: () -> Unit = {}): List<String> {
         val apks = directory.listFiles().orEmpty()
             .filter { it.isFile && it.extension.equals("apk", true) }
-            .sortedBy { it.name }
-        return baseFirst(apks.map { apk ->
+        return fileOrder(apks, checkCancelled)
+    }
+
+    fun fileOrder(apks: List<File>, checkCancelled: () -> Unit): List<String> {
+        return baseFirst(apks.sortedBy { it.name }.map { apk ->
             checkCancelled()
             apk.name to ZipFile(apk).use { zip ->
                 val entry = requireNotNull(zip.getEntry(MANIFEST)) { "Missing manifest: ${apk.name}" }
@@ -36,41 +39,62 @@ internal object SplitManifestInspector {
             checkCancelled()
             val entry = requireNotNull(archive.getEntry(name)) { "Missing split APK: $name" }
             name.substringAfterLast('/') to archive.getInputStream(entry).use { input ->
-                // Check cancellation even while nextEntry drains an earlier DEX/resource entry.
-                val checked = object : FilterInputStream(input) {
-                    override fun read(): Int { checkCancelled(); return super.read() }
-                    override fun read(b: ByteArray, off: Int, len: Int): Int {
-                        checkCancelled()
-                        return super.read(b, off, len)
-                    }
-                }
-                val stream = object : ZipInputStream(checked) {
-                    private var scannedBytes = 0L
-                    override fun read(b: ByteArray, off: Int, len: Int): Int {
-                        checkCancelled()
-                        val read = super.read(b, off, len)
-                        if (read > 0) {
-                            scannedBytes += read
-                            require(scannedBytes <= 2L * 1024 * 1024 * 1024) {
-                                "Split APK contents are too large."
-                            }
-                        }
-                        return read
-                    }
-                }
-                stream.use { apk ->
-                    var manifest = apk.nextEntry
-                    while (manifest != null && (manifest.isDirectory || manifest.name != MANIFEST)) {
-                        checkCancelled()
-                        manifest = apk.nextEntry
-                    }
-                    require(manifest != null) { "Missing manifest: $name" }
-                    isSplit(apk, checkCancelled)
-                }
+                isSplitApk(input, name, checkCancelled)
             }
         })
 
-    private fun isSplit(input: InputStream, checkCancelled: () -> Unit): Boolean {
+    internal fun isSplitApk(input: InputStream, name: String, checkCancelled: () -> Unit): Boolean {
+        // Check cancellation even while nextEntry drains an earlier DEX/resource entry.
+        val checked = object : FilterInputStream(input) {
+            override fun close() = Unit // Caller owns the containing archive stream.
+            override fun read(): Int { checkCancelled(); return super.read() }
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                checkCancelled()
+                return super.read(b, off, len)
+            }
+        }
+        val stream = object : ZipInputStream(checked) {
+            private var scannedBytes = 0L
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                checkCancelled()
+                val read = super.read(b, off, len)
+                if (read > 0) {
+                    scannedBytes += read
+                    require(scannedBytes <= 2L * 1024 * 1024 * 1024) {
+                        "Split APK contents are too large."
+                    }
+                }
+                return read
+            }
+        }
+        return stream.use { apk ->
+            var manifest = apk.nextEntry
+            while (manifest != null && (manifest.isDirectory || manifest.name != MANIFEST)) {
+                checkCancelled()
+                manifest = apk.nextEntry
+            }
+            require(manifest != null) { "Missing manifest: $name" }
+            isSplit(apk, checkCancelled)
+        }
+    }
+
+    // Only a decode failure is evidence of a placeholder. Read errors and size limits must propagate.
+    internal fun hasReadableManifest(input: InputStream, checkCancelled: () -> Unit): Boolean {
+        val bytes = readManifestBytes(input, checkCancelled)
+        return try {
+            parseManifest(bytes)
+            true
+        } catch (error: java.util.concurrent.CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isSplit(input: InputStream, checkCancelled: () -> Unit): Boolean =
+        parseManifest(readManifestBytes(input, checkCancelled)).isSplit
+
+    private fun readManifestBytes(input: InputStream, checkCancelled: () -> Unit): ByteArray {
         val bytes = ByteArrayOutputStream()
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
         while (true) {
@@ -80,11 +104,15 @@ internal object SplitManifestInspector {
             require(bytes.size() <= MAX_MANIFEST_BYTES - read) { "Split APK manifest is too large." }
             bytes.write(buffer, 0, read)
         }
-        val manifest = AndroidManifestBlock.load(ByteArrayInputStream(bytes.toByteArray()))
+        return bytes.toByteArray()
+    }
+
+    private fun parseManifest(bytes: ByteArray): AndroidManifestBlock {
+        val manifest = AndroidManifestBlock.load(ByteArrayInputStream(bytes))
         require(manifest.manifestElement != null && !manifest.packageName.isNullOrBlank()) {
             "Invalid split APK manifest."
         }
-        return manifest.isSplit
+        return manifest
     }
 
     private fun baseFirst(modules: List<Pair<String, Boolean>>): List<String> {

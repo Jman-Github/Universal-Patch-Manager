@@ -631,6 +631,7 @@
     <string name="export_patch_selection_all">Export all bundle selections and options</string>
     <string name="export_patch_selection_all_description">Export selections and options for all patch bundles to a single file</string>
     <string name="export_patch_selection_fail">Could not export patch selections and options: %s</string>
+    <string name="export_patch_selection_conflict">Cannot export these selections because the backup cannot uniquely identify this bundle. Check your bundle sources.</string>
     <string name="export_patch_selection_success">Exported patch selections and options</string>
     <string name="export_patch_bundles">Export patch bundles</string>
     <string name="export_patch_bundles_description">Save imported remote patch bundles to a JSON file</string>
@@ -690,6 +691,7 @@
     <string name="patch_selection_no_available_patches">No patches are available for this app.</string>
     <string name="patch_selection_no_patches_for_build">No patches are available for the %1$s build of this app.</string>
     <string name="patch_selection_patches_for_build">Showing patches for the %1$s build</string>
+    <string name="patch_selection_needs_matching_build">Choose the matching APK or edit the patches for this build before continuing.</string>
     <string name="patch_form_factor_phone">phone</string>
     <string name="patch_form_factor_tv">TV</string>
     <string name="patch_form_factor_wearable">Wear OS</string>
@@ -808,6 +810,9 @@ Patch profiles are not affected.</string>
 Patch profiles are not affected.</string>
     <string name="patch_options_reset_all_description">Resets all patch options</string>
     <string name="download_settings">Download settings</string>
+    <string name="batch_download_missing_title">Download missing APKs for batch patching</string>
+    <string name="batch_download_missing_description">Ask trusted downloader plugins for missing APKs. Only use an APK if its package, version and signing certificate match an enabled patch bundle. Otherwise, choose the file manually</string>
+    <string name="batch_download_missing_failed">No verified APK available. Choose an APK manually or continue with the other apps.</string>
     <string name="downloader_auto_save_title">Automatically save downloaded APKs</string>
     <string name="downloader_auto_save_description">Keep APKs downloaded through plugins for reuse. Disable to delete them after patching</string>
     <string name="downloader_auto_save_latest_only_title">Only keep the most recent plugin download</string>
@@ -990,6 +995,7 @@ Patch profiles are not affected.</string>
     <string name="patcher_downloading_apk">Downloading APK…</string>
     <string name="patcher_downloading_apk_progress">Downloading APK… %1$d%%</string>
     <string name="patcher_prepare_input_failed">Failed to prepare app</string>
+    <string name="patcher_download_required_options">This APK needs more options for: %1$s. Return to patch selection and set the required options.</string>
     <string name="patcher_already_running">Another patching task is already running</string>
     <string name="patcher_launch_failed">Failed to start patching</string>
     <string name="continue_on_patch_error">Continue after patch errors</string>
@@ -1603,6 +1609,9 @@ Patch profiles are not affected.</string>
     <string name="patcher_preflight_missing_patch_message">The following patches aren’t available in the current bundle:
 %1$s
 You can remove them automatically, adjust the selection, or continue anyway.</string>
+    <string name="patcher_preflight_missing_patch_required">These patches are unavailable for this APK:
+%1$s
+Remove them or review your selection before patching.</string>
     <string name="patcher_preflight_missing_patch_remove">Remove missing patches</string>
     <string name="patcher_preflight_missing_patch_proceed">Proceed anyway</string>
     <string name="patcher_missing_patch_review">Review selection</string>
@@ -2385,6 +2394,7 @@ Details: %2$s</string>
         <item quantity="other">%1$s • %2$d patches</item>
     </plurals>
     <string name="batch_patch_attach_apk">Attach APK</string>
+    <string name="batch_patch_attach_build_apk">Attach the matching APK from storage or downloads to identify the selected patches and their options.</string>
     <string name="batch_patch_use_anyway">Use this version anyway</string>
     <string name="batch_patch_edit_patches">Edit patch selection</string>
     <string name="batch_patch_edit_patches_for">Patches for %1$s</string>
@@ -2910,4 +2920,5 @@ Details: %2$s</string>
     <string name="installer_conflict_system">%1$s is a system app. Removing it for this user leaves the system copy installed. Use a different package name or a supported root mount.</string>
     <string name="installer_conflict_profile">Android still has a record of %1$s outside this profile or has retained its data. Check other profiles and retained app data before retrying.</string>
     <string name="installer_conflict_permission">Another package already owns a permission declared by this APK. The Android installation details identify the conflicting permission or package.</string>
+    <string name="patch_bundle_url_gitlab_https_required">GitLab bundle URLs must use HTTPS.</string>
 </resources>

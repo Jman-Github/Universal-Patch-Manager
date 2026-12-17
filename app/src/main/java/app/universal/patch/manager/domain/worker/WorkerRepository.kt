@@ -55,7 +55,7 @@ class WorkerRepository(app: Application) {
      * The standard WorkManager communication APIs use [androidx.work.Data], which has too many limitations.
      * We can get around those limits by passing inputs using global variables instead.
      */
-    val workerInputs = mutableMapOf<UUID, Any>()
+    val workerInputs = ConcurrentHashMap<UUID, Any>()
     @PublishedApi
     internal val activeUniqueWorkIds = ConcurrentHashMap<String, UUID>()
     @PublishedApi
@@ -63,9 +63,8 @@ class WorkerRepository(app: Application) {
 
     @Suppress("UNCHECKED_CAST")
     fun <A : Any, W : Worker<A>> claimInput(worker: W): A {
-        val data = workerInputs[worker.id] ?: throw IllegalStateException("Worker was not launched via WorkerRepository")
-        workerInputs.remove(worker.id)
-
+        val data = workerInputs.remove(worker.id)
+            ?: throw IllegalStateException("Worker was not launched via WorkerRepository")
         return data as A
     }
 
@@ -86,13 +85,14 @@ class WorkerRepository(app: Application) {
         try {
             cancelPersistedUniqueWorkIfPresent(name)
             workerInputs[request.id] = input
-            val operation = workManager.enqueueUniqueWork(
-                name,
-                ExistingWorkPolicy.REPLACE,
-                request
-            )
-            enqueueRequested = true
+            // Transfer ownership before enqueue can throw or start a worker that claims the input.
             onEnqueueRequested(request.id)
+            val operation = synchronized(activeUniqueWorkIds) {
+                // Cancellation may have released the name while we were checking persisted work.
+                check(activeUniqueWorkIds[name] == request.id) { "Work cancelled before enqueue" }
+                workManager.enqueueUniqueWork(name, ExistingWorkPolicy.REPLACE, request)
+            }
+            enqueueRequested = true
             withContext(Dispatchers.IO) {
                 operation.result.get()
             }
@@ -112,10 +112,7 @@ class WorkerRepository(app: Application) {
             } else {
                 true
             }
-            if (cancellationConfirmed) {
-                workerInputs.remove(request.id)
-                activeUniqueWorkIds.remove(name, request.id)
-            }
+            if (cancellationConfirmed) clearActiveUniqueWork(name, request.id)
             throw error
         }
         return request.id
@@ -144,17 +141,30 @@ class WorkerRepository(app: Application) {
 
     fun clearActiveUniqueWork(name: String, id: UUID) {
         activeUniqueWorkIds.remove(name, id)
+        discardUnclaimedInput(id)
         activeWorkerProgressSnapshots.remove(id)
     }
 
-    fun cancelUniqueWork(name: String, expectedId: UUID? = null) {
-        val activeId = activeUniqueWorkIds[name]
-        if (expectedId != null && activeId != expectedId) return
-        activeUniqueWorkIds.remove(name)?.let { id ->
-            workerInputs.remove(id)
-            activeWorkerProgressSnapshots.remove(id)
+    fun cancelUniqueWork(name: String, expectedId: UUID? = null): Boolean {
+        val id = synchronized(activeUniqueWorkIds) {
+            if (expectedId != null) {
+                if (!activeUniqueWorkIds.remove(name, expectedId)) return false
+                expectedId
+            } else activeUniqueWorkIds.remove(name)
         }
-        workManager.cancelUniqueWork(name)
+        if (id != null) {
+            discardUnclaimedInput(id)
+            activeWorkerProgressSnapshots.remove(id)
+            // A retry can take the name before WorkManager processes the cancellation.
+            workManager.cancelWorkById(id)
+        } else workManager.cancelUniqueWork(name)
+        return true
+    }
+
+    private fun discardUnclaimedInput(id: UUID) {
+        // Only the winner of remove owns cleanup. A worker that already claimed the input closes it itself.
+        val input = workerInputs.remove(id) as? AutoCloseable ?: return
+        runCatching { input.close() }.onFailure { Log.w("WorkManager", "Failed to release worker input $id", it) }
     }
 
     fun updateActiveProgressSnapshot(id: UUID, snapshot: PatcherWorkerProgressSnapshot) {

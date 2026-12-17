@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gitlab_bundle_token">GitLab bundle token</string>
+    <string name="gitlab_bundle_token_description">Access private patch bundles on a GitLab server</string>
+    <string name="gitlab_bundle_token_configured">Configured for %1$s</string>
+    <string name="gitlab_bundle_token_help">Enter a personal access token with read_api scope for this HTTPS server. It is used only for bundle requests to this server and is never exported. Leave it unset for public bundles.</string>
+    <string name="gitlab_bundle_token_update_failed">Could not change the GitLab token. Check your device storage and try again.</string>
+    <string name="gitlab_bundle_origin">GitLab server (HTTPS origin)</string>
+</resources>

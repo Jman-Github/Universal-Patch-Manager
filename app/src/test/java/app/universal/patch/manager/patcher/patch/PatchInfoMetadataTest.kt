@@ -1,5 +1,6 @@
 package app.universal.patch.manager.patcher.patch
 
+import app.universal.patch.manager.ui.model.versionChoices
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
@@ -82,6 +83,43 @@ class PatchInfoMetadataTest {
         assertEquals(listOf("tv", "shared"), scoped.patches.map { it.name })
         assertEquals(setOf("phone"), scoped.otherBuildPatches)
         assertEquals(patches, bundle.forPackage("test.app", null).patches)
+    }
+
+    @Test fun anyPackageBuildsAreScopedLikeNamedBuildsWithoutInventingAnApp() {
+        fun target(pkg: String?, build: String?) = mapOf("packageName" to pkg, "formFactor" to build)
+        fun patch(name: String, vararg targets: Map<String, String?>) = PatchInfo.fromMorpheMetadata(
+            mapOf("name" to name, "compatiblePackages" to targets.toList()), morpheSelectionIds = true)
+        val tv = patch("TV tools", target(null, "TV"))
+        val mixed = patch("Tools", target(null, "MOBILE"), target("named.app", "TV"))
+        val any = morpheBundle(1, tv, mixed)
+        fun keys(pkg: String, build: String?) = any.forPackage(pkg, "1", apkFormFactor = build).patches.map { it.name }
+        assertTrue(any.splitsBuildsOf("other.app"))
+        assertEquals(listOf("TV tools", "Tools"), keys("other.app", null))
+        assertEquals(listOf("TV tools"), keys("other.app", "TV"))
+        assertEquals(listOf("Tools"), keys("other.app", "MOBILE"))
+        assertEquals(listOf("TV tools", "Tools"), keys("named.app", "TV"))
+        assertEquals(emptyList<String>(), keys("named.app", "WEARABLE"))
+        val namedAndGeneric = morpheBundle(2, tv, targetPatch("phone", "MOBILE", "1", "named.app"))
+        assertEquals(setOf("named.app"), namedAndGeneric.splitBuildPackages)
+        assertFalse(namedAndGeneric.splitsBuildsOf("other.app"))
+    }
+
+    @Test fun versionChoicesKeepTheFallbackAndAllRecommendationsRegardlessOfRowOrder() {
+        fun row(version: String?, code: Long? = null, experimental: Boolean = false, pkg: String = "app") = mapOf(
+            "packageName" to pkg, "versions" to version?.let(::listOf),
+            "versionCodes" to code?.let { mapOf(version to listOf(it)) },
+            "experimentalVersions" to version?.takeIf { experimental }?.let(::listOf))
+        val rows = listOf(row("2", 20, true), row(null), row("2", 21), row("1", 10, true), row("9", pkg = "other"))
+        for (ordered in listOf(rows, rows.reversed())) {
+            val patch = PatchInfo.fromMorpheMetadata(mapOf("name" to "Tools", "compatiblePackages" to ordered))
+            val choices = patch.versionChoices("app")
+            assertTrue(choices.supportsAllVersions)
+            assertEquals(setOf("1", "2"), choices.listed.keys)
+            assertEquals(setOf(20L, 21L), choices.listed.getValue("2").versionCodes)
+            assertFalse(choices.listed.getValue("2").experimental)
+            assertTrue(choices.listed.getValue("1").experimental)
+            assertFalse(patch.versionChoices("other").supportsAllVersions)
+        }
     }
 
     @Test fun onlyBundlesDeclaringMultipleBuildsAreNarrowed() {

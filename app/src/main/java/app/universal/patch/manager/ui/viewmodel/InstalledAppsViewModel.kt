@@ -1,7 +1,5 @@
 package app.universal.patch.manager.ui.viewmodel
 
-import app.universal.patch.manager.domain.bundles.toLegacyAwareBundleIndex
-
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -18,11 +16,9 @@ import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import app.universal.patch.manager.data.room.apps.installed.InstalledApp
-import app.universal.patch.manager.data.room.profile.PatchProfilePayload
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.bundles.PatchBundleSource
 import app.universal.patch.manager.domain.bundles.isBundleUpdateAvailable
-import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
 import app.universal.patch.manager.domain.installer.RootInstaller
 import app.universal.patch.manager.domain.installer.usesPersistedPlayStoreMountMode
 import app.universal.patch.manager.domain.installer.root.RootMountOperation
@@ -31,9 +27,10 @@ import app.universal.patch.manager.domain.installer.root.RootMountTransactionCoo
 import app.universal.patch.manager.domain.installer.root.requireSuccess
 import app.universal.patch.manager.domain.repository.InstalledAppRepository
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
-import app.universal.patch.manager.domain.repository.mergeWithRemappedSelection
-import app.universal.patch.manager.domain.repository.remapAndExtractSelection
-import app.universal.patch.manager.domain.repository.remapLocalBundles
+import app.universal.patch.manager.domain.repository.ProfileBundleSignature
+import app.universal.patch.manager.domain.repository.recordedSourceRows
+import app.universal.patch.manager.domain.repository.recordedSourceTitle
+import app.universal.patch.manager.domain.repository.resolveSavedSelection
 import app.universal.patch.manager.domain.repository.toSignatureMap
 import app.universal.patch.manager.domain.repository.withSavedAppMutation
 import app.universal.patch.manager.util.PM
@@ -229,26 +226,15 @@ class InstalledAppsViewModel(
             ) { installedApps, bundleInfo, sources ->
                 Triple(installedApps, bundleInfo, sources)
             }.collect { (installedApps, bundleInfo, sources) ->
-                val sourceMap = sources.associateBy { it.uid }
-                val signatures = bundleInfo.toSignatureMap().toMutableMap().apply {
-                    sources
-                        .filter { it.asRemoteOrNull == null }
-                        .forEach { source -> putIfAbsent(source.uid, emptySet()) }
-                }
+                val signatures = bundleInfo.toSignatureMap(noRuntimeInspection = sources)
+                val fallbackName = pm.application.getString(R.string.patches_name_fallback)
                 val packageNames = installedApps.map { it.currentPackageName }.toSet()
 
                 installedApps.forEach { app ->
-                    val selection = loadAppliedPatches(app.currentPackageName)
-                    val remappedPayload = app.selectionPayload?.remapLocalBundles(
-                        sources = sources,
-                        signatures = signatures
-                    )
-                    val summaryApp = if (remappedPayload != null && remappedPayload != app.selectionPayload) {
-                        app.copy(selectionPayload = remappedPayload)
-                    } else {
-                        app
+                    val summaries = withContext(Dispatchers.IO) {
+                        val stored = installedAppsRepository.getAppliedPatches(app.currentPackageName)
+                        installedAppBundleSummaries(app, stored, sources, bundleInfo, fallbackName, signatures)
                     }
-                    val summaries = buildBundleSummaries(summaryApp, selection, bundleInfo, sourceMap)
                     if (summaries.isEmpty()) {
                         bundleSummaries.remove(app.currentPackageName)
                     } else {
@@ -362,27 +348,8 @@ class InstalledAppsViewModel(
         val storedSelection = loadAppliedPatches(app.currentPackageName)
         val payload = app.selectionPayload ?: return@withContext storedSelection.takeIf { it.isNotEmpty() }
         val sources = patchBundleRepository.sources.first()
-        val sourceIds = sources.map { it.uid }.toSet()
         val signatures = patchBundleRepository.allBundlesInfoFlow.first().toSignatureMap()
-        val (remappedPayload, remappedSelection) = payload.remapAndExtractSelection(sources, signatures)
-        val mergedSelection = storedSelection.mergeWithRemappedSelection(
-            originalPayload = payload,
-            remappedPayload = remappedPayload,
-            remappedSelection = remappedSelection,
-            sources = sources
-        )
-        val persistableSelection = mergedSelection.filterKeys { it in sourceIds }
-        if (persistableSelection.isNotEmpty() &&
-            (persistableSelection != storedSelection || remappedPayload != payload)
-        ) {
-            app.persistSelectionRemap(
-                installedAppsRepository,
-                persistableSelection,
-                remappedPayload,
-                packageInfoMap[app.currentPackageName]?.versionCodeFor(app.version)
-            ) ?: return@withContext null
-        }
-        mergedSelection.takeIf { it.isNotEmpty() }
+        payload.resolveSavedSelection(storedSelection, sources, signatures).second.takeIf { it.isNotEmpty() }
     }
 
     override fun onCleared() {
@@ -869,90 +836,12 @@ class InstalledAppsViewModel(
             useMount = app.useMount
         )
 
-    private fun buildBundleSummaries(
-        app: InstalledApp,
-        selection: PatchSelection,
-        bundleInfo: Map<Int, PatchBundleInfo.Global>,
-        sourceMap: Map<Int, PatchBundleSource>
-    ): List<AppBundleSummary> {
-        val payloadBundles = app.selectionPayload?.bundles.orEmpty().filter { it.patches.isNotEmpty() }
-        val sourceByEndpoint = sourceMap.values.mapNotNull { source ->
-            source.asRemoteOrNull?.endpoint
-                ?.normalizedBundleEndpoint()
-                ?.let { it to source }
-        }.toLegacyAwareBundleIndex()
-        val payloadBundlesByUid = buildMap<Int, PatchProfilePayload.Bundle> {
-            payloadBundles.forEach { bundle ->
-                if (sourceMap.containsKey(bundle.bundleUid)) {
-                    put(bundle.bundleUid, bundle)
-                }
-            }
-            payloadBundles.forEach { bundle ->
-                if (sourceMap.containsKey(bundle.bundleUid)) return@forEach
-                val resolvedUid = bundle.sourceEndpoint
-                    ?.normalizedBundleEndpoint()
-                    ?.let(sourceByEndpoint::get)
-                    ?.uid
-                    ?: bundle.bundleUid
-                putIfAbsent(resolvedUid, bundle)
-            }
+    private fun appsBasePackage(app: InstalledApp): String =
+        if (app.installType == InstallType.SAVED) {
+            savedAppBasePackage(app.currentPackageName)
+        } else {
+            app.currentPackageName
         }
-        val summaries = mutableListOf<AppBundleSummary>()
-        val processed = mutableSetOf<Int>()
-        val appPatchedAt = app.selectionPayload?.patchedAt ?: app.createdAt
-
-        selection.filterValues { it.isNotEmpty() }.keys.forEach { uid ->
-            processed += uid
-            buildSummaryEntry(uid, payloadBundlesByUid, bundleInfo, sourceMap, sourceByEndpoint, appPatchedAt)
-                ?.let(summaries::add)
-        }
-
-        payloadBundlesByUid.keys.forEach { uid ->
-            if (uid in processed) return@forEach
-            processed += uid
-            buildSummaryEntry(uid, payloadBundlesByUid, bundleInfo, sourceMap, sourceByEndpoint, appPatchedAt)
-                ?.let(summaries::add)
-        }
-
-        return summaries
-    }
-
-    private fun buildSummaryEntry(
-        uid: Int,
-        payloadBundlesByUid: Map<Int, PatchProfilePayload.Bundle>,
-        bundleInfo: Map<Int, PatchBundleInfo.Global>,
-        sourceMap: Map<Int, PatchBundleSource>,
-        sourceByEndpoint: Map<String, PatchBundleSource>,
-        appPatchedAt: Long
-    ): AppBundleSummary? {
-        val payloadBundle = payloadBundlesByUid[uid]
-        val payloadEndpoint = payloadBundle?.sourceEndpoint
-            ?.normalizedBundleEndpoint()
-        val source = sourceMap[uid] ?: payloadEndpoint?.let(sourceByEndpoint::get)
-        val info = bundleInfo[source?.uid ?: uid] ?: bundleInfo[uid]
-
-        val title = source?.displayTitle
-            ?: payloadBundle?.displayName
-            ?: payloadBundle?.sourceName
-            ?: info?.name
-            ?: return null
-
-        val payloadVersion = payloadBundle?.version?.takeUnless { it.isBlank() }
-        val currentVersion = info?.version?.takeUnless { it.isBlank() }
-            ?: source?.version?.takeUnless { it.isBlank() }
-        val version = payloadVersion ?: currentVersion
-        val hasUpdate = isBundleUpdateAvailable(
-            currentVersion, payloadVersion, info?.archiveSha256, payloadBundle?.archiveSha256,
-            info?.archiveUpdatedAt ?: source?.updatedAt, appPatchedAt
-        )
-
-        return AppBundleSummary(
-            title = title,
-            version = version,
-            hasUpdate = hasUpdate
-        )
-    }
-
 }
 
 // Room can emit the historical copy before the replacement row. Only the writer
@@ -978,5 +867,40 @@ internal suspend fun visibleAppEntries(
     }
 }
 
-private fun String.normalizedBundleEndpoint(): String? =
-    app.universal.patch.manager.domain.bundles.bundleEndpointIdentity(this).trimEnd('/').takeIf(String::isNotBlank)
+internal fun installedAppBundleSummaries(
+    app: InstalledApp,
+    stored: PatchSelection,
+    sources: List<PatchBundleSource>,
+    bundleInfo: Map<Int, PatchBundleInfo.Global>,
+    fallbackName: String,
+    signatures: Map<Int, ProfileBundleSignature> = bundleInfo.toSignatureMap(noRuntimeInspection = sources),
+): List<InstalledAppsViewModel.AppBundleSummary> {
+    val (payload, selection) = app.selectionPayload?.resolveSavedSelection(stored, sources, signatures)
+        ?: (null to stored)
+    val rows = payload.recordedSourceRows(sources)
+    val patchedAt = payload?.patchedAt ?: app.createdAt
+    val summaries = selection.mapNotNull { (uid, patches) ->
+        if (patches.isEmpty()) return@mapNotNull null
+        val saved = rows.byId[uid]
+        val source = rows.sourcesForAppliedRows[uid]
+        val info = source?.let { bundleInfo[it.uid] }
+        val title = source?.displayTitle ?: saved?.recordedSourceTitle ?: info?.name
+            ?: saved?.let { "$fallbackName (#$uid)" } ?: return@mapNotNull null
+        val savedVersion = saved?.version?.takeIf(String::isNotBlank)
+        val currentVersion = info?.version?.takeIf(String::isNotBlank) ?: source?.version?.takeIf(String::isNotBlank)
+        InstalledAppsViewModel.AppBundleSummary(
+            title = title,
+            version = savedVersion ?: currentVersion,
+            hasUpdate = isBundleUpdateAvailable(
+                currentVersion, savedVersion, info?.archiveSha256, saved?.archiveSha256,
+                info?.archiveUpdatedAt ?: source?.updatedAt, patchedAt
+            )
+        )
+    }
+    // A displaced snapshot can share its number with a live source, but never its name or revision.
+    return summaries + rows.displaced.mapNotNull { saved ->
+        if (saved.patches.none(String::isNotBlank)) return@mapNotNull null
+        val title = saved.recordedSourceTitle ?: "$fallbackName (#${saved.bundleUid})"
+        InstalledAppsViewModel.AppBundleSummary(title, saved.version?.takeIf(String::isNotBlank), hasUpdate = false)
+    }
+}

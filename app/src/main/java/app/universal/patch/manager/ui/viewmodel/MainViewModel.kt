@@ -295,7 +295,7 @@ class MainViewModel(
             }
 
             BatchPatchIntents.ACTION_CHECK_UPDATES -> viewModelScope.launch {
-                runCatching { patchBundleRepository.updateCheck() }
+                runCatching { patchBundleRepository.updateCheck(userInitiated = true) }
                     .onFailure { Log.w(tag, "Failed to refresh patch bundles", it) }
                 openOutdatedBatch()
             }

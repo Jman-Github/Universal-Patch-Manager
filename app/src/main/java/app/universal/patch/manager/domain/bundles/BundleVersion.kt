@@ -1,9 +1,20 @@
 package app.universal.patch.manager.domain.bundles
 
+import java.time.LocalDate
+
 internal fun compareBundleVersions(first: String, second: String): Int? {
     val firstVersion = BundleVersion.parse(first) ?: return null
     val secondVersion = BundleVersion.parse(second) ?: return null
     return firstVersion.compareTo(secondVersion)
+}
+
+private val calendarDateTag = Regex("""[vV]?(\d{4}-\d{2}-\d{2})(?:\+.*)?""")
+
+// GitLab marks future releases, not prereleases. A date's hyphens do not mark a preview.
+internal fun isBundlePrereleaseTag(tag: String): Boolean {
+    val date = calendarDateTag.matchEntire(tag.trim())?.groupValues?.get(1)
+    if (date != null && runCatching { LocalDate.parse(date) }.isSuccess) return false
+    return BundleVersion.parse(tag)?.prerelease?.isNotEmpty() == true
 }
 
 internal fun isRemoteBundleVersionUpdate(

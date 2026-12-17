@@ -3,6 +3,9 @@ package app.universal.patch.manager.patcher.morphe
 import app.universal.patch.manager.util.managerStorageContext
 
 import android.content.Context
+import app.universal.patch.manager.data.platform.SharedApkFiles
+import app.universal.patch.manager.patcher.patch.BundleMetadata
+import app.universal.patch.manager.patcher.patch.PatchBundleType
 import app.universal.patch.manager.patcher.patch.PatchInfo
 import app.universal.patch.manager.patcher.patch.bundleMetadataEntries
 import app.universal.patch.manager.patcher.ProgressEvent
@@ -46,7 +49,7 @@ object MorpheRuntimeBridge {
     }
 
     fun apkFormFactor(apk: File): String? = runCatching {
-        ensureEntryClass().getMethod("apkFormFactor", String::class.java).invoke(null, apk.path) as? String
+        ensureEntryClass().getMethod("apkFormFactor", String::class.java).invoke(null, SharedApkFiles.resolve(apk).path) as? String
     }.getOrNull()
 
     fun dexMetadata(apk: File): ByteArray? = try {
@@ -58,7 +61,7 @@ object MorpheRuntimeBridge {
     }
 
     fun loadMetadata(bundlePath: String): List<PatchInfo> =
-        loadMetadataEntries(bundlePath).map { PatchInfo.fromMorpheMetadata(it) }
+        BundleMetadata(PatchBundleType.MORPHE, loadMetadataEntries(bundlePath)).patches
 
     internal fun loadMetadataEntries(bundlePath: String): List<Map<String, Any?>> =
         bundleMetadataEntries(ensureLoadMetadataForBundleMethod().invoke(null, bundlePath))
@@ -68,12 +71,7 @@ object MorpheRuntimeBridge {
         val raw = method.invoke(null, bundlePaths) as? Map<*, *> ?: emptyMap<String, List<PatchInfo>>()
         return raw.mapNotNull { (key, value) ->
             val path = key as? String ?: return@mapNotNull null
-            val metadata = value as? List<*> ?: return@mapNotNull path to emptyList()
-            val patches = metadata.mapNotNull { entry ->
-                val map = entry as? Map<*, *> ?: return@mapNotNull null
-                PatchInfo.fromMorpheMetadata(map as Map<String, Any?>)
-            }
-            path to patches
+            path to BundleMetadata(PatchBundleType.MORPHE, bundleMetadataEntries(value)).patches
         }.toMap()
     }
 

@@ -24,6 +24,15 @@ data class ReVancedAsset (
     val version: String,
     @SerialName("file_hash")
     val fileHash: String? = null,
+    // A backed-up GitLab pin can identify the asset without a reusable download URL.
+    @SerialName("gitlab_asset_key")
+    val gitLabAssetKey: String? = null,
+    // A direct Files API pin can outlive the release listed in its index.
+    @SerialName("reseam_public_key")
+    val reseamPublicKey: String? = null,
+    // Local provenance for saved GitLab notes. Empty means anonymous, null means unknown.
+    @SerialName("gitlab_notes_generation")
+    val gitLabNotesGeneration: String? = null,
 )
 
 internal fun parseReleaseTimestamp(value: String): LocalDateTime =

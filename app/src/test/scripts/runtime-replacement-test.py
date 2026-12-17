@@ -21,8 +21,21 @@ source = (ROOT / "app/src/main/java/app/universal/patch/manager/domain/repositor
 method = source[source.index("    private suspend fun activateCatalogReplacement("):source.index("\n    suspend fun importCatalogFile(")]
 method = method.replace("private suspend fun", "suspend fun").replace(
     "app.universal.patch.manager.network.runtime.RuntimeCatalogItem", "Item")
+manager = ROOT / "app/src/main/java/app/universal/patch/manager"
+# Use the actual custom-source branch after APK verification and the download's atomic publication.
+validation = source.split("    private fun validateManagedArchive(", 1)[1].split("require(result.isVerified)", 1)[1]
+validation = validation.split("\n", 1)[1].split("        val ownPackage =", 1)[0]
+download = source.split("    private suspend fun performRuntimeDownload(", 1)[1].split("        }.getOrElse { error ->", 1)[0]
+assert download.index("validateManagedArchive(entry, packageInfo, tempFile)") < download.index("Files.move(")
+publish = download[download.index("            Files.move("):]
 harness = """
+import app.universal.patch.manager.network.runtime.*
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.runBlocking
 
 data class Item(val id: String, val packageName: String, val kind: String, val name: String)
@@ -47,6 +60,69 @@ class PM(val events: MutableList<String>) {
         installed = false
         return Session.State.Succeeded
     }
+}
+class Metadata(val kind: String, val protocol: Int) {
+    fun getString(key: String) = kind
+    fun getInt(key: String, default: Int) = protocol
+}
+class Archive(val metaData: Metadata) { val applicationInfo get() = this }
+const val METADATA_RUNTIME_KIND = "kind"
+const val METADATA_RUNTIME_PROTOCOL = "protocol"
+const val RUNTIME_HOST_PROTOCOL = 1
+val processAbis = listOf("x86_64")
+val jvmAbi = "x86_64"
+fun verifyCustom(entry: PatcherRuntimePluginSourceEntry, pkg: Archive, file: File, active: File) {
+    fun sourceFile(source: PatcherRuntimePluginSourceEntry) = active
+""" + validation + """
+    error("Custom source unexpectedly reached catalog verification")
+}
+fun checkCustomUpdates(root: File) {
+    val entry = PatcherRuntimePluginSourceEntry("custom", null, "", "")
+    val target = root.resolve("working.apk")
+    val tempFile = root.resolve("staged.apk")
+    fun update(kind: String, protocol: Int, vararg entries: String, mainJar: ByteArray? = null) {
+        ZipOutputStream(tempFile.outputStream()).use { zip ->
+            entries.forEach { zip.putNextEntry(ZipEntry(it)); zip.write(1); zip.closeEntry() }
+            if (mainJar != null) {
+                zip.putNextEntry(ZipEntry("assets/main.jar"))
+                zip.write(mainJar)
+                zip.closeEntry()
+            }
+        }
+        verifyCustom(entry, Archive(Metadata(kind, protocol)), tempFile, target)
+""" + publish + """
+    }
+    val jar = ByteArrayOutputStream().also { bytes ->
+        ZipOutputStream(bytes).use { zip ->
+            zip.putNextEntry(ZipEntry("classes.dex"))
+            zip.write(v21FixtureDex())
+            zip.closeEntry()
+        }
+    }.toByteArray()
+    update("revanced-v21", 1, mainJar = jar)
+    val v21 = Archive(Metadata("revanced-v21", 1))
+    verifyCustom(entry, v21, target, target)
+    val installed = target.readBytes()
+    for (broken in listOf(byteArrayOf(), byteArrayOf(1), jar.copyOf(jar.size - 10))) {
+        check(runCatching { update("revanced-v21", 1, mainJar = broken) }.exceptionOrNull() is IllegalArgumentException)
+        check(target.readBytes().contentEquals(installed)) { "Broken v21 DEX JAR replaced the working APK" }
+    }
+    update("revanced-v21", 1, mainJar = jar)
+    verifyCustom(entry, v21, target, target)
+    check(!tempFile.exists())
+    update("morphe", 1, "classes.dex")
+    verifyCustom(entry, Archive(Metadata("morphe", 1)), target, target)
+    update("morphe", 1, "classes.dex", "assets/jvm/upm-patcher-core.jar")
+    val working = target.readBytes()
+    check(runCatching { update("morphe", 1, "classes.dex") }.exceptionOrNull() is IllegalArgumentException) {
+        "A broken custom engine replaced the active APK"
+    }
+    check(runCatching { update("reseam", 1, "classes.dex", "lib/arm64-v8a/libreseam-sdk-native.so") }.isFailure)
+    check(target.readBytes().contentEquals(working))
+    update("morphe", 1, "classes.dex", "assets/jvm/upm-patcher-core.jar")
+    check(target.isFile && !tempFile.exists())
+    update("revanced-v21", 0, "assets/main.jar")
+    check(target.isFile && !tempFile.exists())
 }
 class Repository(val root: File) {
     val events = mutableListOf<String>()
@@ -80,6 +156,7 @@ class Repository(val root: File) {
 }
 fun main(args: Array<String>) = runBlocking {
     val base = File(args[0]).apply { mkdirs() }
+    checkCustomUpdates(base)
     val item = Item("revanced-v21", "official.runtime", "revanced-v21", "ReVanced v21")
     val replacement = PatcherRuntimePluginSourceEntry("current", item.id, item.packageName, item.kind)
     fun fixture(name: String): Repository {
@@ -137,6 +214,8 @@ with tempfile.TemporaryDirectory(prefix="runtime-replacement-", dir=ROOT / "buil
     classes = work / "classes"
     subprocess.run([str(JAVA), "-cp", os.pathsep.join(map(str, compiler)),
         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect", "-jvm-target", "17",
-        "-classpath", os.pathsep.join(map(str, dependencies)), "-d", str(classes), str(main)], check=True)
+        "-classpath", os.pathsep.join(map(str, dependencies)), "-d", str(classes), str(main), manager / "network/runtime/RuntimePluginPayload.kt",
+        ROOT / "app/src/test/java/app/universal/patch/manager/network/runtime/RuntimeDexFixture.kt",
+        manager / "network/runtime/PatcherRuntimeKind.kt", manager / "patcher/patch/PatchBundleType.kt"], check=True)
     subprocess.run([str(JAVA), "-cp", os.pathsep.join(map(str, [classes] + dependencies)),
         "MainKt", str(work / "fixtures")], check=True)

@@ -26,7 +26,11 @@ assert "items = profiles" in name_dialog and "onProfileSelected(if (selected) nu
 assert "Box(Modifier.matchParentSize())" in source("ui/component/LazyColumnWithScrollbar.kt")
 buttons = source("ui/screen/settings/DashboardActionSettings.kt")
 assert "FlowRow(" not in buttons
-assert "verticalAlignment = Alignment.CenterVertically" in buttons.split("defaults.forEach", 1)[1]
+assert "ActionOrderResetButtons(" in buttons.split("defaults.forEach", 1)[1]
+# The dashboard now delegates the two buttons to the shared settings row.
+reset_row = source("ui/screen/settings/AdvancedSettingsScreen.kt").split("fun ActionOrderResetButtons(", 1)[1].split("\n}", 1)[0]
+assert "FlowRow(" not in reset_row and "verticalAlignment = Alignment.CenterVertically" in reset_row
+assert all(f"TextButton(onClick = {action}" in reset_row for action in ("onShowAll", "onResetOrder"))
 
 flow = source("ui/viewmodel/PatchesSelectorViewModel.kt").split("    val profiles = ", 1)[1]
 flow = flow.split("\n    private suspend fun resolveAppVersion", 1)[0]
@@ -54,6 +58,7 @@ data class Profile(val uid: Int, val packageName: String = "app", val appVersion
                    val name: String = "Saved profile", val payload: Payload = Payload())
 data class Patch(val name: String)
 data class Info(val patches: List<Patch>)
+fun Map<Int, Info>.toSignatureMap() = mapValues { (_, info) -> info.patches.map { it.name }.toSet() }
 class ProfileRepository {
     val saved = MutableStateFlow(listOf(Profile(1)))
     val updates = Channel<Payload>(Channel.UNLIMITED)

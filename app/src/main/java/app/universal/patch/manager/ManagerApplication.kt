@@ -338,20 +338,22 @@ class ManagerApplication : Application() {
         }
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             private var firstActivityCreated = false
+            private var firstMainActivityCreated = false
 
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
                 if (activity is MainActivity) {
                     AppForeground.onMainTaskOpened()
+                    // Only the first main activity can tell whether its patch output will be restored.
+                    if (!firstMainActivityCreated) {
+                        firstMainActivityCreated = true
+                        if (savedInstanceState == null) {
+                            Log.d(tag, "Fresh main task created")
+                            onFreshProcessStart()
+                        }
+                    }
                 }
                 if (firstActivityCreated) return
                 firstActivityCreated = true
-
-                // We do not want to call onFreshProcessStart() if there is state to restore.
-                // This can happen on system-initiated process death.
-                if (savedInstanceState == null) {
-                    Log.d(tag, "Fresh process created")
-                    onFreshProcessStart()
-                } else Log.d(tag, "System-initiated process death detected")
                 SplitMergeNotification.clear(this@ManagerApplication)
             }
 

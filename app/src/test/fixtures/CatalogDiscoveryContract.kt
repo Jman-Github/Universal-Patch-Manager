@@ -237,6 +237,13 @@ private fun releaseUrlContracts() {
         "https://github.com/a/b/releases/tag/v1%2Fbeta%20tag")
     check(repositoryReleasePage("https://gitlab.com/group/repo", "v1") ==
         "https://gitlab.com/group/repo/-/releases/v1")
+    val selfHosted = "https://git.example:9443/team/app"
+    val gitLab = app.universal.patch.manager.domain.bundles.RepositoryReleaseSource.GitLab("team/app", "https://git.example:9443")
+    check(repositoryReleasePage(selfHosted, "release/1", gitLab) == "$selfHosted/-/releases/release%2F1")
+    check(repositoryReleasePage("https://forge.example/team/app", "v1", gitLab) == "https://forge.example/team/app/releases/tag/v1")
+    val numeric = "https://git.example:9443/api/v4/projects/42/repository/files/bundle.json/raw?ref=main"
+    check(bundleRepositoryUrl(numeric) == null)
+    check(bundleRepositoryUrl(numeric, "$selfHosted/-/raw/main/bundle.json") == selfHosted)
     check("javascript:alert(1)".safeReleasePage() == null)
     check(bundleReleaseVersion("url:https://cdn.example.com/b.rvp", "1.2") == "1.2")
     check(bundleReleaseVersion("sha256:abcdef", "1.2") == "1.2")

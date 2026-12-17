@@ -8,19 +8,30 @@ internal const val OFFICIAL_PATCH_REPOSITORY = "https://github.com/ReVanced/reva
 /** Preserve the tag instead of reducing a download URL to the releases overview. */
 internal fun releasePageFromArtifact(raw: String?): String? {
     val uri = raw?.let { runCatching { URI(it.trim()) }.getOrNull() } ?: return null
-    if (uri.scheme !in listOf("http", "https") || uri.host == null) return null
+    if (uri.scheme !in listOf("http", "https") || uri.host == null || uri.rawUserInfo != null) return null
     val path = uri.rawPath ?: return null
     val segments = path.split('/')
-    val marker = segments.indices.firstOrNull { index -> segments[index] == "releases" &&
+    val apiProject = if (path.startsWith("/api/v4/projects/")) {
+        if (segments.getOrNull(5) != "releases") return null
+        val source = RepositoryReleaseSourceParser.parse(raw) as? RepositoryReleaseSource.GitLab ?: return null
+        // Decode project separators only. A tag or project component may itself contain escapes.
+        if (source.webUrl == null) return null
+        segments[4].replace("%2F", "/", ignoreCase = true)
+    } else null
+    val marker = if (apiProject != null) 5 else segments.indices.firstOrNull { index -> segments[index] == "releases" &&
         (segments.getOrNull(index + 1) in listOf("download", "tag") || segments.getOrNull(index - 1) == "-")
     } ?: return null
     val action = segments.getOrNull(marker + 1)
-    val gitlab = marker > 0 && segments[marker - 1] == "-"
-    val tag = if (gitlab) action else if (action == "download" || action == "tag")
-        segments.getOrNull(marker + 2) else null
+    val gitlab = apiProject != null || (marker > 0 && segments[marker - 1] == "-")
+    val tag = when {
+        gitlab && action == "permalink" && segments.getOrNull(marker + 2) == "latest" -> "permalink/latest"
+        gitlab -> action
+        action == "download" || action == "tag" -> segments.getOrNull(marker + 2)
+        else -> null
+    }
     if (tag.isNullOrBlank()) return null
-    val prefix = segments.take(marker + 1).joinToString("/")
-    val releasePath = if (segments.getOrNull(marker - 1) == "-") "$prefix/$tag" else "$prefix/tag/$tag"
+    val prefix = if (apiProject != null) "/$apiProject/-/releases" else segments.take(marker + 1).joinToString("/")
+    val releasePath = if (gitlab) "$prefix/$tag" else "$prefix/tag/$tag"
     return "${uri.scheme}://${uri.rawAuthority}$releasePath"
 }
 
@@ -33,7 +44,7 @@ internal fun bundleRepositoryUrl(vararg candidates: String?): String? {
             github.groupValues[2].removeSuffix(".git")
         when (val source = RepositoryReleaseSourceParser.parse(raw)) {
             is RepositoryReleaseSource.GitHub -> return source.repositoryUrl
-            is RepositoryReleaseSource.GitLab -> return "${source.origin}/${source.repositoryPath}"
+            is RepositoryReleaseSource.GitLab -> source.webUrl?.let { return it }
             is RepositoryReleaseSource.Forgejo -> return source.repositoryUrl
             null -> {
                 // Plain GitLab repository roots have no /-/ separator.
@@ -46,9 +57,11 @@ internal fun bundleRepositoryUrl(vararg candidates: String?): String? {
     return null
 }
 
-internal fun repositoryReleasePage(repository: String, tag: String? = null): String {
-    val gitlab = URI(repository).host.equals("gitlab.com", true) ||
-        RepositoryReleaseSourceParser.parse(repository) is RepositoryReleaseSource.GitLab
+internal fun repositoryReleasePage(repository: String, tag: String? = null, gitLabSource: RepositoryReleaseSource.GitLab? = null): String {
+    val parsed = RepositoryReleaseSourceParser.parse(repository)
+    val gitlab = parsed is RepositoryReleaseSource.GitLab || URI(repository).host.equals("gitlab.com", true) ||
+        (gitLabSource != null && (gitLabSource.webUrl == repository ||
+            (parsed as? RepositoryReleaseSource.Forgejo)?.asGitLab() == gitLabSource))
     val prefix = repository.trimEnd('/') + if (gitlab) "/-/releases" else "/releases"
     if (tag.isNullOrBlank()) return prefix
     val encoded = URLEncoder.encode(tag, "UTF-8").replace("+", "%20")
@@ -58,7 +71,7 @@ internal fun repositoryReleasePage(repository: String, tag: String? = null): Str
 internal fun String?.safeReleasePage(): String? =
     this?.takeIf { value -> runCatching {
         val uri = URI(value)
-        uri.scheme in listOf("http", "https") && uri.host != null
+        uri.scheme in listOf("http", "https") && uri.host != null && uri.rawUserInfo == null
     }.getOrDefault(false) }
 
 internal fun bundleReleaseVersion(signature: String?, manifestVersion: String?): String? =

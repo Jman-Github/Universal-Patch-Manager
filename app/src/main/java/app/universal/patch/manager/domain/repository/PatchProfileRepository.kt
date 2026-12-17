@@ -3,7 +3,10 @@ package app.universal.patch.manager.domain.repository
 import app.universal.patch.manager.data.room.AppDatabase
 import app.universal.patch.manager.data.room.profile.PatchProfileEntity
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.domain.bundles.PatchBundleSource
+import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
 import app.universal.patch.manager.domain.manager.InstallerPreferenceTokens
+import app.universal.patch.manager.network.service.conflictingBundleExportKeys
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
@@ -69,18 +72,20 @@ class PatchProfileRepository(
         appVersion: String?,
         name: String,
         payload: PatchProfilePayload,
-        useSelectedApkVersion: Boolean? = null
+        useSelectedApkVersion: Boolean? = null,
+        mergePayload: (PatchProfilePayload, PatchProfilePayload) -> PatchProfilePayload = { _, replacement -> replacement },
     ): PatchProfile? = patchOptionInputManager.updateReferences {
         val existing = dao.get(uid) ?: return@updateReferences null
         val conflicting = dao.findByPackageAndName(packageName, name)
         if (conflicting != null && conflicting.uid != uid) {
             throw DuplicatePatchProfileNameException(packageName, name)
         }
+        val updated = if (existing.packageName == packageName) mergePayload(existing.payload, payload) else payload
         val entity = existing.copy(
             packageName = packageName,
             appVersion = appVersion,
             name = name,
-            payload = payload.copy(signatureWorkflow = existing.payload.signatureWorkflow),
+            payload = updated.copy(signatureWorkflow = existing.payload.signatureWorkflow),
             useSelectedApkVersion = useSelectedApkVersion ?: existing.useSelectedApkVersion,
             autoPatch = existing.autoPatch,
             sortOrder = existing.sortOrder
@@ -165,8 +170,8 @@ class PatchProfileRepository(
 
     suspend fun getProfile(uid: Int): PatchProfile? = dao.get(uid)?.toDomain()
 
-    suspend fun exportProfiles(): List<PatchProfileExportEntry> =
-        dao.getAll().map(PatchProfileEntity::toExportEntry)
+    suspend fun exportProfiles(sources: List<PatchBundleSource>): List<PatchProfileExportEntry> =
+        dao.getAll().toExportEntries(sources)
 
     suspend fun importProfiles(entries: Collection<PatchProfileExportEntry>): ImportProfilesResult {
         if (entries.isEmpty()) return ImportProfilesResult(0, 0, 0)
@@ -253,7 +258,8 @@ data class PatchProfileExportEntry(
     val installerToken: String? = null,
     val autoInstall: Boolean = false,
     val createdAt: Long?,
-    val payload: PatchProfilePayload
+    val payload: PatchProfilePayload,
+    val hasConflictingSources: Boolean? = null
 )
 
 data class ImportProfilesResult(
@@ -307,14 +313,28 @@ class DuplicatePatchProfileNameException(
 
 private fun List<PatchProfileEntity>.toDomain() = map(PatchProfileEntity::toDomain)
 
-private fun PatchProfileEntity.toExportEntry() = PatchProfileExportEntry(
-    name = name,
-    packageName = packageName,
-    appVersion = appVersion,
-    useSelectedApkVersion = useSelectedApkVersion,
-    autoPatch = autoPatch,
-    installerToken = normalizePatchProfileInstallerToken(installerToken),
-    autoInstall = autoInstall,
-    createdAt = createdAt,
-    payload = payload
-)
+internal fun List<PatchProfileEntity>.toExportEntries(sources: List<PatchBundleSource>): List<PatchProfileExportEntry> {
+    val index = ProfileSourceIndex(sources.associateBy { it.uid })
+    // A removed source may only appear in a different profile. Collect all origins
+    // before marking either side of a collision, regardless of profile order.
+    val origins = sources.mapNotNullTo(mutableSetOf()) { it.asRemoteOrNull?.endpoint }
+    val payloads = map { profile -> index.forExport(profile.payload) { origins += it } }
+    val conflicts = origins.conflictingBundleExportKeys()
+    return zip(payloads) { profile, exported -> profile.toExportEntry(exported, conflicts) }
+}
+
+private fun PatchProfileEntity.toExportEntry(exported: PatchProfilePayload, conflicts: Set<String>): PatchProfileExportEntry {
+    val hasConflictingSources = exported.bundles.any { it.sourceEndpoint in conflicts }
+    return PatchProfileExportEntry(
+        name = name,
+        packageName = packageName,
+        appVersion = appVersion,
+        useSelectedApkVersion = useSelectedApkVersion,
+        autoPatch = autoPatch,
+        installerToken = normalizePatchProfileInstallerToken(installerToken),
+        autoInstall = autoInstall,
+        createdAt = createdAt,
+        payload = exported,
+        hasConflictingSources = if (hasConflictingSources) true else null
+    )
+}

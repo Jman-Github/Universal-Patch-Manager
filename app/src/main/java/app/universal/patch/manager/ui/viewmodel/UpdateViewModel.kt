@@ -29,7 +29,8 @@ import app.universal.patch.manager.network.service.HttpService
 import app.universal.patch.manager.domain.installer.InstallCancelledException
 import app.universal.patch.manager.domain.installer.InstallResult
 import app.universal.patch.manager.domain.installer.InstallerManager
-import app.universal.patch.manager.domain.installer.SessionDeadException
+import app.universal.patch.manager.domain.installer.InstallerActivityProxyActivity
+import app.universal.patch.manager.domain.installer.installManagerUpdate
 import app.universal.patch.manager.domain.installer.SessionInstaller
 import app.universal.patch.manager.domain.installer.ShizukuInstaller
 import app.universal.patch.manager.domain.manager.PreferencesManager
@@ -312,25 +313,26 @@ class UpdateViewModel(
                 }
                 state = State.INSTALLING
                 val result = try {
-                    sessionInstaller.install(location, expectedPackage)
+                    installManagerUpdate(
+                        installSession = { sessionInstaller.install(location, expectedPackage) },
+                        prepareFallback = {
+                            installerManager.createSystemFallbackPlan(
+                                target = InstallerManager.InstallTarget.MANAGER_UPDATE,
+                                sourceFile = location,
+                                expectedPackage = expectedPackage,
+                                sourceLabel = sourceLabel
+                            )
+                        },
+                        launchForResult = { InstallerActivityProxyActivity.launch(app, it.intent) },
+                        cleanFallback = installerManager::cleanup
+                    )
                 } catch (_: InstallCancelledException) {
                     state = State.CAN_INSTALL
                     return@launch
-                } catch (error: SessionDeadException) {
-                    android.util.Log.w(
-                        "UpdateViewModel",
-                        "PackageInstaller session died; using intent fallback",
-                        error
-                    )
-                    launchExternalInstaller(
-                        installerManager.createSystemFallbackPlan(
-                            target = InstallerManager.InstallTarget.MANAGER_UPDATE,
-                            sourceFile = location,
-                            expectedPackage = expectedPackage,
-                            sourceLabel = sourceLabel
-                        )
-                    )
-                    return@launch
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    InstallResult.Failure(android.content.pm.PackageInstaller.STATUS_FAILURE, error.simpleMessage())
                 }
                 when (result) {
                     InstallResult.Success -> {

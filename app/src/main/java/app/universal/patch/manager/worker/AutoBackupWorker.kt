@@ -451,7 +451,8 @@ class AutoBackupWorker(context: Context, params: WorkerParameters) :
             }
 
             AutoBackupItem.PATCH_PROFILES -> {
-                val profiles = get<PatchProfileRepository>().exportProfiles()
+                val sources = get<PatchBundleRepository>().sourcesForBackup()
+                val profiles = get<PatchProfileRepository>().exportProfiles(sources)
                 if (profiles.isNotEmpty()) directory.writeCopy(item, Json.encodeToString(PatchProfileExportFile(profiles)), now, copyLimit)
             }
 

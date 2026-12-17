@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.MapColumn
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -29,11 +30,20 @@ abstract class SelectionDao {
         "patch_name"
     ) String>>
 
-    @Query("SELECT uid FROM patch_selections WHERE patch_bundle = :bundleUid AND package_name = :packageName")
-    abstract suspend fun getSelectionId(bundleUid: Int, packageName: String): Int?
+    @Query("SELECT * FROM patch_selections WHERE patch_bundle = :bundleUid AND package_name = :packageName")
+    abstract suspend fun getSelection(bundleUid: Int, packageName: String): PatchSelection?
+
+    @Query("SELECT * FROM patch_selections WHERE package_name = :packageName AND edited_builds != '[]'")
+    abstract suspend fun getScopedSelections(packageName: String): List<PatchSelection>
+
+    @Query("SELECT * FROM patch_selections WHERE patch_bundle = :bundleUid AND edited_builds != '[]'")
+    abstract suspend fun getScopedSelectionsForBundle(bundleUid: Int): List<PatchSelection>
 
     @Insert
     abstract suspend fun createSelection(selection: PatchSelection)
+
+    @Update
+    abstract suspend fun updateSelection(selection: PatchSelection)
 
     @Query("SELECT package_name FROM patch_selections")
     abstract fun getPackagesWithSelection(): Flow<List<String>>
@@ -46,9 +56,9 @@ abstract class SelectionDao {
 
     @Query(
         "DELETE FROM patch_selections " +
-                "WHERE package_name = :packageName AND patch_bundle NOT IN (:bundleUids)"
+                "WHERE package_name = :packageName AND patch_bundle IN (:bundleUids)"
     )
-    abstract suspend fun pruneSelections(packageName: String, bundleUids: Set<Int>)
+    abstract suspend fun clearSelectionsForBundles(packageName: String, bundleUids: Set<Int>)
 
     @Query("DELETE FROM patch_selections")
     abstract suspend fun reset()
@@ -71,12 +81,6 @@ abstract class SelectionDao {
 
     @Query("DELETE FROM seen_patches WHERE patch_bundle = :bundleUid AND package_name = :packageName")
     protected abstract suspend fun clearSeenPatches(packageName: String, bundleUid: Int)
-
-    @Query(
-        "DELETE FROM seen_patches " +
-                "WHERE package_name = :packageName AND patch_bundle NOT IN (:bundleUids)"
-    )
-    abstract suspend fun pruneSeenPatches(packageName: String, bundleUids: Set<Int>)
 
     @Insert
     protected abstract suspend fun insertSeenPatches(patches: List<SeenPatch>)

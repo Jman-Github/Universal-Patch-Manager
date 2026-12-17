@@ -186,6 +186,7 @@ import app.universal.patch.manager.ui.component.patches.OptionItem
 import app.universal.patch.manager.ui.component.patches.SelectionWarningDialog
 import app.universal.patch.manager.ui.model.PatchSelectionActionKey
 import app.universal.patch.manager.ui.model.SupportedVersionInfo
+import app.universal.patch.manager.ui.model.versionChoices
 import app.universal.patch.manager.ui.viewmodel.BundleSourceType
 import app.universal.patch.manager.ui.viewmodel.PatchesSelectorViewModel
 import app.universal.patch.manager.ui.viewmodel.PatchesSelectorViewModel.Companion.SHOW_INCOMPATIBLE
@@ -211,7 +212,7 @@ import app.universal.patch.manager.ui.component.CenteredDialogTitle
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun PatchesSelectorScreen(
-    onSave: (PatchSelection?, Options, Set<String>) -> Unit,
+    onSave: (PatchSelection?, Options, Set<String>, Set<Int>, PatchSelection) -> Unit,
     onBackClick: () -> Unit,
     viewModel: PatchesSelectorViewModel,
     recommendedBundleUid: Int? = null
@@ -1783,7 +1784,9 @@ fun PatchesSelectorScreen(
                                 onSave(
                                     viewModel.getCustomSelection(),
                                     viewModel.getOptions(),
-                                    viewModel.transferPendingOptionInputs()
+                                    viewModel.transferPendingOptionInputs(),
+                                    viewModel.resetSelectionBundles,
+                                    viewModel.resetOptionPatches
                                 )
                             }
                         )
@@ -1974,40 +1977,27 @@ private fun PatchItem(
     } else {
         { context.toast(lockedMessage) }
     }
-    val supportedPackage = patch.compatiblePackages?.firstOrNull { it.packageName == packageName }
-    val supportsAllVersions = patch.compatiblePackages == null || supportedPackage?.versions == null
-    val rawVersions = supportedPackage?.versions?.toList()?.sorted().orEmpty()
-    val experimentalVersions = supportedPackage?.experimentalVersions.orEmpty()
-    val bundleSuggestedVersion = suggestedVersion?.takeUnless { it.isBlank() }
-    val effectiveSuggestedVersion = if (!supportsAllVersions) {
-        when {
-            bundleSuggestedVersion != null && rawVersions.contains(bundleSuggestedVersion) -> bundleSuggestedVersion
-            rawVersions.size == 1 -> rawVersions.first()
-            else -> null
-        }
-    } else null
+    val choices = remember(patch, packageName) { patch.versionChoices(packageName) }
+    val listed = choices.listed
+    val effectiveSuggestedVersion = suggestedVersion?.takeIf { it in listed } ?: listed.keys.singleOrNull()
     val suggestedVersionInfo = effectiveSuggestedVersion?.let { version ->
         PatchVersionChipInfo(
             label = stringResource(
                 R.string.bundle_version_suggested_label,
                 suggestedVersionLabel(
                     versionName = version,
-                    versionCodes = supportedPackage?.versionCodes?.get(version).orEmpty(),
+                    versionCodes = listed.getValue(version).versionCodes,
                     displayVersion = formatPatchVersionLabel(version)
                 )
             ),
             version = version,
-            versionCodes = supportedPackage?.versionCodes?.get(version).orEmpty(),
+            versionCodes = listed.getValue(version).versionCodes,
             highlighted = true,
-            experimental = version in experimentalVersions
+            experimental = listed.getValue(version).experimental
         )
     }
-    val showAllVersionsChip = supportsAllVersions && suggestedVersionInfo == null
-    val availableVersions = if (supportsAllVersions) {
-        emptyList()
-    } else {
-        rawVersions.filterNot { it == effectiveSuggestedVersion }
-    }
+    val showAllVersionsChip = choices.supportsAllVersions
+    val availableVersions = listed.keys.filterNot { it == effectiveSuggestedVersion }
     val hasMoreVersions = availableVersions.isNotEmpty()
     val visibleVersions = if (showAllVersionsChip) {
         listOf(
@@ -2055,27 +2045,19 @@ private fun PatchItem(
     }
     val hasExpandableOptionPreview = optionSummaries.size > 1
     val showExpandedOptionPreview = hasExpandableOptionPreview && showOptionPreview
-    val dialogVersions = when {
-        supportsAllVersions -> listOf(
-            PatchVersionChipInfo(
-                label = stringResource(R.string.bundle_version_all_versions),
-                version = null,
-                outlined = true
-            )
+    val dialogVersions = visibleVersions + availableVersions.map { version ->
+        val info = listed.getValue(version)
+        PatchVersionChipInfo(
+            label = suggestedVersionLabel(
+                versionName = version,
+                versionCodes = info.versionCodes,
+                displayVersion = formatPatchVersionLabel(version)
+            ),
+            version = version,
+            versionCodes = info.versionCodes,
+            outlined = true,
+            experimental = info.experimental
         )
-        else -> availableVersions.map { version ->
-            PatchVersionChipInfo(
-                label = suggestedVersionLabel(
-                    versionName = version,
-                    versionCodes = supportedPackage?.versionCodes?.get(version).orEmpty(),
-                    displayVersion = formatPatchVersionLabel(version)
-                ),
-                version = version,
-                versionCodes = supportedPackage?.versionCodes?.get(version).orEmpty(),
-                outlined = true,
-                experimental = version in experimentalVersions
-            )
-        }
     }
 
     if (showOptionPreviewDialog) {
