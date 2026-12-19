@@ -1,6 +1,14 @@
 package app.universal.patch.manager.ui.component
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import app.universal.patch.manager.ui.component.design.FilledTonalButton
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -33,16 +41,29 @@ internal fun PendingInstallDialog(installer: SessionInstaller = koinInject()) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var visible by remember(first) { mutableStateOf(false) }
     var reopenCount by remember(first) { mutableIntStateOf(0) }
-    LaunchedEffect(lifecycle, pending, reopenCount) {
+    var offerHelp by remember(first, reopenCount) { mutableStateOf(false) }
+    LaunchedEffect(lifecycle, first, reopenCount) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            // Don't flash a second dialog while Android opens the real confirmation.
-            delay(1200L)
-            visible = true
-            try { awaitCancellation() } finally { visible = false }
+            // Silence alone cannot distinguish a lost prompt from a slow accepted install.
+            delay(10_000L)
+            offerHelp = true
+            try {
+                awaitCancellation()
+            } finally {
+                offerHelp = false
+                visible = false
+            }
         }
     }
-    if (!visible) return
-    // Returning to Manager does not tell us whether Android is still processing an accepted install.
+    if (!offerHelp) return
+    if (!visible) {
+        Box(Modifier.fillMaxSize().navigationBarsPadding().padding(bottom = 80.dp), Alignment.BottomCenter) {
+            FilledTonalButton(onClick = { visible = true }) {
+                Text(stringResource(R.string.install_confirmation_help))
+            }
+        }
+        return
+    }
     val hide = { visible = false }
     AlertDialog(
         onDismissRequest = hide,

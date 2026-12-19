@@ -51,11 +51,21 @@ internal fun watchInstallConfirmation(
             override fun onFinished(id: Int, success: Boolean) {
                 if (id == sessionId) finished(success)
             }
+            private var lastProgress: Float? = null
+
             override fun onProgressChanged(id: Int, progress: Float) {
-                if (id == sessionId) onProgress(progress)
+                if (id != sessionId) return
+                // The first sample can be queued staging progress, not a new install step.
+                val previous = lastProgress
+                lastProgress = progress
+                if (previous != null && progress > previous) retirePrompt()
+                onProgress(progress)
             }
-            // Active includes opening a session; it does not establish user consent.
-            override fun onActiveChanged(id: Int, active: Boolean) = Unit
+
+            override fun onActiveChanged(id: Int, active: Boolean) {
+                // Opening the writer also activates the session, before there is a prompt.
+                if (id == sessionId && active) retirePrompt()
+            }
             override fun onCreated(id: Int) = Unit
             override fun onBadgingChanged(id: Int) = Unit
         }
@@ -72,7 +82,7 @@ internal class InstallConfirmationMonitor(
     private val registry: PendingInstallConfirmations,
     private val sessionId: Int,
     private val packageName: String?,
-    private val watch: ((Boolean) -> Unit) -> AutoCloseable,
+    private val watch: InstallConfirmationMonitor.((Boolean) -> Unit) -> AutoCloseable,
     private val afterStatusGrace: (() -> Unit) -> Unit
 ) : AutoCloseable {
     private var subscription: AutoCloseable? = null
@@ -84,7 +94,15 @@ internal class InstallConfirmationMonitor(
     fun start(onMissingStatus: (Boolean) -> Unit) {
         if (closed) return
         check(subscription == null)
-        subscription = watch { success -> sessionFinished(success, onMissingStatus) }
+        subscription = watch(this) { success -> sessionFinished(success, onMissingStatus) }
+    }
+
+    // Invalidate both the visible actions and clicks already dispatched by Compose.
+    // Only a terminal result can release the callback subscription.
+    @Synchronized
+    fun retirePrompt() {
+        current?.let(registry::clear)
+        current = null
     }
 
     @Synchronized
