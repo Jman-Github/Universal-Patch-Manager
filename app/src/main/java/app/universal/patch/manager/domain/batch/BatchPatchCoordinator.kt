@@ -9,6 +9,7 @@ import app.universal.patch.manager.data.platform.SharedApkFiles
 import android.app.Activity
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.util.Log
 import android.widget.Toast
@@ -64,6 +65,7 @@ import app.universal.patch.manager.domain.storage.PatcherWorkspaceGate
 import app.universal.patch.manager.domain.repository.InstalledAppRepository
 import app.universal.patch.manager.domain.repository.PendingHistoricalSavedEntry
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
+import app.universal.patch.manager.domain.repository.withSavedAppMutation
 import app.universal.patch.manager.domain.repository.PatchOptionInputManager
 import app.universal.patch.manager.domain.repository.PendingPatchOptionInputOwnership
 import app.universal.patch.manager.domain.worker.UniqueWorkAlreadyRunningException
@@ -86,11 +88,15 @@ import app.universal.patch.manager.ui.model.morpheStepLabels
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.ui.model.StepDetail
 import app.universal.patch.manager.ui.viewmodel.PatcherViewModel
+import app.universal.patch.manager.ui.viewmodel.PendingPatchedAppReplacement
+import app.universal.patch.manager.ui.viewmodel.attributePatchedMount
+import app.universal.patch.manager.ui.viewmodel.executePatchedMount
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.PLAY_STORE_INSTALLER_PACKAGE
 import app.universal.patch.manager.util.buildSavedAppEntryKey
 import app.universal.patch.manager.util.buildSavedAppVariantIdentity
 import app.universal.patch.manager.util.isSavedAppEntryForPackage
+import app.universal.patch.manager.util.sha256OrNull
 import app.universal.patch.manager.util.simpleMessage
 import app.universal.patch.manager.util.showInstallProgressToast
 import app.universal.patch.manager.util.versionCodeFor
@@ -105,13 +111,17 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -172,7 +182,9 @@ private data class BatchPatchWorkerResult(
 private data class PersistedBatchPatchedItem(
     val file: File,
     val repatchSourcePath: String?,
-    val sourceEntryKey: String?
+    val sourceEntryKey: String?,
+    val savedOutput: BatchSavedOutput? = null,
+    val selectionPayload: PatchProfilePayload? = null
 )
 
 private class PendingExternalInstallerLease(
@@ -205,6 +217,22 @@ internal fun shouldWaitForExternalBatchInstaller(
 
 internal fun canDeleteReplacedSavedEntry(targetMigrationSucceeded: Boolean): Boolean =
     targetMigrationSucceeded
+
+internal fun matchesSavedBatchPayload(
+    current: PatchProfilePayload?,
+    published: PatchProfilePayload?
+): Boolean {
+    if (current == published) return true
+    if (current == null || published == null) return false
+
+    // A local bundle remap can refresh both names without changing the saved patch inputs.
+    fun PatchProfilePayload.withoutLocalNames() = copy(
+        bundles = bundles.map { bundle ->
+            if (bundle.sourceEndpoint == null) bundle.copy(displayName = null, sourceName = null) else bundle
+        }
+    )
+    return current.withoutLocalNames() == published.withoutLocalNames()
+}
 
 internal fun batchForcedUseMount(
     scheduled: Boolean,
@@ -626,7 +654,12 @@ class BatchPatchCoordinator(
                                     state = BatchItemState.SUCCEEDED,
                                     version = resolvedItem.version,
                                     versionCode = resolvedItem.versionCode,
-                                    selectionPayload = resolvedItem.selectionPayload,
+                                    selectionPayload = if (savedForLater) {
+                                        persistedItem.selectionPayload
+                                    } else {
+                                        resolvedItem.selectionPayload
+                                    },
+                                    savedOutput = persistedItem.savedOutput,
                                     repatchSourcePath = persistedItem.repatchSourcePath,
                                     sourceEntryKey = persistedItem.sourceEntryKey,
                                     patchedFile = persistedItem.file,
@@ -1122,6 +1155,18 @@ class BatchPatchCoordinator(
             ?: item.version
             ?: "unknown"
         val finalPackageName = info?.packageName ?: item.packageName
+        return withSavedAppMutation(item.sourceEntryKey ?: finalPackageName, finalPackageName) {
+            persistPatchedItemLocked(item, output, finalPackageName, version, info?.versionCodeFor(version))
+        }
+    }
+
+    private suspend fun persistPatchedItemLocked(
+        item: BatchPatchItem,
+        output: File,
+        finalPackageName: String,
+        version: String,
+        versionCode: Long?
+    ): PersistedBatchPatchedItem {
         val selectionPayload = persistedSelectionPayload(item, output)
         val identity = buildSavedAppVariantIdentity(
             version,
@@ -1186,36 +1231,13 @@ class BatchPatchCoordinator(
             ?: installedAppRepository.availableSavedEntryKey(candidateEntryKey)
         val replacedSavedEntry = replacementSourceSavedEntry
             ?: matchingEntryKey?.let { installedAppRepository.get(it) }
+        // Bind the private patch output, not a later read of the reusable saved path.
+        val outputHash = withContext(Dispatchers.IO) {
+            checkNotNull(output.sha256OrNull()) { "Patched APK is unavailable" }
+        }
         val savedOutput = fs.getPatchedAppFile(savedEntryKey, version)
-        val savedOutputDirectory = requireNotNull(savedOutput.parentFile)
         val copiedOutput = output.absolutePath != savedOutput.absolutePath
-        val stagingOutput = savedOutputDirectory.resolve(
-            ".${savedOutput.name}.${UUID.randomUUID()}.tmp"
-        )
-        val backupOutput = savedOutputDirectory.resolve(
-            ".${savedOutput.name}.${UUID.randomUUID()}.bak"
-        )
-        var replacementStarted = false
-        var keepBackup = false
-        try {
-            if (copiedOutput) {
-                savedOutputDirectory.mkdirs()
-                output.copyTo(stagingOutput, overwrite = true)
-                check(stagingOutput.isFile && stagingOutput.length() == output.length()) {
-                    "Failed to verify the patched APK staging copy"
-                }
-                if (savedOutput.isFile) {
-                    savedOutput.copyTo(backupOutput, overwrite = true)
-                    check(backupOutput.length() == savedOutput.length()) {
-                        "Failed to verify the previous saved APK backup"
-                    }
-                }
-                replacementStarted = true
-                stagingOutput.copyTo(savedOutput, overwrite = true)
-                check(savedOutput.isFile && savedOutput.length() == output.length()) {
-                    "Failed to verify the saved patched APK"
-                }
-            }
+        publishBatchApk(installedAppRepository.patchedAppFilesMutex, output, savedOutput) {
             installedAppRepository.addOrUpdate(
                 currentPackageName = savedEntryKey,
                 originalPackageName = item.packageName,
@@ -1227,31 +1249,9 @@ class BatchPatchCoordinator(
                 resetCreatedAt = true,
                 repatchSourcePath = item.repatchSourcePath,
                 updateRepatchSource = true,
-                versionCode = info?.versionCodeFor(version),
+                versionCode = versionCode,
                 updateVersionCode = true
             )
-        } catch (error: Throwable) {
-            if (copiedOutput && replacementStarted) {
-                val restored = runCatching {
-                    if (backupOutput.isFile) {
-                        backupOutput.copyTo(savedOutput, overwrite = true)
-                        check(savedOutput.isFile && savedOutput.length() == backupOutput.length()) {
-                            "Failed to verify the restored saved APK"
-                        }
-                    } else {
-                        check(savedOutput.delete() || !savedOutput.exists()) {
-                            "Failed to remove the uncommitted saved APK"
-                        }
-                    }
-                }.onFailure { restoreError ->
-                    Log.e(TAG, "Failed to restore the previous saved APK", restoreError)
-                }.isSuccess
-                keepBackup = !restored && backupOutput.isFile
-            }
-            throw error
-        } finally {
-            stagingOutput.delete()
-            if (!keepBackup) backupOutput.delete()
         }
         installedAppRepository.pruneRepatchInputs()
 
@@ -1334,7 +1334,19 @@ class BatchPatchCoordinator(
         return PersistedBatchPatchedItem(
             file = savedOutput,
             repatchSourcePath = retainedSourceOwner?.repatchSourcePath,
-            sourceEntryKey = retainedSourceOwner?.currentPackageName ?: savedEntryKey
+            sourceEntryKey = retainedSourceOwner?.currentPackageName ?: savedEntryKey,
+            selectionPayload = selectionPayload,
+            savedOutput = persistedSavedEntry?.let { row ->
+                BatchSavedOutput(
+                    entryKey = savedEntryKey,
+                    packageName = finalPackageName,
+                    version = version,
+                    versionCode = versionCode,
+                    createdAt = row.createdAt,
+                    sha256 = outputHash,
+                    repatchSourcePath = row.repatchSourcePath
+                )
+            }
         )
     }
 
@@ -1375,6 +1387,8 @@ class BatchPatchCoordinator(
                         repatchSourcePath = persistedItem.repatchSourcePath,
                         sourceEntryKey = persistedItem.sourceEntryKey,
                         savedForLater = true,
+                        selectionPayload = persistedItem.selectionPayload,
+                        savedOutput = persistedItem.savedOutput,
                         message = null
                     )
                 }
@@ -1888,10 +1902,12 @@ class BatchPatchCoordinator(
         val item = mutableState.value?.items?.firstOrNull { it.key == key }
             ?: return false
         val patchedFile = item.patchedFile?.takeIf(File::isFile) ?: return false
-        return canSelectRootMountForPatchedOutput(
-            item = item,
-            patchedFile = patchedFile
-        )
+        if (!item.savedForLater) return canSelectRootMountForPatchedOutput(item, patchedFile)
+        val saved = item.savedOutput ?: return false
+        return withSavedAppMutation(item.sourceEntryKey ?: saved.entryKey, saved.packageName) {
+            matchesSavedOutput(item, patchedFile, pm.getPackageInfo(patchedFile)) &&
+                canSelectRootMountForPatchedOutput(item, patchedFile)
+        }
     }
 
     private suspend fun installOne(
@@ -1900,9 +1916,6 @@ class BatchPatchCoordinator(
         installerToken: InstallerManager.Token? = null
     ) {
         val state = mutableState.value ?: return
-        val allowAutomaticUninstall = state.scheduled &&
-            forceShizuku &&
-            prefs.autoPatchUninstallOnConflictWithShizuku.get()
         val index = state.items.indexOfFirst { it.key == key }
         val item = state.items.getOrNull(index) ?: return
         mutableState.update { current ->
@@ -1911,8 +1924,32 @@ class BatchPatchCoordinator(
                 activeInstallKey = key
             )
         }
-        val file = item.patchedFile?.takeIf { it.exists() }
-        if (file == null) {
+        val info = item.patchedFile?.takeIf(File::isFile)?.let(pm::getPackageInfo)
+        val targetPackage = item.savedOutput?.packageName ?: info?.packageName ?: item.packageName
+        // Keep the selected APK stable through activation, publication and saved-row cleanup.
+        withSavedAppMutation(item.sourceEntryKey ?: targetPackage, targetPackage) {
+            installOneLocked(state, index, info, forceShizuku, installerToken)
+        }
+    }
+
+    private suspend fun installOneLocked(
+        state: BatchRunState,
+        index: Int,
+        initialInfo: PackageInfo?,
+        forceShizuku: Boolean = false,
+        installerToken: InstallerManager.Token?
+    ) {
+        val item = state.items[index]
+        val targetPackage = initialInfo?.packageName ?: item.packageName
+        val allowAutomaticUninstall = state.scheduled &&
+            forceShizuku &&
+            prefs.autoPatchUninstallOnConflictWithShizuku.get()
+        val file = item.patchedFile?.takeIf(File::isFile)
+        // A saved file could have moved to another package while waiting for the locks.
+        val patchedPackageInfo = if (item.savedForLater) file?.let(pm::getPackageInfo) else initialInfo
+        if (file == null || patchedPackageInfo?.packageName != initialInfo?.packageName ||
+            !matchesSavedOutput(item, file, patchedPackageInfo)
+        ) {
             updateItem(index) {
                 it.copy(
                     installOutcome = BatchInstallOutcome.FAILED,
@@ -1922,10 +1959,31 @@ class BatchPatchCoordinator(
             }
             return
         }
-        val patchedPackageInfo = pm.getPackageInfo(file)
-        val targetPackage = patchedPackageInfo?.packageName ?: item.packageName
+        currentCoroutineContext().ensureActive()
         var successfulInstallType = InstallType.DEFAULT
         var successfulCustomInstallerPackageName: String? = null
+
+        fun recordInstalledItem(
+            persistedInstalledItem: PersistedBatchPatchedItem,
+            installMessage: String?,
+            metadataSaved: Boolean
+        ) {
+            if (metadataSaved) {
+                fs.deleteRepatchInputStagingFile(item.repatchSourcePath)
+            }
+            updateItem(index) {
+                it.copy(
+                    installOutcome = BatchInstallOutcome.INSTALLED,
+                    installMessage = installMessage,
+                    installedPackageName = targetPackage,
+                    repatchSourcePath = persistedInstalledItem.repatchSourcePath,
+                    sourceEntryKey = persistedInstalledItem.sourceEntryKey,
+                    patchedFile = persistedInstalledItem.file,
+                    savedOutput = null,
+                    installing = false
+                )
+            }
+        }
 
         suspend fun attemptShizukuInstall(
             installerPackageNameOverride: String?
@@ -2178,7 +2236,13 @@ class BatchPatchCoordinator(
                             item = item,
                             patchedFile = file,
                             targetPackage = targetPackage,
-                            installAsPlayStore = plan.installAsPlayStore
+                            installAsPlayStore = plan.installAsPlayStore,
+                            onInterrupted = {
+                                val persisted = persistInstalledPatchedItem(
+                                    item, file, targetPackage, InstallType.MOUNT, customInstallerPackageName = null
+                                )
+                                recordInstalledItem(persisted, installMessage = null, metadataSaved = true)
+                            }
                         ).also { mountAttempt ->
                             if (mountAttempt.succeeded) {
                                 successfulInstallType = InstallType.MOUNT
@@ -2258,10 +2322,8 @@ class BatchPatchCoordinator(
                     fallbackLabel = fallbackEntry.label
                 )
             ) {
-                installOne(
-                    key = key,
-                    installerToken = fallbackToken
-                )
+                // The fallback uses the same item and already owns both mutation keys.
+                installOneLocked(state, index, patchedPackageInfo, installerToken = fallbackToken)
                 return
             }
         }
@@ -2282,6 +2344,7 @@ class BatchPatchCoordinator(
                         customInstallerPackageName = successfulCustomInstallerPackageName
                     )
                 } catch (error: Exception) {
+                    if (successfulInstallType == InstallType.MOUNT && error is CancellationException) throw error
                     Log.e(
                         TAG,
                         "Installed ${item.packageName}, but failed to update its saved app metadata",
@@ -2300,21 +2363,9 @@ class BatchPatchCoordinator(
                         sourceEntryKey = item.sourceEntryKey
                     )
                 }
-                if (metadataSaved) {
-                    fs.deleteRepatchInputStagingFile(item.repatchSourcePath)
-                }
-                updateItem(index) {
-                    it.copy(
-                        installOutcome = BatchInstallOutcome.INSTALLED,
-                        installMessage = installMessage,
-                        installedPackageName = targetPackage,
-                        repatchSourcePath = persistedInstalledItem.repatchSourcePath,
-                        sourceEntryKey = persistedInstalledItem.sourceEntryKey,
-                        patchedFile = persistedInstalledItem.file,
-                        installing = false
-                    )
-                }
+                recordInstalledItem(persistedInstalledItem, installMessage, metadataSaved)
             }
+            if (successfulInstallType == InstallType.MOUNT) currentCoroutineContext().ensureActive()
         } else {
             updateItem(index) {
                 it.copy(
@@ -2332,7 +2383,8 @@ class BatchPatchCoordinator(
         item: BatchPatchItem,
         patchedFile: File,
         targetPackage: String,
-        installAsPlayStore: Boolean = false
+        installAsPlayStore: Boolean,
+        onInterrupted: suspend () -> Unit
     ): BatchInstallAttempt {
         if (targetPackage != item.packageName) {
             return BatchInstallAttempt(
@@ -2409,7 +2461,7 @@ class BatchPatchCoordinator(
                 label = item.appName
             )
 
-            var mountResult = executeRootMount(request, item)
+            var mountResult = executeRootMount(request, item, onInterrupted)
             val downgradeRequest =
                 mountResult as? RootMountResult.RequiresDowngradeConfirmation
             if (downgradeRequest != null) {
@@ -2436,7 +2488,8 @@ class BatchPatchCoordinator(
                 }
                 mountResult = executeRootMount(
                     request.copy(downgradeFallbackConfirmed = true),
-                    item
+                    item,
+                    onInterrupted
                 )
             }
             val attempt = BatchInstallAttempt(
@@ -2444,13 +2497,18 @@ class BatchPatchCoordinator(
                 allowFallback = rootMountAllowsBatchFallback(mountResult)
             )
             if (attempt.succeeded && installAsPlayStore) {
-                val attributionError = reinstallMountedStockAsPlayStore(
-                    context = app,
-                    rootInstaller = rootInstaller,
-                    rootMountCoordinator = rootMountCoordinator,
-                    packageName = targetPackage,
-                    userId = android.os.Process.myUid() / 100_000
-                )
+                val attributionError = attributePatchedMount(
+                    probe = { rootInstaller.isAppMounted(targetPackage) },
+                    onRestored = onInterrupted
+                ) {
+                    reinstallMountedStockAsPlayStore(
+                        context = app,
+                        rootInstaller = rootInstaller,
+                        rootMountCoordinator = rootMountCoordinator,
+                        packageName = targetPackage,
+                        userId = android.os.Process.myUid() / 100_000
+                    )
+                }
                 if (attributionError != null) {
                     Log.w(TAG, "Failed to record Play Store as the installation source", attributionError)
                     return attempt.copy(
@@ -2465,21 +2523,31 @@ class BatchPatchCoordinator(
             }
             return attempt
         } finally {
-            withContext(NonCancellable + Dispatchers.IO) { splitWorkspace?.deleteRecursively() }
+            // Switching dispatchers on return must not discard the attempt before publication.
+            withContext(NonCancellable) {
+                withContext(Dispatchers.IO) { splitWorkspace?.deleteRecursively() }
+            }
         }
     }
 
     private suspend fun executeRootMount(
         request: RootMountRequest,
-        item: BatchPatchItem
-    ): RootMountResult = rootMountCoordinator.execute(request) { phase ->
-        mutableState.update { state ->
-            state?.copy(
-                detail = "${item.appName}: " +
-                    phase.name.lowercase().replace('_', ' ')
-            )
-        }
-    }
+        item: BatchPatchItem,
+        onInterrupted: suspend () -> Unit
+    ): RootMountResult = executePatchedMount(
+        execute = { observe ->
+            rootMountCoordinator.execute(request) { phase ->
+                observe(phase)
+                mutableState.update { state ->
+                    state?.copy(
+                        detail = "${item.appName}: " +
+                            phase.name.lowercase().replace('_', ' ')
+                    )
+                }
+            }
+        },
+        onCommittedCancellation = onInterrupted
+    )
 
     private fun rootMountFailureMessage(result: RootMountResult): String? = when (result) {
         is RootMountResult.Success -> null
@@ -2748,11 +2816,48 @@ class BatchPatchCoordinator(
     private suspend fun persistedSelectionPayload(
         item: BatchPatchItem, output: File?, preflight: Boolean = false,
     ): PatchProfilePayload? {
+        if (item.savedForLater) return item.selectionPayload
         val selection = if (preflight) item.preflightSelection else item.selection
         val payload = item.selectionPayload ?: patchBundleRepository.snapshotSelection(selection, item.options)
             ?.let { if (output == null) it else it.forOutputWithoutRevisionRecord(output) }
         return payload?.withPatchTimeIfMissing(output?.lastModified() ?: 0L)
             ?.copy(signatureWorkflow = item.signatureWorkflow)
+    }
+
+    // Called with both mutation keys held, including on a fallback installer attempt.
+    private suspend fun matchesSavedOutput(
+        item: BatchPatchItem,
+        file: File,
+        info: PackageInfo?
+    ): Boolean {
+        if (!item.savedForLater) return item.savedOutput == null
+        val saved = item.savedOutput ?: return false
+        if (info == null || info.packageName != saved.packageName ||
+            (info.versionName?.takeIf(String::isNotBlank) ?: item.version ?: "unknown") != saved.version ||
+            info.versionCodeFor(saved.version) != saved.versionCode ||
+            fs.getPatchedAppFile(saved.entryKey, saved.version).absoluteFile != file.absoluteFile
+        ) return false
+        // A retained Repatch input can have a different owner from the saved output.
+        if (saved.entryKey != item.sourceEntryKey &&
+            !isSavedAppEntryForPackage(saved.entryKey, saved.packageName)
+        ) return false
+        return try {
+            val row = installedAppRepository.get(saved.entryKey) ?: return false
+            row.installType == InstallType.SAVED &&
+                row.currentPackageName == saved.entryKey && row.originalPackageName == item.packageName &&
+                row.version == saved.version && row.versionCode == saved.versionCode &&
+                row.createdAt == saved.createdAt && row.useMount == item.useMount &&
+                row.repatchSourcePath == saved.repatchSourcePath &&
+                matchesSavedBatchPayload(row.selectionPayload, item.selectionPayload) &&
+                installedAppRepository.getAppliedPatches(saved.entryKey) ==
+                    item.selection.filterValues { it.isNotEmpty() } &&
+                withContext(Dispatchers.IO) { file.sha256OrNull() == saved.sha256 }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "Failed to verify the saved batch output for ${item.key}", error)
+            false
+        }
     }
 
     private suspend fun persistInstalledPatchedItem(
@@ -2763,6 +2868,7 @@ class BatchPatchCoordinator(
         customInstallerPackageName: String?
     ): PersistedBatchPatchedItem {
         val info = pm.getPackageInfo(sourceFile)
+        check(matchesSavedOutput(item, sourceFile, info)) { "Patched APK is unavailable" }
         val version = info?.versionName?.takeIf(String::isNotBlank)
             ?: item.version
             ?: "unknown"
@@ -2774,7 +2880,7 @@ class BatchPatchCoordinator(
             item.useMount
         )
         val replacementTimestamp = System.currentTimeMillis()
-        val sourceSavedEntry = item.sourceEntryKey
+        val sourceSavedEntry = (item.savedOutput?.entryKey ?: item.sourceEntryKey)
             ?.let { installedAppRepository.get(it) }
             ?.takeIf { sourceEntry ->
                 sourceEntry.installType == InstallType.SAVED &&
@@ -2787,19 +2893,16 @@ class BatchPatchCoordinator(
             }
         val overwriteDisabled = mutableState.value?.scheduled != true &&
             prefs.enableSavedApps.get() && prefs.disableSavedAppOverwrite.get()
-        val matchingSavedEntries = if (overwriteDisabled) {
-            listOfNotNull(sourceSavedEntry?.takeIf { savedEntry ->
-                item.savedForLater && fs.getPatchedAppFile(
-                    savedEntry.currentPackageName, savedEntry.version
-                ).absolutePath == sourceFile.absolutePath
-            })
+        // Installing a saved result only consumes its own publication, never a sibling variant.
+        val matchingSavedEntries = if (item.savedForLater) {
+            listOfNotNull(sourceSavedEntry)
+        } else if (overwriteDisabled) {
+            emptyList()
         } else {
+            // A shared original package does not grant ownership of another legacy key.
+            // The explicit source, including a renamed source, is added separately below.
             val candidates = installedAppRepository.getByInstallType(InstallType.SAVED)
-                .filter { savedEntry ->
-                    isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) ||
-                        savedEntry.originalPackageName == item.packageName ||
-                        savedEntry.originalPackageName == targetPackage
-                }
+                .filter { isSavedAppEntryForPackage(it.currentPackageName, targetPackage) }
             val exactMatches = candidates.filter {
                 savedVariantIdentity(it) == variantIdentity &&
                     installedAppRepository.savedApkMatchesPackage(it, targetPackage)
@@ -2810,9 +2913,7 @@ class BatchPatchCoordinator(
                 val configuration = buildSavedAppVariantIdentity(
                     version, selectionPayload, item.selection, item.useMount, includeVersions = false
                 )
-                val candidatesForPackage = candidates
-                    .filter { isSavedAppEntryForPackage(it.currentPackageName, targetPackage) }
-                    .sortedByDescending { it.createdAt }
+                val candidatesForPackage = candidates.sortedByDescending { it.createdAt }
                 listOfNotNull(
                     findSavedEntryWithMatchingConfiguration(item, candidatesForPackage, targetPackage, configuration)
                 )
@@ -2832,101 +2933,39 @@ class BatchPatchCoordinator(
             (copiedInstalledOutput || existingTargetEntry.version != version) &&
             matchingSavedEntries.none { it.currentPackageName == targetPackage }
         ) {
-            prepareReplacedInstalledVariant(existingTargetEntry, item.packageName, variantIdentity, overwriteDisabled)
+            prepareReplacedInstalledVariant(existingTargetEntry, variantIdentity, overwriteDisabled)
         } else {
             null
         }
-        val installedCopyDirectory = requireNotNull(installedCopy.parentFile)
-        val stagingInstalledCopy = installedCopyDirectory.resolve(
-            ".${installedCopy.name}.${UUID.randomUUID()}.tmp"
-        )
-        val backupInstalledCopy = installedCopyDirectory.resolve(
-            ".${installedCopy.name}.${UUID.randomUUID()}.bak"
-        )
-        val previousLastModified = installedCopy.takeIf(File::isFile)?.lastModified()
-        var replacementStarted = false
-        var keepBackup = false
         try {
-            if (copiedInstalledOutput) {
-                check(installedCopyDirectory.mkdirs() || installedCopyDirectory.isDirectory) {
-                    "Unable to create the installed APK directory"
+            publishBatchApk(installedAppRepository.patchedAppFilesMutex, sourceFile, installedCopy) {
+                installedCopy.setLastModified(replacementTimestamp)
+                val persistReplacement: suspend () -> Unit = {
+                    installedAppRepository.addOrUpdate(
+                        currentPackageName = targetPackage,
+                        originalPackageName = item.packageName,
+                        version = version,
+                        installType = installType,
+                        patchSelection = item.selection,
+                        selectionPayload = selectionPayload,
+                        useMount = item.useMount,
+                        createdAtOverride = replacementTimestamp,
+                        sortOrderOverride = replacementSortOrder,
+                        customInstallerPackageName = customInstallerPackageName,
+                        repatchSourcePath = item.repatchSourcePath,
+                        updateRepatchSource = true,
+                        versionCode = info?.versionCodeFor(version),
+                        updateVersionCode = true
+                    )
                 }
-                sourceFile.copyTo(stagingInstalledCopy, overwrite = true)
-                check(
-                    stagingInstalledCopy.isFile &&
-                        stagingInstalledCopy.length() == sourceFile.length()
-                ) {
-                    "Failed to verify the installed APK staging copy"
-                }
-                if (installedCopy.isFile) {
-                    installedCopy.copyTo(backupInstalledCopy, overwrite = true)
-                    check(
-                        backupInstalledCopy.isFile &&
-                            backupInstalledCopy.length() == installedCopy.length()
-                    ) {
-                        "Failed to verify the previous installed APK backup"
-                    }
-                }
-                replacementStarted = true
-                stagingInstalledCopy.copyTo(installedCopy, overwrite = true)
-                check(installedCopy.isFile && installedCopy.length() == sourceFile.length()) {
-                    "Failed to verify the installed APK copy"
-                }
-            }
-            installedCopy.setLastModified(replacementTimestamp)
-
-            val persistReplacement: suspend () -> Unit = {
-                installedAppRepository.addOrUpdate(
-                    currentPackageName = targetPackage,
-                    originalPackageName = item.packageName,
-                    version = version,
-                    installType = installType,
-                    patchSelection = item.selection,
-                    selectionPayload = selectionPayload,
-                    useMount = item.useMount,
-                    createdAtOverride = replacementTimestamp,
-                    sortOrderOverride = replacementSortOrder,
-                    customInstallerPackageName = customInstallerPackageName,
-                    repatchSourcePath = item.repatchSourcePath,
-                    updateRepatchSource = true,
-                    versionCode = info?.versionCodeFor(version),
-                    updateVersionCode = true
-                )
-            }
-            if (pendingHistoricalEntry != null) {
-                pendingHistoricalEntry.commitWith(targetPackage, persistReplacement)
-            } else {
-                persistReplacement()
-            }
-        } catch (error: Throwable) {
-            if (copiedInstalledOutput && replacementStarted) {
-                val restoreError = runCatching {
-                    if (backupInstalledCopy.isFile) {
-                        backupInstalledCopy.copyTo(installedCopy, overwrite = true)
-                        check(
-                            installedCopy.isFile &&
-                                installedCopy.length() == backupInstalledCopy.length()
-                        ) {
-                            "Failed to verify the restored installed APK"
-                        }
-                        previousLastModified?.let(installedCopy::setLastModified)
-                    } else {
-                        check(installedCopy.delete() || !installedCopy.exists()) {
-                            "Failed to remove the uncommitted installed APK"
-                        }
-                    }
-                }.exceptionOrNull()
-                if (restoreError != null) {
-                    keepBackup = backupInstalledCopy.isFile
-                    error.addSuppressed(restoreError)
-                    Log.e(TAG, "Failed to restore the previous installed APK", restoreError)
+                if (pendingHistoricalEntry != null) {
+                    pendingHistoricalEntry.commitWith(targetPackage, persistReplacement)
+                } else {
+                    persistReplacement()
                 }
             }
-            pendingHistoricalEntry?.discard()
-            throw error
         } finally {
-            stagingInstalledCopy.delete()
-            if (!keepBackup) backupInstalledCopy.delete()
+            pendingHistoricalEntry?.discard()
         }
         if (pendingHistoricalEntry == null) {
             installedAppRepository.pruneRepatchInputs()
@@ -2962,6 +3001,9 @@ class BatchPatchCoordinator(
         val savedEntryCleanupTarget = preservedSavedEntryKey ?: targetPackage
         matchingSavedEntries.forEach { savedEntry ->
             if (savedEntry.currentPackageName == preservedSavedEntryKey) return@forEach
+            if (item.savedForLater && savedEntry.currentPackageName != targetPackage &&
+                !matchesSavedOutput(item, sourceFile, info)
+            ) return@forEach
             val migrationSucceeded = runPostCommitStep(
                 "Failed to migrate automatic patch target from ${savedEntry.currentPackageName} to $savedEntryCleanupTarget"
             ) {
@@ -3012,7 +3054,6 @@ class BatchPatchCoordinator(
 
     private suspend fun prepareReplacedInstalledVariant(
         existingTargetEntry: InstalledApp,
-        originalPackageName: String,
         newVariantIdentity: String,
         keepPreviousCopy: Boolean
     ): PendingHistoricalSavedEntry? {
@@ -3025,9 +3066,7 @@ class BatchPatchCoordinator(
             val previousVariantIsSaved = installedAppRepository.getByInstallType(InstallType.SAVED)
                 .any { savedEntry ->
                     savedEntry.currentPackageName != targetPackage &&
-                        (isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) ||
-                            savedEntry.originalPackageName == originalPackageName ||
-                            savedEntry.originalPackageName == targetPackage) &&
+                        isSavedAppEntryForPackage(savedEntry.currentPackageName, targetPackage) &&
                         savedVariantIdentity(savedEntry) == previousIdentity &&
                         installedAppRepository.savedApkMatchesPackage(savedEntry, targetPackage)
                 }
@@ -3181,7 +3220,11 @@ class BatchPatchCoordinator(
         val snapshot = runCatching {
             json.decodeFromString<BatchResultSnapshot>(serialized)
         }.getOrNull() ?: return false
-        val restored = restoreBatchRunState(snapshot.forRequest(request), request.manualQueue) {
+        val restored = restoreBatchRunState(
+            snapshot.forRequest(request),
+            request.manualQueue,
+            fs::getPatchedAppFile
+        ) {
             app.getString(R.string.batch_patch_result_unavailable)
         }
         if (!restored.matchesRequest(request)) return false
@@ -3254,6 +3297,7 @@ class BatchPatchCoordinator(
                     installMessage = item.installMessage?.take(MAX_RESULT_MESSAGE_LENGTH),
                     installedPackageName = item.installedPackageName,
                     savedForLater = item.savedForLater,
+                    savedOutput = item.savedOutput,
                     repatchSourcePath = item.repatchSourcePath,
                     sourceEntryKey = item.sourceEntryKey,
                     profileInstallerToken = item.profileInstallerToken,
@@ -3428,6 +3472,7 @@ private const val MAX_LOG_LINES = 2_000
 internal fun restoreBatchRunState(
     snapshot: BatchResultSnapshot,
     fromManualRoute: Boolean,
+    patchedAppFile: ((String, String) -> File)? = null,
     unavailableMessage: () -> String
 ): BatchRunState = BatchRunState(
     items = snapshot.items.map { item ->
@@ -3441,9 +3486,15 @@ internal fun restoreBatchRunState(
         val patchedFileMissing = restoredState == BatchItemState.SUCCEEDED &&
             installOutcome != BatchInstallOutcome.INSTALLED &&
             patchedFile?.isFile != true
+        // Older records may omit even savedForLater. Never trust a managed path alone.
+        val unboundSavedFile = installOutcome != BatchInstallOutcome.INSTALLED &&
+            item.savedOutput == null &&
+            (item.savedForLater || (patchedFile != null && patchedAppFile != null &&
+                patchedFile.absoluteFile.parentFile ==
+                patchedAppFile(item.packageName, item.version.orEmpty()).absoluteFile.parentFile))
         val metadataMissing = restoredState == BatchItemState.SUCCEEDED &&
             installOutcome != BatchInstallOutcome.INSTALLED &&
-            item.selectionPayload == null
+            (item.selectionPayload == null || unboundSavedFile)
         BatchPatchItem(
             key = item.key ?: item.packageName,
             packageName = item.packageName,
@@ -3476,11 +3527,12 @@ internal fun restoreBatchRunState(
             } else {
                 item.message
             },
-            patchedFile = patchedFile?.takeIf(File::isFile),
+            patchedFile = patchedFile?.takeIf { !unboundSavedFile && it.isFile },
             installOutcome = installOutcome,
             installMessage = item.installMessage,
             installedPackageName = item.installedPackageName,
-            savedForLater = item.savedForLater,
+            savedForLater = item.savedForLater || item.savedOutput != null,
+            savedOutput = item.savedOutput,
             repatchSourcePath = item.repatchSourcePath,
             sourceEntryKey = item.sourceEntryKey,
             profileInstallerToken = item.profileInstallerToken,
@@ -3513,4 +3565,14 @@ internal fun selectBatchSavedEntryKey(
         matchingEntryKey != null -> matchingEntryKey
         else -> baseKey
     }
+}
+
+// A directory sweep must see the old APK or the committed replacement, never an untracked copy.
+internal suspend fun publishBatchApk(
+    filesMutex: Mutex,
+    source: File,
+    target: File,
+    persist: suspend () -> Unit
+) = filesMutex.withLock {
+    PendingPatchedAppReplacement.persistSavedInstall(source, target, persist)
 }

@@ -74,7 +74,7 @@ class KoinGraphTest {
                 definition<SelectedAppInfoViewModel>(SelectedApplicationInfo.ViewModelParams::class),
                 definition<UpdateViewModel>(Boolean::class),
                 definition<PatcherViewModel>(Patcher.ViewModelParams::class),
-                definition<InstalledAppInfoViewModel>(String::class)
+                definition<InstalledAppInfoViewModel>(InstalledAppInfoViewModel.Request::class)
             )
         )
     }

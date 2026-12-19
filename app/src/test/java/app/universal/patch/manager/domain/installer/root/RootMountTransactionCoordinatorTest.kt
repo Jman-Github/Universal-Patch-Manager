@@ -1,6 +1,8 @@
 package app.universal.patch.manager.domain.installer.root
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -15,6 +17,717 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class RootMountTransactionCoordinatorTest {
+    @Test
+    fun `mount only ignores a stale fallback for the exact module disabled at boot`() = runBlocking {
+        val fixture = Fixture()
+        val active = committed(fixture.initial)
+        fixture.store.committed = active
+        fixture.module.committedState = active.copy(active = false, status = "STOCK")
+        fixture.module.snapshotHash = active.patchedSha256
+        val stale = fixture.artifact("saved.apk", 2, "another-variant")
+
+        val result = fixture.coordinator.execute(
+            fixture.request(RootMountOperation.MOUNT_ONLY, stale.first, File(active.stockPath))
+        )
+
+        assertIs<RootMountResult.Success>(result, "Disabled module blocked by stale APK: $result")
+        assertEquals(active.patchedSha256, fixture.store.committed?.patchedSha256)
+        assertEquals(true, fixture.store.committed?.active)
+        assertEquals(1, fixture.module.snapshotCalls)
+        assertEquals(1, fixture.module.enableCalls)
+        assertEquals(0, fixture.module.stageCalls)
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertTrue(fixture.verifier.verifyCalls > 0)
+        assertTrue(fixture.installer.replaceCalls.isEmpty())
+    }
+
+    @Test
+    fun `a failed disabled snapshot cannot turn mount only into a build switch`() = runBlocking {
+        val fixture = Fixture()
+        val active = committed(fixture.initial)
+        fixture.store.committed = active
+        fixture.module.committedState = active.copy(active = false, status = "STOCK")
+        val stale = fixture.artifact("saved.apk", 2, "another-variant")
+
+        val result = fixture.coordinator.execute(
+            fixture.request(RootMountOperation.MOUNT_ONLY, stale.first, File(active.stockPath))
+        )
+
+        assertEquals(0, fixture.module.stageCalls, "Staged stale APK after failed snapshot")
+        assertFalse(result is RootMountResult.Success)
+        assertEquals(active.patchedSha256, fixture.store.committed?.patchedSha256)
+        assertTrue(fixture.installer.replaceCalls.isEmpty())
+    }
+
+    @Test
+    fun `mount only restages the exact saved APK after use stock loses module metadata`() = runBlocking {
+        val fixture = Fixture()
+        val inactive = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = inactive
+        fixture.module.snapshotHash = inactive.patchedSha256
+        fixture.module.enableFailure = IllegalStateException("Missing state.env")
+        val saved = fixture.artifact("saved.apk", 2, "previous-patched")
+
+        val result = fixture.coordinator.execute(
+            fixture.request(RootMountOperation.MOUNT_ONLY, saved.first, File(inactive.stockPath))
+        )
+
+        assertEquals(1, fixture.module.stageCalls, "Inactive APK reused without metadata")
+        assertIs<RootMountResult.Success>(result)
+        assertEquals(0, fixture.module.enableCalls)
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertTrue(fixture.verifier.verifyCalls > 0)
+        val mounted = requireNotNull(fixture.store.committed)
+        assertTrue(mounted.active)
+        assertTrue(mounted.transactionId != inactive.transactionId)
+        assertEquals(inactive.patchedSha256, mounted.patchedSha256)
+        assertEquals(inactive.stockSha256, mounted.stockSha256)
+        assertTrue(fixture.installer.replaceCalls.isEmpty())
+    }
+
+    @Test
+    fun `mount only still reuses an intact disabled module with a matching saved APK`() = runBlocking {
+        val fixture = Fixture()
+        val inactive = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = inactive
+        fixture.module.committedState = inactive
+        val saved = fixture.artifact("saved.apk", 2, "previous-patched")
+
+        val result = fixture.coordinator.execute(
+            fixture.request(RootMountOperation.MOUNT_ONLY, saved.first, File(inactive.stockPath))
+        )
+
+        assertIs<RootMountResult.Success>(result)
+        assertEquals(0, fixture.module.snapshotCalls)
+        assertEquals(0, fixture.module.stageCalls)
+        assertEquals(1, fixture.module.enableCalls)
+        assertEquals(inactive.transactionId, fixture.store.committed?.transactionId)
+    }
+
+    @Test
+    fun `mount only checks exposed stock before reactivating or rebuilding a disabled module`() = runBlocking {
+        for (active in listOf(false, true)) {
+            val fixture = Fixture()
+            val disabled = committed(fixture.initial).copy(active = false, status = "STOCK")
+            fixture.store.committed = if (active) committed(fixture.initial) else disabled
+            fixture.module.committedState = disabled.takeIf { active }
+            fixture.module.snapshotHash = disabled.patchedSha256
+            fixture.verifier.clearFailure = java.util.concurrent.TimeoutException()
+            val saved = fixture.artifact("saved.apk", 2, if (active) "stale" else "previous-patched")
+
+            val result = fixture.coordinator.execute(
+                fixture.request(RootMountOperation.MOUNT_ONLY, saved.first, File(disabled.stockPath))
+            )
+
+            assertTrue(fixture.store.activeWrites.isEmpty(), "Journaled before proving stock clear: active=$active")
+            assertFalse(result is RootMountResult.Success)
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+            assertEquals(0, fixture.module.enableCalls)
+            assertEquals(0, fixture.module.stageCalls)
+        }
+    }
+
+    @Test
+    fun `mount only cannot replace changed stock while restoring missing inactive metadata`() = runBlocking {
+        for (installed in listOf(true, false)) {
+            val fixture = Fixture()
+            val inactive = committed(fixture.initial).copy(active = false, status = "STOCK")
+            fixture.store.committed = inactive
+            fixture.module.snapshotHash = inactive.patchedSha256
+            val saved = fixture.artifact("saved.apk", 2, "previous-patched")
+            val changed = fixture.rawState(3, "stock-3").copy(installed = installed)
+            fixture.verifier.onRemove = { fixture.reader.state = changed }
+
+            val result = fixture.coordinator.execute(
+                fixture.request(RootMountOperation.MOUNT_ONLY, saved.first, File(inactive.stockPath))
+            )
+
+            assertTrue(fixture.verifier.removeCalls > 0)
+            assertTrue(fixture.installer.replaceCalls.isEmpty(), "Unexpected stock replacement: installed=$installed")
+            assertEquals(0, fixture.module.stageCalls)
+            assertEquals(0, fixture.module.enableCalls)
+            assertFalse(result is RootMountResult.Success)
+        }
+    }
+
+    @Test
+    fun `mount only reuses the active module on exposed stock despite a stale saved fallback`() = runBlocking {
+        val fixture = Fixture()
+        val active = committed(fixture.initial).copy(patchedSha256 = testSha256("variant B"))
+        fixture.store.committed = active
+        fixture.module.committedState = active
+        fixture.module.snapshotHash = active.patchedSha256
+        val stale = fixture.artifact("saved.apk", 2, "variant A")
+
+        val result = fixture.coordinator.execute(
+            fixture.request(RootMountOperation.MOUNT_ONLY, stale.first, File(active.stockPath))
+        )
+
+        assertIs<RootMountResult.Success>(result, "stale fallback blocked a verified module: $result")
+        assertEquals(active.patchedSha256, fixture.store.committed?.patchedSha256)
+        assertEquals(1, fixture.module.enableCalls)
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertEquals(0, fixture.module.stageCalls)
+        assertTrue(fixture.installer.replaceCalls.isEmpty())
+    }
+
+    @Test
+    fun `mount only never stages the stale fallback if the active module cannot be verified`() = runBlocking {
+        for (problem in listOf("read", "target", "transaction", "snapshot")) {
+            val fixture = Fixture()
+            val active = committed(fixture.initial)
+            fixture.store.committed = active
+            fixture.module.committedState = when (problem) {
+                "read" -> null
+                "target" -> active.copy(stockPath = "/data/app/other/base.apk")
+                "transaction" -> active.copy(transactionId = "other")
+                else -> active
+            }
+            if (problem != "snapshot") fixture.module.snapshotHash = active.patchedSha256
+            val stale = fixture.artifact("stale.apk", 2, "variant A")
+
+            val result = fixture.coordinator.execute(
+                fixture.request(RootMountOperation.MOUNT_ONLY, stale.first, File(active.stockPath))
+            )
+
+            assertFalse(result is RootMountResult.Success, problem)
+            assertEquals(0, fixture.module.stageCalls, problem)
+            assertEquals(active.patchedSha256, fixture.store.committed?.patchedSha256, problem)
+            assertTrue(fixture.installer.replaceCalls.isEmpty(), problem)
+            if (problem != "snapshot") {
+                assertTrue(fixture.store.activeWrites.isEmpty(), problem)
+                assertTrue(fixture.shell.commands.none { "force-stop" in it }, problem)
+            }
+        }
+    }
+
+    @Test
+    fun `repair uses the active module instead of switching to a stale same version saved APK`() = runBlocking {
+        val stock = defaultState()
+        val active = committed(stock).copy(patchedSha256 = testSha256("variant B"))
+        val fixture = Fixture(stock.copy(baseSha256 = active.patchedSha256))
+        fixture.store.committed = active
+        fixture.module.committedState = active
+        fixture.module.snapshotHash = active.patchedSha256
+        fixture.verifier.onRemove = { fixture.reader.state = stock }
+        val stale = fixture.artifact("older-saved.apk", 2, "variant A")
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val restored = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)
+            val result = restored?.result ?: fixture.coordinator.execute(
+                fixture.request(RootMountOperation.SWITCH_PATCHED_BUILD, stale.first)
+            )
+            assertIs<RootMountResult.Success>(result)
+            assertEquals(active.patchedSha256, fixture.store.committed?.patchedSha256, "repair changed the payload")
+            assertEquals(0, fixture.module.stageCalls)
+            assertEquals(1, fixture.verifier.mountCalls)
+            assertTrue(fixture.reader.inspectedPaths.isEmpty())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `repair defers a stale saved build when the active module read fails`() = runBlocking {
+        checkUnverifiedActiveRepair { _, _ -> null }
+    }
+
+    @Test
+    fun `repair cannot switch bundles when the active module identity disagrees`() = runBlocking {
+        checkUnverifiedActiveRepair { active, stale -> active.copy(patchedSha256 = stale.sha256) }
+    }
+
+    @Test
+    fun `repair cannot reuse an active module from another transaction`() = runBlocking {
+        checkUnverifiedActiveRepair { active, _ -> active.copy(transactionId = "other") }
+    }
+
+    @Test
+    fun `repair rechecks the approved module after taking the package lock`() = runBlocking {
+        for (unreadable in listOf(false, true)) {
+            val fixture = Fixture()
+            val active = committed(fixture.initial)
+            fixture.store.committed = active
+            fixture.module.committedState = active
+            fixture.module.snapshotHash = active.patchedSha256
+            fixture.lock.onAcquire = {
+                fixture.module.committedState = if (unreadable) null else active.copy(transactionId = "other")
+            }
+            val cache = kotlin.io.path.createTempDirectory().toFile()
+            try {
+                val attempt = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)
+                assertIs<RootMountResult.Busy>(attempt?.result)
+                assertEquals(active, fixture.store.committed)
+                assertTrue(fixture.store.activeWrites.isEmpty())
+                assertTrue(fixture.shell.commands.none { "force-stop" in it })
+                assertEquals(0, fixture.module.snapshotCalls)
+                assertEquals(0, fixture.module.enableCalls)
+                assertTrue(fixture.module.updatedStates.isEmpty())
+            } finally {
+                cache.deleteRecursively()
+            }
+        }
+    }
+
+    private suspend fun checkUnverifiedActiveRepair(
+        moduleState: (RootCommittedState, RootArtifactState) -> RootCommittedState?
+    ) {
+        val stock = defaultState()
+        val active = committed(stock).copy(patchedSha256 = testSha256("variant B"))
+        val fixture = Fixture(stock.copy(baseSha256 = active.patchedSha256))
+        val stale = fixture.artifact("older-saved.apk", 2, "variant A")
+        fixture.store.committed = active
+        fixture.module.committedState = moduleState(active, stale.second)
+        // The next snapshot would succeed even though the module metadata could not be verified.
+        fixture.module.snapshotHash = active.patchedSha256
+        fixture.verifier.onRemove = { fixture.reader.state = stock }
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val restored = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)
+            val result = restored?.result ?: fixture.coordinator.execute(
+                fixture.request(RootMountOperation.SWITCH_PATCHED_BUILD, stale.first)
+            )
+            assertEquals(active.patchedSha256, fixture.store.committed?.patchedSha256, "unverified repair switched builds")
+            assertIs<RootMountResult.Busy>(result)
+            assertEquals(active, fixture.store.committed)
+            assertEquals(0, fixture.module.stageCalls)
+            assertEquals(0, fixture.module.snapshotCalls)
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+            assertTrue(fixture.reader.inspectedPaths.isEmpty())
+
+            fixture.module.committedState = active
+            val retry = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)
+            assertIs<RootMountResult.Success>(retry?.result)
+            assertEquals(active.patchedSha256, fixture.store.committed?.patchedSha256)
+            assertEquals(0, fixture.module.stageCalls)
+            assertEquals(1, fixture.verifier.mountCalls)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `repair can rebuild a missing active module from the exact saved APK on stock`() = runBlocking {
+        checkMissingActiveRepair(savedBuild = "variant B")
+    }
+
+    @Test
+    fun `repair cannot rebuild a missing active module from a stale same version APK`() = runBlocking {
+        checkMissingActiveRepair(savedBuild = "variant A")
+    }
+
+    @Test
+    fun `an inconclusive target check cannot authorize a saved repair on stock`() = runBlocking {
+        checkMissingActiveRepair(savedBuild = "variant B", targetUnknown = true)
+    }
+
+    @Test
+    fun `repair from a saved row cannot switch builds after a transient module read failure`() = runBlocking {
+        checkMissingActiveRepair("variant A", savedRow = true, snapshotIntact = true)
+    }
+
+    @Test
+    fun `repair from a saved row can rebuild the exact active build on stock`() = runBlocking {
+        checkMissingActiveRepair("variant B", savedRow = true)
+    }
+
+    @Test
+    fun `repair stages the exact saved APK when only the module metadata is missing`() = runBlocking {
+        checkMissingModuleMetadata(repair = true)
+    }
+
+    @Test
+    fun `mount only stages the exact fallback when only the module metadata is missing`() = runBlocking {
+        checkMissingModuleMetadata(repair = false)
+    }
+
+    @Test
+    fun `failed staging cannot remount a snapshot without module metadata`() = runBlocking {
+        checkMissingModuleMetadata(repair = true, failStage = true)
+    }
+
+    private suspend fun checkMissingModuleMetadata(repair: Boolean, failStage: Boolean = false) {
+        val fixture = Fixture()
+        val active = committed(fixture.initial)
+        fixture.store.committed = active
+        fixture.module.snapshotHash = active.patchedSha256
+        fixture.module.enableFailure = IllegalStateException("Missing state.env")
+        val saved = fixture.artifact("saved.apk", 2, "previous-patched")
+        val request = fixture.request(RootMountOperation.MOUNT_ONLY, saved.first, File(active.stockPath))
+        var stagedId: String? = null
+        fixture.module.onStage = { id, apk, hash ->
+            stagedId = id
+            assertEquals(saved.first, apk)
+            assertEquals(active.patchedSha256, hash)
+            if (failStage) error("Staging failed")
+        }
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val result = if (repair) {
+                fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache) {
+                    request.copy(operation = RootMountOperation.SWITCH_PATCHED_BUILD)
+                }?.result
+            } else fixture.coordinator.execute(request)
+
+            assertEquals(1, fixture.module.stageCalls, "Matching APK without state.env was not restaged")
+            assertTrue(stagedId != null && stagedId != active.transactionId)
+            assertEquals(1, fixture.module.snapshotCalls)
+            assertEquals(0, fixture.module.enableCalls)
+            assertTrue(fixture.installer.replaceCalls.isEmpty())
+            assertFalse(fixture.store.activeExists(PACKAGE))
+            if (failStage) {
+                val failure = assertIs<RootMountResult.Failure>(result)
+                assertEquals(RootMountPhase.STAGING_PATCHED_PAYLOAD, failure.phase)
+                assertEquals("Staging failed", failure.message)
+                assertEquals(RootRecoveryState.STOCK, failure.recoveryState)
+                assertEquals(0, fixture.verifier.mountCalls)
+                assertTrue(fixture.module.disabled)
+                assertEquals(null, fixture.store.committed)
+                assertEquals(fixture.initial, fixture.reader.state)
+            } else {
+                assertIs<RootMountResult.Success>(result)
+                val mounted = requireNotNull(fixture.store.committed)
+                assertEquals(stagedId, mounted.transactionId)
+                assertEquals(active.patchedSha256, mounted.patchedSha256)
+                assertEquals(active.stockSha256, mounted.stockSha256)
+                assertTrue(mounted.active)
+                assertEquals(1, fixture.verifier.mountCalls)
+                assertTrue(fixture.verifier.verifyCalls > 0)
+            }
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `repair cannot roll back to missing metadata if snapshot preparation fails`() = runBlocking {
+        val fixture = Fixture()
+        val active = committed(fixture.initial)
+        fixture.store.committed = active
+        fixture.module.snapshotHash = active.patchedSha256
+        fixture.store.writeActiveFailureOnceWhen = { it.phase == RootMountPhase.SNAPSHOTTING }
+        val saved = fixture.artifact("saved.apk", 2, "previous-patched")
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val attempt = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache) {
+                fixture.request(RootMountOperation.SWITCH_PATCHED_BUILD, saved.first, File(active.stockPath))
+            }
+            val failure = assertIs<RootMountResult.Failure>(attempt?.result)
+            assertEquals(0, fixture.module.enableCalls, "Rollback enabled an incomplete module")
+            assertEquals(RootRecoveryState.STOCK, failure.recoveryState)
+            assertEquals(0, fixture.verifier.mountCalls)
+            assertEquals(0, fixture.module.stageCalls)
+            assertTrue(fixture.module.disabled)
+            assertEquals(null, fixture.store.committed)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a transiently unreadable module cannot be overwritten by saved repair`() = runBlocking {
+        val fixture = Fixture()
+        val active = committed(fixture.initial)
+        fixture.store.committed = active
+        fixture.module.snapshotHash = active.patchedSha256
+        fixture.lock.onAcquire = { fixture.module.committedState = active }
+        val saved = fixture.artifact("saved.apk", 2, "previous-patched")
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val attempt = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache) {
+                fixture.request(RootMountOperation.SWITCH_PATCHED_BUILD, saved.first, File(active.stockPath))
+            }
+            assertIs<RootMountResult.Busy>(attempt?.result)
+            assertEquals(active, fixture.store.committed)
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+            assertEquals(0, fixture.module.enableCalls)
+            assertEquals(0, fixture.module.stageCalls)
+            assertIs<RootMountResult.Success>(fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)?.result)
+            assertEquals(1, fixture.module.enableCalls)
+            assertEquals(0, fixture.module.stageCalls)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `mount only cannot enable an active snapshot without metadata or fallback`() = runBlocking {
+        val fixture = Fixture()
+        val active = committed(fixture.initial)
+        fixture.store.committed = active
+        fixture.module.snapshotHash = active.patchedSha256
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertEquals(0, fixture.module.enableCalls, "Enabled an APK without metadata or a fallback")
+        assertFalse(result is RootMountResult.Success)
+        assertEquals(active, fixture.store.committed)
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertTrue(fixture.shell.commands.none { "force-stop" in it })
+    }
+
+    @Test
+    fun `mount only refuses conflicting active metadata despite an exact saved fallback`() = runBlocking {
+        val fixture = Fixture()
+        val active = committed(fixture.initial)
+        fixture.store.committed = active
+        fixture.module.committedState = active.copy(stockPath = "/data/app/other/base.apk")
+        fixture.module.snapshotHash = active.patchedSha256
+        val saved = fixture.artifact("saved.apk", 2, "previous-patched")
+
+        val result = fixture.coordinator.execute(
+            fixture.request(RootMountOperation.MOUNT_ONLY, saved.first, File(active.stockPath))
+        )
+
+        assertEquals(0, fixture.module.enableCalls, "Enabled conflicting module metadata")
+        assertFalse(result is RootMountResult.Success)
+        assertEquals(active, fixture.store.committed)
+        assertEquals(0, fixture.module.stageCalls)
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertTrue(fixture.shell.commands.none { "force-stop" in it })
+    }
+
+    @Test
+    fun `repair rebuilds an exact saved patched version code override against committed stock`() = runBlocking {
+        checkMissingActiveRepair("variant B", patchedCode = Int.MAX_VALUE.toLong())
+    }
+
+    @Test
+    fun `repair rejects a stale saved patched version code override`() = runBlocking {
+        checkMissingActiveRepair("variant A", patchedCode = Int.MAX_VALUE.toLong())
+    }
+
+    private suspend fun checkMissingActiveRepair(
+        savedBuild: String,
+        targetUnknown: Boolean = false,
+        savedRow: Boolean = false,
+        snapshotIntact: Boolean = false,
+        patchedCode: Long = 2
+    ) {
+        val fixture = Fixture()
+        val saved = fixture.artifact("saved.apk", 2, savedBuild)
+        fixture.reader.artifacts[saved.first.path] = saved.second.copy(versionCode = patchedCode)
+        val stock = fixture.artifact("installed-stock.apk", 2, "stock-2")
+        val active = committed(fixture.initial).copy(patchedSha256 = testSha256("variant B"))
+        fixture.store.committed = active
+        if (snapshotIntact) fixture.module.snapshotHash = active.patchedSha256
+        val operation = if (savedRow) RootMountOperation.SWITCH_PATCHED_BUILD else RootMountOperation.MOUNT_ONLY
+        if (targetUnknown) fixture.verifier.clearFailure = java.util.concurrent.TimeoutException()
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            var requested = false
+            val restored = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache) {
+                requested = true
+                fixture.request(operation, saved.first, stock.first)
+                    .copy(expectedVersionName = "2", expectedVersionCode = patchedCode)
+            }
+            val result = requireNotNull(restored).result
+            assertEquals(!targetUnknown, requested, "unexpected saved repair lookup")
+            assertEquals(active.patchedSha256, fixture.store.committed?.patchedSha256, "missing module switched builds")
+            if (saved.second.sha256 == active.patchedSha256 && !targetUnknown) {
+                assertIs<RootMountResult.Success>(result, "exact saved repair failed: $result")
+                assertEquals(active.versionCode, fixture.store.committed?.versionCode)
+                assertEquals(1, fixture.module.stageCalls)
+                assertEquals(1, fixture.verifier.mountCalls)
+            } else {
+                assertFalse(result is RootMountResult.Success)
+                assertEquals(active, fixture.store.committed)
+                assertEquals(0, fixture.module.stageCalls)
+                assertEquals(0, fixture.module.snapshotCalls)
+                assertTrue(fixture.store.activeWrites.isEmpty())
+                assertTrue(fixture.shell.commands.none { "force-stop" in it })
+            }
+            assertTrue(fixture.installer.replaceCalls.isEmpty())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `repair cannot switch builds if a bind reappears during the saved lookup`() = runBlocking {
+        val fixture = Fixture()
+        val active = committed(fixture.initial)
+        fixture.store.committed = active
+        val stale = fixture.artifact("stale.apk", 2, "variant A")
+        val stock = File(active.stockPath)
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val restored = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache) {
+                // The boot service can change the exposed APK before Manager takes the root lock.
+                fixture.reader.state = fixture.initial.copy(baseSha256 = active.patchedSha256)
+                fixture.verifier.onRemove = { fixture.reader.state = fixture.initial }
+                fixture.request(RootMountOperation.SWITCH_PATCHED_BUILD, stale.first, stock)
+            }
+            assertEquals(active.patchedSha256, fixture.store.committed?.patchedSha256, "late bind switched builds")
+            assertTrue(restored != null && restored.result !is RootMountResult.Success)
+            assertEquals(active, fixture.store.committed)
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+            assertEquals(0, fixture.module.stageCalls)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `manual repair reactivates the matching disabled module on verified stock`() = runBlocking {
+        val fixture = Fixture()
+        val active = committed(fixture.initial)
+        fixture.store.committed = active
+        fixture.module.committedState = active.copy(active = false, status = "STOCK")
+        fixture.module.snapshotHash = active.patchedSha256
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val restored = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)
+            assertIs<RootMountResult.Success>(restored?.result, "disabled module was not restored: $restored")
+            assertEquals(active.patchedSha256, fixture.store.committed?.patchedSha256)
+            assertEquals(true, fixture.store.committed?.active)
+            assertEquals(1, fixture.module.snapshotCalls)
+            assertEquals(1, fixture.module.enableCalls)
+            assertEquals(1, fixture.verifier.mountCalls)
+            assertTrue(fixture.verifier.verifyCalls > 0)
+            assertEquals(0, fixture.module.stageCalls)
+            assertTrue(fixture.reader.inspectedPaths.isEmpty())
+            assertTrue(fixture.installer.replaceCalls.isEmpty())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `disabled module repair still requires exact identity stock and clear targets`() = runBlocking {
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            for (problem in listOf("patch", "transaction", "path", "stock", "target", "read", "foreign")) {
+                val fixture = Fixture()
+                val active = committed(fixture.initial)
+                val disabled = active.copy(active = false, status = "STOCK")
+                fixture.store.committed = active
+                fixture.module.snapshotHash = active.patchedSha256
+                fixture.module.committedState = when (problem) {
+                    "patch" -> disabled.copy(patchedSha256 = testSha256("other"))
+                    "transaction" -> disabled.copy(transactionId = "other")
+                    "path" -> disabled.copy(stockPath = "/data/app/other/base.apk")
+                    else -> disabled
+                }
+                when (problem) {
+                    "stock" -> fixture.reader.state = fixture.initial.copy(baseSha256 = testSha256("changed"))
+                    "target" -> fixture.verifier.clearFailure = java.util.concurrent.TimeoutException()
+                    "read" -> fixture.reader.readFailures = 1
+                    "foreign" -> {
+                        fixture.reader.state = fixture.initial.copy(baseSha256 = testSha256("foreign"))
+                        fixture.verifier.conflictingTarget = active.stockPath
+                    }
+                }
+                val result = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)?.result
+                if (problem == "foreign") {
+                    assertTrue("conflicting NoMount" in assertIs<RootMountResult.Failure>(result, "$result").message)
+                } else {
+                    assertIs<RootMountResult.Busy>(result, problem)
+                }
+                assertEquals(active, fixture.store.committed, problem)
+                assertTrue(fixture.store.activeWrites.isEmpty(), problem)
+                assertTrue(fixture.shell.commands.none { "force-stop" in it }, problem)
+                assertEquals(0, fixture.module.enableCalls, problem)
+                assertEquals(0, fixture.module.stageCalls, problem)
+                assertEquals(0, fixture.verifier.mountCalls, problem)
+            }
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `disabled module repair reports a foreign redirect before comparing stock hashes`() = runBlocking {
+        checkStockRepairConflict(disabled = true)
+    }
+
+    @Test
+    fun `missing module repair reports a foreign redirect before requesting a saved APK`() = runBlocking {
+        checkStockRepairConflict(disabled = false)
+    }
+
+    private suspend fun checkStockRepairConflict(disabled: Boolean) {
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            for (moved in listOf(false, true)) {
+                val fixture = Fixture()
+                val active = committed(fixture.initial)
+                fixture.store.committed = active
+                if (disabled) fixture.module.committedState = active.copy(active = false, status = "STOCK")
+                val target = if (moved) "/data/app/moved/base.apk" else active.stockPath
+                fixture.reader.state = fixture.initial.copy(
+                    basePath = target,
+                    baseSha256 = if (moved) active.stockSha256 else testSha256("foreign")
+                )
+                val rule = active.copy(stockPath = target)
+                val coordinator = fixture.withRedirect(rule, "/other.apk", failedListings = 1)
+                suspend fun repair() = coordinator.restoreCommittedPayload(PACKAGE, 0, cache) {
+                    error("A blocked repair must not request a saved APK")
+                }?.result
+
+                assertIs<RootMountResult.Busy>(repair())
+                val retry = repair()
+                val failure = assertIs<RootMountResult.Failure>(retry, "$retry")
+                assertEquals(RootMountPhase.PREPARING, failure.phase)
+                assertEquals(RootRecoveryState.NONE, failure.recoveryState)
+                assertTrue("conflicting NoMount" in failure.message)
+                assertTrue("Unmount it in the manager" in failure.message)
+                assertTrue(target in failure.message)
+                assertEquals(active, fixture.store.committed)
+                assertEquals(0, fixture.lock.releaseCalls)
+                assertTrue(fixture.store.activeWrites.isEmpty())
+                assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it || "rule add" in it })
+                assertEquals(0, fixture.module.snapshotCalls)
+                assertEquals(0, fixture.module.enableCalls)
+                assertEquals(0, fixture.module.stageCalls)
+                assertTrue(fixture.installer.replaceCalls.isEmpty())
+            }
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `an owned redirect is not exposed stock or a foreign conflict during repair`() = runBlocking {
+        val fixture = Fixture()
+        val active = committed(fixture.initial)
+        fixture.store.committed = active
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val result = fixture.withRedirect(active).restoreCommittedPayload(PACKAGE, 0, cache) {
+                error("A live redirect must block a saved rebuild")
+            }
+            assertIs<RootMountResult.Busy>(result?.result)
+            assertEquals(active, fixture.store.committed)
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it || "rule add" in it })
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `stock repair preserves cancellation during redirect ownership checks`() = runBlocking {
+        val fixture = Fixture()
+        val active = committed(fixture.initial)
+        fixture.store.committed = active
+        fixture.module.committedState = active.copy(active = false, status = "STOCK")
+        fixture.verifier.ownershipFailure = CancellationException("cancelled ownership check")
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            assertFailsWith<CancellationException> {
+                fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)
+            }
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertEquals(active, fixture.store.committed)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
     @Test
     fun `archive repair can reuse installed splits only when the full stock set matches`() = runBlocking {
         val stock = splitState()
@@ -84,6 +797,7 @@ class RootMountTransactionCoordinatorTest {
         val mounted = requireNotNull(fixture.store.committed)
         assertEquals(split.verifiedSplits(), mounted.stockSplits)
         assertEquals("SPLIT", mounted.topology)
+        fixture.module.committedState = mounted
         fixture.module.snapshotHash = mounted.patchedSha256
         assertIs<RootMountResult.Success>(fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY)))
         assertEquals(0, fixture.installer.replaceCalls.size)
@@ -146,7 +860,7 @@ class RootMountTransactionCoordinatorTest {
         assertEquals(true, fixture.store.committed?.active)
         assertEquals("MOUNTED", fixture.store.committed?.status)
         assertEquals(1, fixture.module.enableCalls)
-        assertEquals(1, fixture.verifier.verifyCalls)
+        assertEquals(2, fixture.verifier.verifyCalls)
     }
 
     @Test
@@ -170,6 +884,88 @@ class RootMountTransactionCoordinatorTest {
         assertEquals(0, fixture.module.restoreCalls)
         assertEquals(movedPath, fixture.module.updatedStates.last().stockPath)
         assertEquals(false, fixture.store.committed?.active)
+    }
+
+    @Test
+    fun `mount only applies a changed NoMount preference without restaging the APK`() = runBlocking {
+        val fixture = Fixture(preferNoMountSetting = { false })
+        val previous = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = previous
+        fixture.module.committedState = previous
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertIs<RootMountResult.Success>(result)
+        val updated = fixture.module.updatedStates.single()
+        assertEquals(false, updated.preferNoMount)
+        assertEquals(updated.transactionId, fixture.store.committed?.transactionId)
+        assertEquals(false, fixture.store.committed?.preferNoMount)
+        assertEquals(0, fixture.module.stageCalls)
+    }
+
+    @Test
+    fun `failed remount restores the previous NoMount preference in module state`() = runBlocking {
+        val fixture = Fixture(preferNoMountSetting = { false })
+        val previous = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = previous
+        fixture.module.committedState = previous
+        fixture.verifier.verifyFailure = IllegalStateException("mount verification failed")
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertEquals(RootRecoveryState.STOCK, assertIs<RootMountResult.Failure>(result).recoveryState)
+        assertEquals(listOf(false, true), fixture.module.updatedStates.map { it.preferNoMount })
+        assertEquals(previous.transactionId, fixture.module.updatedStates.last().transactionId)
+        assertEquals(previous.preferNoMount, fixture.store.committed?.preferNoMount)
+        assertEquals(0, fixture.module.restoreCalls)
+    }
+
+    @Test
+    fun `stock fallback retries restoring the previous NoMount preference`() = runBlocking {
+        val fixture = Fixture(preferNoMountSetting = { false })
+        val previous = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = previous
+        fixture.module.committedState = previous
+        fixture.verifier.verifyFailure = IllegalStateException("mount verification failed")
+        fixture.module.updateStateFailureOnceWhen = { it.preferNoMount }
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        val failure = assertIs<RootMountResult.Failure>(result)
+        assertEquals(RootRecoveryState.STOCK, failure.recoveryState)
+        assertTrue(fixture.store.diagnostics.any { it.contains("module state write failed") })
+        assertEquals(listOf(false, true), fixture.module.updatedStates.map { it.preferNoMount })
+        assertEquals(previous.preferNoMount, fixture.store.committed?.preferNoMount)
+        assertEquals(0, fixture.module.restoreCalls)
+    }
+
+    @Test
+    fun `repair retry restores the previous NoMount preference after stock verification failed`() = runBlocking {
+        val fixture = Fixture(preferNoMountSetting = { false })
+        val previous = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = previous
+        fixture.module.committedState = previous
+        fixture.verifier.verifyFailure = IllegalStateException("mount verification failed")
+        fixture.verifier.onRemove = {
+            if (fixture.verifier.removeCalls == 2) {
+                fixture.reader.state = fixture.initial.copy(baseSha256 = testSha256("unexpected-stock"))
+            }
+        }
+
+        val failed = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertEquals(RootRecoveryState.NONE, assertIs<RootMountResult.Failure>(failed).recoveryState)
+        assertEquals("REPAIR_REQUIRED", fixture.store.active?.status)
+        assertEquals(listOf(false), fixture.module.updatedStates.map { it.preferNoMount })
+
+        fixture.reader.state = fixture.initial
+        val recovered = fixture.coordinator.execute(fixture.request(RootMountOperation.RECOVER))
+
+        assertIs<RootMountResult.RecoveredToStock>(recovered)
+        assertEquals(listOf(false, true), fixture.module.updatedStates.map { it.preferNoMount })
+        assertEquals(previous.preferNoMount, fixture.store.committed?.preferNoMount)
+        assertEquals(0, fixture.module.restoreCalls)
+        assertFalse(fixture.store.activeExists(PACKAGE))
     }
 
     @Test
@@ -216,6 +1012,28 @@ class RootMountTransactionCoordinatorTest {
         assertEquals(0, fixture.module.stockSnapshotCalls)
         assertEquals(0, fixture.module.stageCalls)
         assertEquals(0, fixture.module.ensureSpaceCalls)
+    }
+
+    @Test
+    fun `a matching snapshot cannot authorize a different module transaction`() = runBlocking {
+        for (active in listOf(false, true)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial).copy(active = active, status = if (active) "MOUNTED" else "STOCK")
+            val other = state.copy(transactionId = "other")
+            fixture.store.committed = state
+            fixture.module.committedState = other
+            fixture.module.snapshotHash = state.patchedSha256
+            val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+            assertIs<RootMountResult.Busy>(result)
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+            assertEquals(0, fixture.module.enableCalls)
+            assertEquals(0, fixture.module.restoreCalls)
+            assertEquals(state, fixture.store.committed)
+            assertEquals(other, fixture.module.committedState)
+            assertTrue(fixture.module.updatedStates.isEmpty())
+        }
     }
 
     @Test
@@ -494,6 +1312,61 @@ class RootMountTransactionCoordinatorTest {
     }
 
     @Test
+    fun `stock replacement after corrupt cleanup installs and verifies before reporting success`() = runBlocking {
+        val fixture = Fixture(RootPackageState(packageName = PACKAGE, userId = 0, installed = false))
+        fixture.store.corruptCommitted = true
+        val stock = fixture.artifact("stock.apk", 2, "stock-2")
+        val patched = fixture.artifact("patched.apk", 2, "patched-2")
+        fixture.installer.onReplace = { _, _ -> fixture.reader.state = defaultState() }
+
+        val result = fixture.coordinator.execute(
+            fixture.request(RootMountOperation.REPLACE_STOCK_AND_MOUNT, patched.first, stock.first)
+        )
+
+        assertIs<RootMountResult.Success>(result)
+        assertEquals(listOf(stock.first), fixture.installer.lastInstalledFiles)
+        assertEquals(1, fixture.installer.replaceCalls.size)
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertEquals(2, fixture.verifier.verifyCalls)
+        assertEquals(patched.second.sha256, fixture.store.committed?.patchedSha256)
+        assertEquals(true, fixture.store.committed?.active)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+    }
+
+    @Test
+    fun `cleanup alone cannot satisfy a mount request with missing inputs`() = runBlocking {
+        for (operation in listOf(
+            RootMountOperation.MOUNT_ONLY,
+            RootMountOperation.SWITCH_PATCHED_BUILD,
+            RootMountOperation.REPLACE_STOCK_AND_MOUNT
+        )) {
+            val fixture = Fixture(RootPackageState(packageName = PACKAGE, userId = 0, installed = false))
+            fixture.store.corruptCommitted = true
+
+            val result = fixture.coordinator.execute(fixture.request(operation))
+
+            val failure = assertIs<RootMountResult.Failure>(result, operation.name)
+            assertEquals(RootMountPhase.PREPARING, failure.phase)
+            assertTrue(failure.describeOutcome().contains("left the app uninstalled"))
+            assertFalse(fixture.store.committedExists(PACKAGE))
+            assertTrue(fixture.installer.replaceCalls.isEmpty())
+            assertEquals(0, fixture.verifier.mountCalls)
+        }
+    }
+
+    @Test
+    fun `recovery alone still succeeds after cleaning an uninstalled package`() = runBlocking {
+        val fixture = Fixture(RootPackageState(packageName = PACKAGE, userId = 0, installed = false))
+        fixture.store.corruptCommitted = true
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.RECOVER))
+
+        assertIs<RootMountResult.Success>(result)
+        assertFalse(fixture.store.committedExists(PACKAGE))
+        assertEquals(0, fixture.verifier.mountCalls)
+    }
+
+    @Test
     fun `corrupt committed recovery verifies stock in a restarted target process`() = runBlocking {
         val fixture = Fixture()
         fixture.store.corruptCommitted = true
@@ -682,6 +1555,7 @@ class RootMountTransactionCoordinatorTest {
         assertEquals(1, fixture.verifier.mountCalls)
         assertEquals(2, fixture.verifier.processVerifyCalls)
         assertEquals(listOf(listOf(2468), listOf(2468)), fixture.verifier.verifiedProcessPids)
+        assertEquals(listOf(false), fixture.module.verifiedRedirects)
         assertEquals("MOUNTED", fixture.store.committed?.status)
         assertFalse(fixture.store.activeExists(PACKAGE))
         assertTrue(fixture.store.diagnostics.any { it.contains("restart-tolerant mounting") })
@@ -1387,6 +2261,54 @@ class RootMountTransactionCoordinatorTest {
         assertEquals(2, fixture.module.cleanupCommittedSnapshotCalls)
         assertFalse(fixture.store.activeExists(PACKAGE))
         assertEquals(false, fixture.store.committed?.active)
+    }
+
+    @Test
+    fun `workers clean a completed unmount without stopping the relaunched stock app`() = runBlocking {
+        for (target in listOf(null, PACKAGE)) {
+            val stock = defaultState()
+            val fixture = Fixture(initial = stock.copy(baseSha256 = testSha256("previous-patched")))
+            fixture.store.committed = committed(stock)
+            fixture.verifier.onRemove = { fixture.reader.state = stock }
+            fixture.store.clearActiveFailure = IllegalStateException("journal busy")
+            assertIs<RootMountResult.Success>(fixture.coordinator.execute(fixture.request(RootMountOperation.UNMOUNT)))
+            val inactive = fixture.store.committed
+            assertEquals(false, inactive?.active)
+            assertEquals(RootMountPhase.COMPLETED, fixture.store.active?.phase)
+
+            fixture.reader.running = listOf(2468)
+            fixture.scheduler.tracked += PACKAGE
+            fixture.shell.commands.clear()
+            val writes = fixture.store.activeWrites.size
+            fixture.store.clearActiveFailure = null
+            fixture.coordinator.reconcileCommittedTransactions(0, target)
+
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+            assertEquals(writes, fixture.store.activeWrites.size)
+            assertEquals(inactive, fixture.store.committed)
+            assertFalse(fixture.store.activeExists(PACKAGE))
+            assertFalse(PACKAGE in fixture.scheduler.tracked)
+        }
+    }
+
+    @Test
+    fun `worker retries only the unfinished cleanup of an inactive completion`() = runBlocking {
+        val fixture = Fixture()
+        val inactive = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.complete(journal(RootMountPhase.COMPLETED, fixture.initial), inactive)
+        fixture.module.cleanupCommittedSnapshotFailure = IllegalStateException("snapshot busy")
+        val writes = fixture.store.activeWrites.size
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertIs<RootMountResult.Busy>(result)
+        assertTrue(fixture.store.activeExists(PACKAGE))
+        fixture.module.cleanupCommittedSnapshotFailure = null
+        fixture.coordinator.reconcileCommittedTransactions(0)
+
+        assertFalse(fixture.store.activeExists(PACKAGE))
+        assertEquals(writes, fixture.store.activeWrites.size)
+        assertEquals(inactive, fixture.store.committed)
+        assertTrue(fixture.shell.commands.none { "force-stop" in it })
     }
 
     @Test
@@ -2928,6 +3850,218 @@ class RootMountTransactionCoordinatorTest {
     }
 
     @Test
+    fun `soft reboot can remount exact stock with the committed patch signer`() = runBlocking {
+        for (manual in listOf(false, true)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial).copy(
+                active = !manual, status = if (manual) "REPATCH_REQUIRED" else "MOUNTED"
+            )
+            fixture.store.committed = state
+            fixture.module.snapshotHash = state.patchedSha256
+            val signer = testSha256("patch signer")
+            fixture.reader.state = fixture.initial.copy(signerSha256 = signer)
+            fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+                state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256
+            )
+            val result = fixture.coordinator.execute(fixture.request(
+                if (manual) RootMountOperation.MOUNT_ONLY else RootMountOperation.RECONCILE
+            ))
+            assertIs<RootMountResult.Success>(result, "manual=$manual: $result")
+            assertEquals(1, fixture.verifier.mountCalls)
+            assertEquals(state.signerSha256, fixture.store.committed?.signerSha256)
+            assertEquals("MOUNTED", fixture.store.committed?.status)
+            assertTrue(fixture.installer.replaceCalls.isEmpty())
+        }
+    }
+
+    @Test
+    fun `soft reboot repair retries an unreadable patch then enables the disabled module`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.module.committedState = state.copy(active = false, status = "STOCK")
+        fixture.module.snapshotHash = state.patchedSha256
+        val signer = testSha256("patch signer")
+        fixture.reader.state = fixture.initial.copy(signerSha256 = signer)
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            suspend fun repair() = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)?.result
+            assertIs<RootMountResult.Busy>(repair())
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertEquals(0, fixture.module.enableCalls)
+            fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+                state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256
+            )
+            assertIs<RootMountResult.Success>(repair())
+            assertEquals(1, fixture.module.enableCalls)
+            assertEquals(state.signerSha256, fixture.store.committed?.signerSha256)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `soft reboot inactive repair remounts a matching disabled module`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "REPATCH_REQUIRED")
+        fixture.store.committed = state
+        fixture.module.committedState = state.copy(active = false, status = "STOCK")
+        fixture.module.snapshotHash = state.patchedSha256
+        val signer = testSha256("patch signer")
+        fixture.reader.state = fixture.initial.copy(signerSha256 = signer)
+        fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+            state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256
+        )
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val result = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)?.result
+            assertIs<RootMountResult.Success>(result, "$result")
+            assertEquals(1, fixture.module.enableCalls)
+            assertEquals("MOUNTED", fixture.store.committed?.status)
+            assertEquals(state.signerSha256, fixture.store.committed?.signerSha256)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `soft reboot inactive repair rebuilds backups with the committed stock signer`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "REPAIR_REQUIRED")
+        fixture.store.committed = state
+        val signer = testSha256("patch signer")
+        fixture.reader.state = fixture.initial.copy(signerSha256 = signer)
+        fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+            state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256
+        )
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val patched = cache.resolve("backup-patched.apk").apply { writeText("patched") }
+            val stock = cache.resolve("backup-stock.apk").apply { writeText("stock") }
+            fixture.reader.artifacts[patched.absolutePath] = RootArtifactState(
+                patched.absolutePath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256,
+                topology = state.topology
+            )
+            fixture.reader.artifacts[stock.absolutePath] = RootArtifactState(
+                stock.absolutePath, PACKAGE, state.versionName, state.versionCode, state.signerSha256,
+                state.stockSha256, topology = state.topology
+            )
+            fixture.module.copiedPayloads = listOf(patched, stock)
+
+            val result = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)?.result
+
+            assertIs<RootMountResult.Success>(result, "$result")
+            assertEquals(1, fixture.module.stageCalls)
+            assertEquals(state.signerSha256, fixture.store.committed?.signerSha256)
+            assertEquals(true, fixture.store.committed?.active)
+            assertTrue(fixture.installer.replaceCalls.isEmpty())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `soft reboot permanent module removal skips patch signer inspection`() = runBlocking {
+        val raw = defaultState()
+        val previous = committed(raw)
+        val patchSigner = testSha256("patch signer")
+        val fixture = Fixture(initial = raw.copy(signerSha256 = patchSigner))
+        fixture.store.committed = previous
+        fixture.module.snapshotHash = previous.patchedSha256
+        fixture.verifier.onRemove = { fixture.reader.state = raw.copy(signerSha256 = patchSigner) }
+
+        val result = fixture.coordinator.execute(
+            fixture.request(RootMountOperation.UNMOUNT).copy(removeModuleAfterUnmount = true)
+        )
+
+        assertIs<RootMountResult.Success>(result, "$result")
+        assertEquals(1, fixture.module.removeCalls)
+        assertEquals(null, fixture.store.committed)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+    }
+
+    @Test
+    fun `soft reboot mount only defers an unreadable patch`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "REPATCH_REQUIRED")
+        fixture.store.committed = state
+        fixture.module.committedState = state.copy(active = false, status = "STOCK")
+        fixture.module.snapshotHash = state.patchedSha256
+        fixture.reader.state = fixture.initial.copy(signerSha256 = testSha256("patch signer"))
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertIs<RootMountResult.Busy>(result, "$result")
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertEquals(0, fixture.module.enableCalls)
+        assertEquals(0, fixture.verifier.mountCalls)
+        assertEquals(state, fixture.store.committed)
+    }
+
+    @Test
+    fun `soft reboot inactive repair defers an unreadable patch`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "REPATCH_REQUIRED")
+        fixture.store.committed = state
+        fixture.module.committedState = state.copy(active = false, status = "STOCK")
+        fixture.module.snapshotHash = state.patchedSha256
+        fixture.reader.state = fixture.initial.copy(signerSha256 = testSha256("patch signer"))
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val result = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)?.result
+            assertIs<RootMountResult.Busy>(result, "$result")
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertEquals(0, fixture.module.enableCalls)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `soft reboot rollback restores a verified previous bind without replacing stock`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.store.active = journal(RootMountPhase.MOUNTING, fixture.initial, state).copy(
+            operation = RootMountOperation.MOUNT_ONLY, stockMutationStarted = false, registrationGap = false,
+            moduleMutationStarted = false, mountMutationStarted = true
+        )
+        val signer = testSha256("patch signer")
+        fixture.reader.state = fixture.initial.copy(signerSha256 = signer)
+        fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+            state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256
+        )
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.RECOVER))
+        assertIs<RootMountResult.RecoveredToPreviousMount>(result, "$result")
+        assertEquals(0, fixture.installer.backupRestoreCalls)
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertEquals(state.signerSha256, fixture.store.committed?.signerSha256)
+        assertTrue(fixture.installer.replaceCalls.isEmpty())
+    }
+
+    @Test
+    fun `soft reboot cannot excuse foreign signer or changed bytes`() = runBlocking {
+        for (change in listOf("foreign", "stock", "patch", "path")) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial)
+            fixture.store.committed = state
+            val signer = testSha256("patch signer")
+            fixture.reader.state = fixture.initial.copy(
+                signerSha256 = if (change == "foreign") testSha256("foreign") else signer,
+                baseSha256 = if (change == "stock") testSha256("update") else state.stockSha256,
+                basePath = if (change == "path") "/data/app/new/base.apk" else state.stockPath
+            )
+            fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+                state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer,
+                if (change == "patch") testSha256("replacement") else state.patchedSha256
+            )
+            val result = fixture.coordinator.execute(fixture.request(RootMountOperation.RECONCILE))
+            assertIs<RootMountResult.RequiresRepatch>(result, change)
+            assertEquals(0, fixture.verifier.mountCalls)
+        }
+    }
+
+    @Test
     fun `manual mount retries a stale repatch status when stock identity still matches`() = runBlocking {
         val fixture = Fixture()
         val previous = committed(fixture.initial).copy(active = false, status = "REPATCH_REQUIRED")
@@ -3398,7 +4532,7 @@ class RootMountTransactionCoordinatorTest {
         val restored = compatible.coordinator.execute(compatible.request(RootMountOperation.RECOVER))
 
         assertIs<RootMountResult.RecoveredToPreviousMount>(restored)
-        assertEquals(1, compatible.verifier.verifyCalls)
+        assertEquals(2, compatible.verifier.verifyCalls)
         assertTrue(compatible.reader.stopChecks >= 2)
 
         val incompatible = Fixture()
@@ -3436,7 +4570,7 @@ class RootMountTransactionCoordinatorTest {
         assertIs<RootMountResult.Success>(
             exact.coordinator.execute(exact.request(RootMountOperation.RECONCILE))
         )
-        assertEquals(1, exact.verifier.verifyCalls)
+        assertEquals(2, exact.verifier.verifyCalls)
         assertEquals(1, exact.module.enableCalls)
 
         val movedPath = Fixture(
@@ -3504,6 +4638,1188 @@ class RootMountTransactionCoordinatorTest {
         assertEquals(1, fixture.lock.releaseCalls)
     }
 
+    private fun Fixture.withRedirect(
+        state: RootCommittedState,
+        payload: String = state.patchedPath,
+        failedListings: Int = 0,
+        staleTarget: String? = null
+    ): RootMountTransactionCoordinator {
+        val gateway = object : RootShellGateway {
+            var failures = failedListings
+            override suspend fun run(command: String): RootCommandResult {
+                val output = when {
+                    command.startsWith("for nm in") -> listOf("/data/adb/modules/nomount/bin/nm 22 (605)")
+                    command.endsWith(" rule list") -> {
+                        if (failures > 0) {
+                            failures--
+                            return RootCommandResult(1, emptyList(), listOf("listing unavailable"))
+                        }
+                        listOfNotNull(
+                            "${state.stockPath} -> $payload [UID: 0-4294967295 excl 1000]",
+                            staleTarget?.let { "$it -> /other.apk" }
+                        )
+                    }
+                    command == "cat /proc/self/mountinfo" && staleTarget != null -> listOf(
+                        ROOT_MOUNT,
+                        "42 1 8:1 ${state.patchedPath} $staleTarget ro - ext4 /dev/block/test ro"
+                    )
+                    else -> return shell.run(command)
+                }
+                return RootCommandResult(0, output, emptyList())
+            }
+        }
+        val realVerifier = RootMountVerifier(gateway, MountTableReader(gateway), reader, RootMountNamespaces(gateway))
+        return RootMountTransactionCoordinator(gateway, reader, realVerifier, store, module, installer, lock, scheduler)
+    }
+
+    @Test
+    fun `a repeated split in one observation cannot trigger bind repair`() = runBlocking {
+        for (target in listOf(null, PACKAGE)) {
+            val fixture = Fixture(splitState())
+            val state = committed(fixture.initial)
+            fixture.store.committed = state
+            fixture.reader.running = listOf(2468)
+            val mounted = fixture.initial.copy(baseSha256 = state.patchedSha256)
+            var reads = 0
+            val reader = object : PackageStateReader by fixture.reader {
+                override suspend fun read(packageName: String, userId: Int): RootPackageState =
+                    if (++reads == 1) mounted.copy(splitPaths = mounted.splitPaths + mounted.splitPaths.first())
+                    else mounted
+            }
+            val gateway = object : RootShellGateway {
+                override suspend fun run(command: String): RootCommandResult {
+                    val rows = when {
+                        command == "cat /proc/self/mountinfo" -> listOf(
+                            ROOT_MOUNT,
+                            "42 1 8:1 ${state.patchedPath} ${state.stockPath} ro - ext4 /dev/block/test ro"
+                        )
+                        command.startsWith("stat -c ") -> listOf("1:42")
+                        else -> return fixture.shell.run(command)
+                    }
+                    return RootCommandResult(0, rows, emptyList())
+                }
+            }
+            val verifier = RootMountVerifier(gateway, MountTableReader(gateway), reader, RootMountNamespaces(gateway))
+            val coordinator = RootMountTransactionCoordinator(
+                gateway, reader, verifier, fixture.store, fixture.module, fixture.installer, fixture.lock, fixture.scheduler
+            )
+
+            val first = coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+            assertTrue(fixture.shell.commands.none { "force-stop" in it }, "Unexpected stop: $first")
+            assertIs<RootMountResult.Busy>(first)
+            assertEquals(2, reads)
+            val retry = coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+            assertFalse(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+            assertEquals(3, reads)
+            assertTrue(fixture.shell.commands.none { "force-stop" in it || "preflight_stable=" in it })
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertEquals(state, fixture.store.committed)
+            assertTrue(fixture.store.diagnostics.none { "Repaired committed mount" in it })
+        }
+    }
+
+    @Test
+    fun `a retried rule listing cannot turn a healthy redirect into a namespace repair`() = runBlocking {
+        for (pending in listOf(false, true)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial)
+            fixture.store.committed = state
+            fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+            fixture.reader.running = listOf(2468)
+            fixture.store.pendingBootStop = pending
+            val coordinator = fixture.withRedirect(state, failedListings = 1)
+
+            val result = coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+
+            assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+            if (pending) assertIs<RootMountResult.Busy>(result)
+            else assertFalse(assertIs<RootMountResult.Success>(result).automaticallyRemounted)
+            assertEquals(pending, fixture.store.pendingBootStop)
+        }
+    }
+
+    @Test
+    fun `a failed user query defers reconciliation without stopping playback`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+        fixture.reader.running = listOf(2468)
+        fixture.reader.failNextUserQuery = true
+        val coordinator = fixture.withRedirect(state)
+
+        val result = coordinator.reconcileCommittedTransactions(0)[PACKAGE]
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+        assertIs<RootMountResult.Busy>(result)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+        val retry = coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertFalse(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+    }
+
+    @Test
+    fun `an inconclusive process check leaves the boot stop pending for retry`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+        fixture.store.pendingBootStop = true
+        fixture.reader.failNextProcessQuery = true
+        val coordinator = fixture.withRedirect(state)
+
+        assertIs<RootMountResult.Busy>(coordinator.reconcileCommittedTransactions(0)[PACKAGE])
+        assertTrue(fixture.store.pendingBootStop)
+        assertTrue(fixture.module.verifiedRedirects.isEmpty())
+        assertIs<RootMountResult.Success>(coordinator.reconcileCommittedTransactions(0)[PACKAGE])
+        assertFalse(fixture.store.pendingBootStop)
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+    }
+
+    @Test
+    fun `failed rule inspections do not justify tearing down the redirect`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+        val result = fixture.withRedirect(state, failedListings = 2).reconcileCommittedTransactions(0)[PACKAGE]
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+        assertIs<RootMountResult.Busy>(result)
+        Unit
+    }
+
+    @Test
+    fun `interrupted rollback checks the current APK before journaling or stopping`() = runBlocking {
+        val fixture = Fixture()
+        val previous = committed(fixture.initial)
+        fixture.store.committed = previous
+        val interrupted = journal(RootMountPhase.REMOVING_OLD_MOUNTS, fixture.initial, previous)
+        fixture.store.active = interrupted
+        val moved = previous.copy(stockPath = "/data/app/moved/base.apk")
+        fixture.reader.state = fixture.initial.copy(basePath = moved.stockPath)
+        val coordinator = fixture.withRedirect(moved, "/other.apk")
+
+        val result = coordinator.execute(fixture.request(RootMountOperation.RECOVER))
+
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+        assertTrue(moved.stockPath in assertIs<RootMountResult.Failure>(result).message)
+        assertEquals(interrupted, fixture.store.active)
+        assertEquals(previous, fixture.store.committed)
+        assertFalse(fixture.module.disabled)
+    }
+
+    @Test
+    fun `corrupt recovery preserves foreign redirects and explains the conflict`() = runBlocking {
+        for (corruptJournal in listOf(true, false)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial)
+            fixture.store.corruptActive = corruptJournal
+            fixture.store.corruptCommitted = !corruptJournal
+            if (corruptJournal) fixture.store.committed = state
+            val stale = "/data/app/old/base.apk"
+            val coordinator = fixture.withRedirect(state, staleTarget = stale)
+
+            val result = coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+
+            assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+            val message = assertIs<RootMountResult.Failure>(result).message
+            assertTrue(stale in message && "manager that created" in message)
+            assertFalse(fixture.module.disabled)
+            assertEquals(corruptJournal, fixture.store.corruptActive)
+            assertEquals(!corruptJournal, fixture.store.corruptCommitted)
+            if (corruptJournal) assertEquals(state, fixture.store.committed)
+        }
+    }
+
+    @Test
+    fun `a failed rollback marker cannot start stock fallback`() = runBlocking {
+        val fixture = Fixture()
+        val previous = committed(fixture.initial)
+        val interrupted = journal(RootMountPhase.REMOVING_OLD_MOUNTS, fixture.initial, previous)
+        fixture.store.active = interrupted
+        fixture.store.committed = previous
+        fixture.store.writeActiveFailureOnceWhen = { it.phase == RootMountPhase.ROLLING_BACK }
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.RECOVER))
+
+        assertTrue(fixture.shell.commands.none { "force-stop" in it })
+        assertTrue("journal write failed" in assertIs<RootMountResult.Failure>(result).message)
+        assertEquals(0, fixture.verifier.removeCalls)
+        assertEquals(interrupted, fixture.store.active)
+        assertEquals(previous, fixture.store.committed)
+        assertFalse(fixture.module.disabled)
+    }
+
+    @Test
+    fun `an unreadable rule table cannot authorize rollback or stock fallback`() = runBlocking {
+        val fixture = Fixture()
+        val previous = committed(fixture.initial)
+        fixture.store.active = journal(RootMountPhase.REMOVING_OLD_MOUNTS, fixture.initial, previous)
+        fixture.store.committed = previous
+        val coordinator = fixture.withRedirect(previous, failedListings = 1)
+
+        val result = coordinator.execute(fixture.request(RootMountOperation.RECOVER))
+
+        assertTrue("listing unavailable" in assertIs<RootMountResult.Failure>(result).message)
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertEquals(previous, fixture.store.committed)
+        assertFalse(fixture.module.disabled)
+    }
+
+    @Test
+    fun `stock fallback rechecks ownership before another stop or disable`() = runBlocking {
+        val fixture = Fixture()
+        val previous = committed(fixture.initial)
+        fixture.store.committed = previous
+        fixture.store.active = journal(RootMountPhase.REMOVING_OLD_MOUNTS, fixture.initial, previous)
+        fixture.verifier.onRemove = {
+            fixture.verifier.conflictingTarget = previous.stockPath
+            error("first cleanup failed")
+        }
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.RECOVER))
+
+        assertEquals(1, fixture.shell.commands.count { "force-stop" in it })
+        assertEquals(1, fixture.verifier.removeCalls)
+        assertTrue("conflicting NoMount" in assertIs<RootMountResult.Failure>(result).message)
+        assertFalse(fixture.module.disabled)
+        assertEquals(previous, fixture.store.committed)
+        assertTrue(fixture.store.activeExists(PACKAGE))
+    }
+
+    @Test
+    fun `a conflicting redirect on a discovered old mount blocks preflight`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = state
+        fixture.module.committedState = state
+        val stale = "/data/app/old/base.apk"
+        val coordinator = fixture.withRedirect(state, staleTarget = stale)
+
+        val result = coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+        val failure = assertIs<RootMountResult.Failure>(result)
+        assertEquals(RootMountPhase.PREPARING, failure.phase)
+        assertTrue(stale in failure.message)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+    }
+
+    @Test
+    fun `completed mount cleanup checks ownership before retiring competing hooks`() = runBlocking {
+        for (worker in listOf(false, true)) {
+            for (moved in listOf(false, true)) {
+                val fixture = Fixture()
+                val state = committed(fixture.initial)
+                val target = if (moved) state.copy(stockPath = "/data/app/moved/base.apk") else state
+                fixture.reader.state = fixture.initial.copy(basePath = target.stockPath)
+                val coordinator = fixture.withRedirect(target, "/other.apk")
+                fixture.store.complete(
+                    journal(RootMountPhase.COMPLETED, fixture.initial).copy(finalizeMountOnCompletion = true),
+                    state
+                )
+                val retained = fixture.store.active
+                var archived = false
+                fixture.module.onCommitSnapshot = { archived = true }
+
+                val result = if (worker) coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+                else coordinator.execute(fixture.request(RootMountOperation.RECOVER))
+
+                assertFalse(archived)
+                assertEquals(0, fixture.module.disableCompetingCalls)
+                assertEquals(0, fixture.module.cleanupCommittedSnapshotCalls)
+                assertEquals(retained, fixture.store.active)
+                assertEquals(state, fixture.store.committed)
+                assertTrue(target.stockPath in assertIs<RootMountResult.Failure>(result).message)
+                assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+            }
+        }
+    }
+
+    @Test
+    fun `unavailable rule inspection leaves completed mount cleanup retryable`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.complete(
+            journal(RootMountPhase.COMPLETED, fixture.initial).copy(finalizeMountOnCompletion = true),
+            state
+        )
+        fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+        val coordinator = fixture.withRedirect(state, failedListings = 1)
+
+        assertIs<RootMountResult.Busy>(coordinator.reconcileCommittedTransactions(0)[PACKAGE])
+        assertEquals(0, fixture.module.disableCompetingCalls)
+        assertEquals(0, fixture.module.cleanupCommittedSnapshotCalls)
+        assertTrue(fixture.store.activeExists(PACKAGE))
+        assertIs<RootMountResult.Success>(coordinator.reconcileCommittedTransactions(0)[PACKAGE])
+        assertEquals(1, fixture.module.disableCompetingCalls)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+    }
+
+    @Test
+    fun `manual repatch retry reports the foreign redirect before comparing stock hashes`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "REPATCH_REQUIRED")
+        fixture.store.committed = state
+        fixture.reader.state = fixture.initial.copy(baseSha256 = testSha256("foreign"))
+        val coordinator = fixture.withRedirect(state, "/other.apk")
+
+        val result = coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertTrue("conflicting NoMount" in assertIs<RootMountResult.Failure>(result).message)
+        assertEquals(state, fixture.store.committed)
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+    }
+
+    @Test
+    fun `a new owner before the first mount stop is not interrupted`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = state
+        fixture.module.snapshotHash = state.patchedSha256
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY)) { phase ->
+            if (phase == RootMountPhase.STOPPING_APP) fixture.reader.installedUsers = setOf(0, 10)
+        }
+
+        assertTrue(fixture.shell.commands.none { "force-stop" in it })
+        assertIs<RootMountResult.Failure>(result)
+        assertEquals(0, fixture.verifier.removeCalls)
+        assertEquals(state, fixture.store.committed)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+    }
+
+    @Test
+    fun `a new owner during application cannot pass mount verification`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = state
+        fixture.module.snapshotHash = state.patchedSha256
+        fixture.verifier.onMount = { fixture.reader.installedUsers = setOf(0, 10) }
+        var stoppedOtherOwnerBeforeRollback = false
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY)) { phase ->
+            if (phase == RootMountPhase.ROLLING_BACK) {
+                stoppedOtherOwnerBeforeRollback = fixture.shell.commands.any { "force-stop --user 10" in it }
+            }
+        }
+
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertIs<RootMountResult.Failure>(result)
+        assertFalse(stoppedOtherOwnerBeforeRollback)
+        assertTrue(fixture.module.verifiedRedirects.isEmpty())
+        assertFalse(fixture.store.committed?.active == true)
+        assertTrue(fixture.verifier.removeCalls > 1)
+    }
+
+    @Test
+    fun `a changed owner while waiting for exit cannot finalize the mount`() = runBlocking {
+        for (owners in listOf(emptySet(), setOf(0, 10))) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial).copy(active = false, status = "STOCK")
+            fixture.store.committed = state
+            fixture.module.snapshotHash = state.patchedSha256
+            fixture.verifier.onMount = {
+                fixture.reader.onNextStopCheck = { fixture.reader.installedUsers = owners }
+            }
+
+            val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+            assertEquals(1, fixture.verifier.mountCalls)
+            assertIs<RootMountResult.Failure>(result)
+            assertTrue(fixture.module.verifiedRedirects.isEmpty())
+            assertFalse(fixture.store.committed?.active == true)
+        }
+    }
+
+    @Test
+    fun `worker clears untouched journals then verifies the live redirect without remounting`() = runBlocking {
+        for (phase in listOf(RootMountPhase.PREPARING, RootMountPhase.STOPPING_APP)) {
+            for (target in listOf(null, PACKAGE)) {
+                val fixture = Fixture()
+                val state = committed(fixture.initial)
+                fixture.store.committed = state
+                fixture.store.active = journal(phase, fixture.initial, state)
+                fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+                fixture.reader.running = listOf(2468)
+                val coordinator = fixture.withRedirect(state)
+
+                val result = coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+
+                assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+                assertFalse(assertIs<RootMountResult.Success>(result).automaticallyRemounted)
+                assertFalse(fixture.store.activeExists(PACKAGE))
+                assertEquals(listOf(true), fixture.module.verifiedRedirects)
+                assertEquals(state, fixture.store.committed)
+            }
+        }
+    }
+
+    @Test
+    fun `worker defers an untouched journal that cannot be cleared`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.store.active = journal(RootMountPhase.STOPPING_APP, fixture.initial, state)
+        fixture.store.clearActiveFailure = IllegalStateException("read-only storage")
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+
+        assertIs<RootMountResult.Busy>(result)
+        assertTrue(fixture.store.activeExists(PACKAGE))
+        assertTrue(fixture.shell.commands.none { "force-stop" in it })
+    }
+
+    @Test
+    fun `same path redirect restoration records the activated transaction for this boot`() = runBlocking {
+        for (target in listOf(null, PACKAGE)) {
+            val fixture = Fixture()
+            val previous = committed(fixture.initial)
+            fixture.store.committed = previous
+            fixture.scheduler.tracked += PACKAGE
+            fixture.verifier.transientVerifyFailures = 1
+            fixture.verifier.rootVerifyFailure = IllegalStateException("root mount is missing")
+            fixture.verifier.onMount = { fixture.verifier.redirected = true }
+
+            val result = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+
+            assertTrue(assertIs<RootMountResult.Success>(result).automaticallyRemounted)
+            assertEquals(1, fixture.verifier.mountCalls)
+            assertEquals(previous.transactionId, fixture.store.committed?.transactionId)
+            assertEquals(listOf(PACKAGE to previous.transactionId), fixture.store.activations)
+            fixture.reader.running = listOf(2468)
+            val scan = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+            assertFalse(assertIs<RootMountResult.Success>(scan).automaticallyRemounted)
+            assertEquals(1, fixture.store.activations.size)
+        }
+    }
+
+    @Test
+    fun `a vanished redirect during the final stop cannot certify activation`() = runBlocking {
+        checkRedirectAtFinalStop(loseRule = true)
+    }
+
+    @Test
+    fun `a changed payload during the final stop cannot certify activation`() = runBlocking {
+        checkRedirectAtFinalStop(loseRule = false)
+    }
+
+    private suspend fun checkRedirectAtFinalStop(loseRule: Boolean) {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = state
+        fixture.module.committedState = state
+        fixture.store.pendingBootStop = true
+        var installed = false
+        var stopped = false
+        val gateway = object : RootShellGateway {
+            override suspend fun run(command: String): RootCommandResult {
+                val output = when {
+                    command.startsWith("for nm in") -> listOf("/data/adb/modules/nomount/bin/nm 22 (605)")
+                    command.endsWith(" rule list") -> if (installed) {
+                        listOf("${state.stockPath} -> ${state.patchedPath} [UID: 0-4294967295 excl 1000]")
+                    } else emptyList()
+                    " rule add " in command -> {
+                        installed = true
+                        fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+                        fixture.reader.onNextStopCheck = {
+                            stopped = true
+                            if (loseRule) installed = false
+                            else fixture.reader.state = fixture.initial.copy(baseSha256 = testSha256("changed"))
+                        }
+                        emptyList()
+                    }
+                    " rule del " in command -> {
+                        installed = false
+                        fixture.reader.state = fixture.initial
+                        emptyList()
+                    }
+                    else -> return fixture.shell.run(command)
+                }
+                return RootCommandResult(0, output, emptyList())
+            }
+        }
+        val verifier = RootMountVerifier(gateway, MountTableReader(gateway), fixture.reader, RootMountNamespaces(gateway))
+        val coordinator = RootMountTransactionCoordinator(
+            gateway, fixture.reader, verifier, fixture.store, fixture.module, fixture.installer, fixture.lock, fixture.scheduler
+        )
+        val result = coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertTrue(stopped, "The redirect was never installed: $result")
+        assertIs<RootMountResult.Failure>(result)
+        assertTrue(fixture.store.pendingBootStop)
+        assertTrue(fixture.store.activations.isEmpty())
+        assertTrue(fixture.module.verifiedRedirects.isEmpty())
+        assertFalse(fixture.store.committed?.active == true)
+    }
+
+    @Test
+    fun `a method switch during the final stop invalidates the redirect receipt`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = state
+        fixture.module.committedState = state
+        fixture.store.pendingBootStop = true
+        fixture.verifier.onMount = {
+            fixture.verifier.redirected = true
+            fixture.reader.onNextStopCheck = { fixture.verifier.redirected = false }
+        }
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+        assertIs<RootMountResult.Failure>(result)
+        assertTrue(fixture.store.pendingBootStop)
+        assertTrue(fixture.store.activations.isEmpty())
+        assertTrue(fixture.module.verifiedRedirects.isEmpty())
+    }
+
+    @Test
+    fun `only a verified redirect can leave a boot activation receipt`() = runBlocking {
+        for (redirected in listOf(false, true)) {
+            val fixture = Fixture()
+            fixture.store.committed = committed(fixture.initial).copy(active = false, status = "STOCK")
+            fixture.module.committedState = fixture.store.committed
+            fixture.verifier.onMount = { fixture.verifier.redirected = redirected }
+            if (redirected) fixture.verifier.verifyFailure = IllegalStateException("verification failed")
+
+            val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+            if (redirected) assertIs<RootMountResult.Failure>(result) else assertIs<RootMountResult.Success>(result)
+            assertEquals(1, fixture.verifier.mountCalls)
+            assertTrue(fixture.store.activations.isEmpty())
+        }
+    }
+
+    @Test
+    fun `a pending stop alone cannot certify a new redirect for boot`() = runBlocking {
+        val fixture = Fixture()
+        fixture.store.committed = committed(fixture.initial).copy(status = "MOUNTED_PENDING_APP_STOP")
+        fixture.verifier.redirected = true
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0)[PACKAGE]
+
+        assertIs<RootMountResult.Success>(result)
+        assertEquals(0, fixture.verifier.mountCalls)
+        assertTrue(fixture.store.activations.isEmpty())
+    }
+
+    @Test
+    fun `failed activation receipt hands off the verified redirect before unlocking`() = runBlocking {
+        for (operation in listOf(RootMountOperation.RECONCILE, RootMountOperation.MOUNT_ONLY, RootMountOperation.RECOVER)) {
+            val fixture = Fixture()
+            val previous = committed(fixture.initial)
+            fixture.store.committed = if (operation == RootMountOperation.MOUNT_ONLY) {
+                previous.copy(active = false, status = "STOCK")
+            } else previous
+            fixture.module.committedState = fixture.store.committed
+            if (operation == RootMountOperation.RECOVER) {
+                fixture.store.active = journal(RootMountPhase.STOPPING_APP, fixture.initial, previous).copy(
+                    phase = RootMountPhase.ROLLING_BACK,
+                    rollbackFromPhase = RootMountPhase.STOPPING_APP,
+                    mountMutationStarted = false
+                )
+            }
+            fixture.store.checkpointFailure = "activation"
+            fixture.verifier.onMount = { fixture.verifier.redirected = true }
+            var atRelease: RootCommittedState? = null
+            fixture.lock.onRelease = { atRelease = fixture.module.updatedStates.lastOrNull() }
+
+            val result = fixture.coordinator.execute(fixture.request(operation))
+
+            if (operation == RootMountOperation.RECOVER) assertIs<RootMountResult.RecoveredToPreviousMount>(result)
+            else assertIs<RootMountResult.Success>(result)
+            assertTrue(fixture.store.activations.isEmpty())
+            assertEquals(1, fixture.verifier.mountCalls)
+            val current = requireNotNull(fixture.store.committed)
+            assertTrue(current.active)
+            assertTrue(current.transactionId != previous.transactionId, "unchanged handoff after $operation")
+            assertEquals(current, atRelease)
+            assertEquals(previous.patchedSha256, current.patchedSha256)
+            assertFalse(fixture.store.activeExists(PACKAGE))
+            val stops = fixture.reader.stopChecks
+            fixture.reader.running = listOf(2468)
+            val next = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+            assertFalse(assertIs<RootMountResult.Success>(next).automaticallyRemounted)
+            assertEquals(stops, fixture.reader.stopChecks)
+            assertEquals(1, fixture.verifier.mountCalls)
+        }
+    }
+
+    @Test
+    fun `failed handoff state write keeps boot blocked until cleanup can publish it`() = runBlocking {
+        val fixture = Fixture()
+        val previous = committed(fixture.initial)
+        fixture.store.committed = previous
+        fixture.module.committedState = previous
+        fixture.store.checkpointFailure = "activation"
+        fixture.module.updateStateFailureOnceWhen = { true }
+        fixture.verifier.onMount = { fixture.verifier.redirected = true }
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.RECONCILE))
+
+        assertTrue(assertIs<RootMountResult.Success>(result).automaticallyRemounted)
+        val pending = fixture.store.active
+        assertEquals(RootMountPhase.COMPLETED, pending?.phase, "lost handoff obligation")
+        assertEquals(fixture.store.committed, pending?.completionCommittedState)
+        assertTrue(fixture.module.updatedStates.isEmpty())
+        val stops = fixture.reader.stopChecks
+        fixture.reader.running = listOf(2468)
+        val retry = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertFalse(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+        assertEquals(fixture.store.committed, fixture.module.updatedStates.single())
+        assertTrue(fixture.store.committed?.transactionId != previous.transactionId)
+        assertEquals(stops, fixture.reader.stopChecks)
+        assertEquals(1, fixture.verifier.mountCalls)
+    }
+
+    @Test
+    fun `a failed activation receipt cannot roll back a verified redirect`() = runBlocking {
+        val fixture = Fixture()
+        fixture.store.committed = committed(fixture.initial)
+        fixture.store.checkpointFailure = "activation"
+        fixture.verifier.onMount = { fixture.verifier.redirected = true }
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.RECONCILE))
+
+        assertTrue(assertIs<RootMountResult.Success>(result).automaticallyRemounted)
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertEquals(true, fixture.store.committed?.active)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+    }
+
+    @Test
+    fun `overlapping startup and worker scans restore a missing redirect only once`() = runBlocking {
+        for (startupFirst in listOf(true, false)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial)
+            fixture.store.committed = state
+            fixture.verifier.verifyFailure = IllegalStateException("missing redirect")
+            fixture.verifier.rootVerifyFailure = fixture.verifier.verifyFailure
+            fixture.verifier.onRemove = { fixture.reader.state = fixture.initial }
+            fixture.verifier.onMount = {
+                fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+                fixture.verifier.redirected = true
+                fixture.verifier.verifyFailure = null
+                fixture.verifier.rootVerifyFailure = null
+            }
+            suspend fun scan(startup: Boolean) = fixture.coordinator.reconcileCommittedTransactions(
+                0, if (startup) null else PACKAGE
+            )[PACKAGE]
+
+            lateinit var queued: Deferred<RootMountResult?>
+            var stopsAtRestore: Int? = null
+            fixture.lock.onRelease = {
+                if (fixture.verifier.redirected && stopsAtRestore == null) {
+                    stopsAtRestore = fixture.reader.stopChecks
+                    fixture.reader.running = listOf(2468)
+                }
+                // Queue the other scan at the first opportunity, before the mutex unlocks.
+                if (fixture.lock.releaseCalls == 1) {
+                    queued = async(start = CoroutineStart.UNDISPATCHED) { scan(!startupFirst) }
+                }
+            }
+
+            val first = scan(startupFirst)
+            val results = listOf(first, queued.await()).map { assertIs<RootMountResult.Success>(it) }
+            assertEquals(1, results.count { it.automaticallyRemounted }, results.toString())
+            assertEquals(1, fixture.verifier.removeCalls)
+            assertEquals(1, fixture.verifier.mountCalls)
+            assertEquals(listOf(PACKAGE to state.transactionId), fixture.store.activations)
+            assertEquals(stopsAtRestore, fixture.reader.stopChecks)
+            assertEquals(state, fixture.store.committed)
+            assertFalse(fixture.store.activeExists(PACKAGE))
+        }
+    }
+
+    @Test
+    fun `cancelled full reconciliation releases the scan lock once`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.verifier.transientVerifyFailures = 1
+        fixture.verifier.rootVerifyFailure = IllegalStateException("missing redirect")
+        fixture.shell.cancelOnceOn = "force-stop"
+
+        assertFailsWith<CancellationException> { fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE) }
+
+        assertTrue(fixture.shell.commands.any { "force-stop" in it })
+        assertEquals(0, fixture.verifier.removeCalls)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+        assertEquals(state, fixture.store.committed)
+        assertEquals(1, fixture.lock.releaseCalls)
+    }
+
+    @Test
+    fun `running apps with a verified NoMount redirect survive repeated reconciliation`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+        fixture.reader.running = listOf(2468, 2469)
+        val coordinator = fixture.withRedirect(state)
+
+        for (target in listOf(null, PACKAGE)) {
+            val result = coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+            assertFalse(assertIs<RootMountResult.Success>(result).automaticallyRemounted)
+        }
+        assertEquals(0, fixture.reader.stopChecks)
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule add" in it || "rule del" in it })
+        assertTrue(fixture.store.diagnostics.none { "Repaired committed mount" in it })
+        assertEquals(listOf(true, true), fixture.module.verifiedRedirects)
+        assertEquals(state, fixture.store.committed)
+    }
+
+    @Test
+    fun `completed journal cleanup returns to redirect verification without stopping playback`() = runBlocking {
+        for (target in listOf(null, PACKAGE)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial)
+            fixture.store.complete(journal(RootMountPhase.COMPLETED, fixture.initial), state)
+            fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+            fixture.reader.running = listOf(2468)
+            val coordinator = fixture.withRedirect(state)
+
+            val result = coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+            assertFalse(fixture.store.activeExists(PACKAGE))
+            assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+            assertFalse(assertIs<RootMountResult.Success>(result).automaticallyRemounted)
+            assertEquals(listOf(true), fixture.module.verifiedRedirects)
+            assertEquals(state, fixture.store.committed)
+        }
+    }
+
+    @Test
+    fun `boot checkpoint IO failures defer the scan without losing the pending stop`() = runBlocking {
+        for (failure in listOf("read", "ack")) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial)
+            fixture.store.committed = state
+            fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+            val coordinator = fixture.withRedirect(state)
+            fixture.store.pendingBootStop = true
+            fixture.store.checkpointFailure = failure
+
+            assertIs<RootMountResult.Busy>(coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE])
+            assertTrue(fixture.store.pendingBootStop)
+            assertTrue(fixture.module.verifiedRedirects.isEmpty())
+            fixture.store.checkpointFailure = null
+            assertIs<RootMountResult.Success>(coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE])
+            assertFalse(fixture.store.pendingBootStop)
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+        }
+    }
+
+    @Test
+    fun `unavailable package identity cannot invalidate a running redirect`() = runBlocking {
+        for (missingVersion in listOf(true, false)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial)
+            fixture.store.committed = state
+            val installed = fixture.initial.copy(baseSha256 = state.patchedSha256)
+            fixture.reader.state = if (missingVersion) installed.copy(versionCode = null) else installed.copy(signerSha256 = null)
+            fixture.reader.running = listOf(2468)
+            val coordinator = fixture.withRedirect(state)
+
+            assertIs<RootMountResult.Busy>(coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE])
+            assertEquals(state, fixture.store.committed)
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            fixture.reader.state = installed
+            assertIs<RootMountResult.Success>(coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE])
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+        }
+    }
+
+    @Test
+    fun `verified bind namespaces do not prove a boot survivor exited`() = runBlocking {
+        for (first in listOf(null, PACKAGE)) {
+            val fixture = Fixture()
+            fixture.store.committed = committed(fixture.initial).copy(preferNoMount = true)
+            fixture.store.pendingBootStop = true
+            fixture.reader.running = listOf(2468)
+
+            val pending = fixture.coordinator.reconcileCommittedTransactions(0, first)[PACKAGE]
+            assertIs<RootMountResult.Busy>(pending)
+            assertTrue(fixture.store.pendingBootStop)
+            assertTrue(fixture.module.verifiedRedirects.isEmpty())
+            assertEquals(0, fixture.module.enableCalls)
+            assertTrue(fixture.verifier.verifiedProcessPids.contains(listOf(2468)))
+
+            fixture.reader.running = emptyList()
+            val retry = fixture.coordinator.reconcileCommittedTransactions(0, if (first == null) PACKAGE else null)
+            assertFalse(assertIs<RootMountResult.Success>(retry[PACKAGE]).automaticallyRemounted)
+            assertFalse(fixture.store.pendingBootStop)
+            fixture.reader.running = listOf(3579)
+            val resumed = fixture.coordinator.reconcileCommittedTransactions(0, first)[PACKAGE]
+            assertFalse(assertIs<RootMountResult.Success>(resumed).automaticallyRemounted)
+            assertTrue(fixture.verifier.verifiedProcessPids.contains(listOf(3579)))
+            assertEquals(listOf(false, false), fixture.module.verifiedRedirects)
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertTrue(fixture.store.activations.isEmpty())
+            assertEquals(0, fixture.verifier.mountCalls)
+        }
+    }
+
+    @Test
+    fun `a stale bind survivor waits for natural exit after boot`() = runBlocking {
+        checkBootSurvivorWithStaleNamespace()
+    }
+
+    @Test
+    fun `an unreadable boot checkpoint cannot authorize a process repair`() = runBlocking {
+        checkBootSurvivorWithStaleNamespace(unreadable = true)
+    }
+
+    @Test
+    fun `a pending survivor exiting during inspection does not need a repair`() = runBlocking {
+        checkBootSurvivorWithStaleNamespace(exitsDuringCheck = true)
+    }
+
+    private suspend fun checkBootSurvivorWithStaleNamespace(
+        unreadable: Boolean = false,
+        exitsDuringCheck: Boolean = false
+    ) {
+        for (first in listOf(null, PACKAGE)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial).copy(preferNoMount = first != null)
+            fixture.store.committed = state
+            fixture.store.pendingBootStop = true
+            if (unreadable) fixture.store.checkpointFailure = "read"
+            if (exitsDuringCheck) fixture.reader.runningResults.addLast(listOf(2468))
+            else fixture.reader.running = listOf(2468)
+            fixture.verifier.processVerifyFailure = IllegalStateException("survivor sees stock")
+
+            val result = fixture.coordinator.reconcileCommittedTransactions(0, first)[PACKAGE]
+            assertEquals(listOf(listOf(2468)), fixture.verifier.verifiedProcessPids)
+            assertTrue(fixture.shell.commands.none { "force-stop" in it }, "boot survivor was stopped: $result")
+            assertIs<RootMountResult.Busy>(result)
+            assertTrue(fixture.store.pendingBootStop)
+            assertEquals(state, fixture.store.committed)
+            assertEquals(0, fixture.module.enableCalls)
+            assertTrue(fixture.module.verifiedRedirects.isEmpty())
+
+            fixture.store.checkpointFailure = null
+            val retry = if (first == null) PACKAGE else null
+            if (!exitsDuringCheck) {
+                assertIs<RootMountResult.Busy>(fixture.coordinator.reconcileCommittedTransactions(0, retry)[PACKAGE])
+                assertTrue(fixture.store.pendingBootStop)
+            }
+            fixture.reader.running = emptyList()
+            val exited = fixture.coordinator.reconcileCommittedTransactions(0, retry)[PACKAGE]
+            assertFalse(assertIs<RootMountResult.Success>(exited).automaticallyRemounted)
+            assertFalse(fixture.store.pendingBootStop)
+            fixture.verifier.processVerifyFailure = null
+            fixture.reader.running = listOf(3579)
+            val resumed = fixture.coordinator.reconcileCommittedTransactions(0, first)[PACKAGE]
+            assertFalse(assertIs<RootMountResult.Success>(resumed).automaticallyRemounted)
+            assertTrue(fixture.verifier.verifiedProcessPids.contains(listOf(3579)))
+            assertEquals(listOf(false, false), fixture.module.verifiedRedirects)
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertTrue(fixture.store.activations.isEmpty())
+            assertEquals(0, fixture.verifier.mountCalls)
+            assertEquals(0, fixture.verifier.removeCalls)
+        }
+    }
+
+    @Test
+    fun `startup waits for boot survivor exit despite Zygote drift`() = runBlocking {
+        checkBootSurvivorWithZygoteDrift(first = null)
+    }
+
+    @Test
+    fun `targeted scan waits for boot survivor exit despite Zygote drift`() = runBlocking {
+        checkBootSurvivorWithZygoteDrift(first = PACKAGE)
+    }
+
+    @Test
+    fun `startup cannot repair Zygote drift with an unreadable checkpoint`() = runBlocking {
+        checkBootSurvivorWithZygoteDrift(first = null, unreadable = true)
+    }
+
+    @Test
+    fun `targeted scan cannot repair Zygote drift with an unreadable checkpoint`() = runBlocking {
+        checkBootSurvivorWithZygoteDrift(first = PACKAGE, unreadable = true)
+    }
+
+    private suspend fun checkBootSurvivorWithZygoteDrift(first: String?, unreadable: Boolean = false) {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(preferNoMount = first != null)
+        fixture.store.committed = state
+        fixture.store.pendingBootStop = true
+        if (unreadable) fixture.store.checkpointFailure = "read"
+        fixture.reader.running = listOf(2468)
+        val retry = if (first == null) PACKAGE else null
+
+        suspend fun deferred(target: String?) {
+            fixture.verifier.transientVerifyFailures = 1
+            val result = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+            assertTrue(fixture.shell.commands.none { "force-stop" in it }, "Zygote drift stopped boot survivor: $result")
+            assertIs<RootMountResult.Busy>(result)
+            assertTrue(fixture.store.pendingBootStop)
+            assertEquals(state, fixture.store.committed)
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertEquals(0, fixture.verifier.mountCalls)
+            assertEquals(0, fixture.module.enableCalls)
+            assertTrue(fixture.module.verifiedRedirects.isEmpty())
+        }
+
+        deferred(first)
+        assertEquals(1, fixture.verifier.rootVerifyCalls)
+        assertEquals(0, fixture.verifier.processVerifyCalls)
+        fixture.store.checkpointFailure = null
+        deferred(retry)
+        fixture.reader.failNextProcessQuery = true
+        deferred(first)
+        assertFalse(fixture.reader.failNextProcessQuery)
+        fixture.reader.running = emptyList()
+        fixture.store.checkpointFailure = "ack"
+        deferred(retry)
+        fixture.store.checkpointFailure = null
+        fixture.verifier.transientVerifyFailures = 1
+        val repaired = fixture.coordinator.reconcileCommittedTransactions(0, retry)[PACKAGE]
+        assertTrue(assertIs<RootMountResult.Success>(repaired).automaticallyRemounted)
+        assertFalse(fixture.store.pendingBootStop)
+        assertEquals(2, fixture.shell.commands.count { "force-stop" in it })
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertEquals(listOf(false), fixture.module.verifiedRedirects)
+        fixture.reader.running = listOf(3579)
+        val resumed = fixture.coordinator.reconcileCommittedTransactions(0, first)[PACKAGE]
+        assertFalse(assertIs<RootMountResult.Success>(resumed).automaticallyRemounted)
+        assertTrue(fixture.verifier.verifiedProcessPids.contains(listOf(3579)))
+        assertEquals(2, fixture.shell.commands.count { "force-stop" in it })
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertEquals(0, fixture.verifier.removeCalls)
+        assertEquals(state, fixture.store.committed)
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertTrue(fixture.store.activations.isEmpty())
+    }
+
+    @Test
+    fun `bind checkpoint failures defer acknowledgement without remounting`() = runBlocking {
+        for (failure in listOf("read", "ack")) {
+            val fixture = Fixture()
+            fixture.store.committed = committed(fixture.initial)
+            fixture.store.pendingBootStop = true
+            fixture.store.checkpointFailure = failure
+            assertIs<RootMountResult.Busy>(fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE])
+            assertTrue(fixture.store.pendingBootStop)
+            assertTrue(fixture.module.verifiedRedirects.isEmpty())
+            fixture.store.checkpointFailure = null
+            assertIs<RootMountResult.Success>(fixture.coordinator.reconcileCommittedTransactions(0)[PACKAGE])
+            assertFalse(fixture.store.pendingBootStop)
+            assertEquals(0, fixture.reader.stopChecks)
+            assertEquals(0, fixture.verifier.mountCalls)
+        }
+    }
+
+    @Test
+    fun `completed bind stop acknowledges boot recovery without a redirect activation`() = runBlocking {
+        val fixture = Fixture()
+        fixture.store.committed = committed(fixture.initial).copy(status = "MOUNTED_PENDING_APP_STOP")
+        fixture.store.pendingBootStop = true
+        assertIs<RootMountResult.Success>(fixture.coordinator.reconcileCommittedTransactions(0)[PACKAGE])
+        assertEquals(1, fixture.reader.stopChecks)
+        assertFalse(fixture.store.pendingBootStop)
+        fixture.reader.running = listOf(3579)
+        val retry = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertFalse(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+        assertEquals(1, fixture.reader.stopChecks)
+        assertTrue(fixture.store.activations.isEmpty())
+    }
+
+    @Test
+    fun `unfinished NoMount boot stop defers success until the app exits`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+        fixture.reader.running = listOf(2468)
+        val coordinator = fixture.withRedirect(state)
+        fixture.store.pendingBootStop = true
+
+        assertIs<RootMountResult.Busy>(coordinator.reconcileCommittedTransactions(0)[PACKAGE])
+        assertTrue(fixture.store.pendingBootStop)
+        assertTrue(fixture.module.verifiedRedirects.isEmpty())
+        fixture.reader.running = emptyList()
+        assertIs<RootMountResult.Success>(coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE])
+        assertFalse(fixture.store.pendingBootStop)
+        fixture.reader.running = listOf(3579)
+        val resumed = coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertFalse(assertIs<RootMountResult.Success>(resumed).automaticallyRemounted)
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule add" in it || "rule del" in it })
+    }
+
+    @Test
+    fun `foreign redirects block remount before stopping the app`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "STOCK")
+        fixture.store.committed = state
+        fixture.module.committedState = state
+        val coordinator = fixture.withRedirect(state, "/other.apk")
+
+        val result = coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it || "rule add" in it })
+        val failure = assertIs<RootMountResult.Failure>(result)
+        assertEquals(RootMountPhase.PREPARING, failure.phase)
+        assertTrue(failure.message.contains("NoMount"))
+        assertEquals(state, fixture.store.committed)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+    }
+
+    @Test
+    fun `a failed redirect probe cannot justify repairing a verified bind`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.reader.running = listOf(2468)
+        val noMount = RootNoMount(object : RootShellGateway {
+            override suspend fun run(command: String): RootCommandResult =
+                RootCommandResult(1, emptyList(), listOf("probe failed"))
+        })
+        fixture.verifier.verifyFailure = assertFailsWith<Exception> {
+            noMount.verifiedRedirect(state.stockPath, state.patchedPath)
+        }
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertTrue(fixture.shell.commands.none { "force-stop" in it })
+        assertIs<RootMountResult.Busy>(result)
+        assertEquals(0, fixture.verifier.mountCalls)
+    }
+
+    @Test fun `a thrown Zygote probe cannot trigger bind repair`() = checkBindProbe(false, "throw")
+    @Test fun `a thrown process probe cannot trigger bind repair`() = checkBindProbe(true, "throw")
+    @Test fun `invalid process IDs cannot trigger bind repair`() = checkBindProbe(true, "invalidPid")
+
+    @Test fun `only completed namespace drift authorizes bind repair`() {
+        for (process in listOf(false, true)) {
+            checkBindProbe(process, "cancel")
+            checkBindProbe(process, "failed")
+            checkBindProbe(process, "drift")
+        }
+    }
+
+    private fun checkBindProbe(process: Boolean, outcome: String) = runBlocking {
+        for (target in listOf(null, PACKAGE)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial).copy(preferNoMount = false)
+            fixture.store.committed = state
+            fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+            fixture.reader.running = listOf(if (outcome == "invalidPid") 1 else 2468)
+            val probe = if (process) "target process namespace verification" else "Zygote namespace verification"
+            var probes = 0
+            val gateway = object : RootShellGateway {
+                override suspend fun run(command: String): RootCommandResult {
+                    val rows = when {
+                        command == "cat /proc/self/mountinfo" -> listOf(
+                            ROOT_MOUNT,
+                            "42 1 8:1 ${state.patchedPath} ${state.stockPath} ro - ext4 /dev/test ro"
+                        )
+                        command.startsWith("stat -c ") -> listOf("1:42")
+                        else -> return fixture.shell.run(command)
+                    }
+                    return RootCommandResult(0, rows, emptyList())
+                }
+
+                override suspend fun runIsolatedBounded(
+                    command: String,
+                    timeoutSeconds: Long,
+                    operation: String
+                ): RootCommandResult {
+                    if (operation == probe && ++probes == 1) {
+                        when (outcome) {
+                            "throw" -> throw java.io.IOException("probe interrupted")
+                            "cancel" -> throw CancellationException("cancelled probe")
+                            "failed" -> return RootCommandResult(1, emptyList(), emptyList())
+                            "drift" -> return RootCommandResult(42, emptyList(), emptyList())
+                        }
+                    }
+                    return run(command)
+                }
+            }
+            val verifier = RootMountVerifier(gateway, MountTableReader(gateway), fixture.reader, RootMountNamespaces(gateway))
+            val coordinator = RootMountTransactionCoordinator(
+                gateway, fixture.reader, verifier, fixture.store, fixture.module, fixture.installer, fixture.lock, fixture.scheduler
+            )
+            suspend fun scan() = coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+            if (outcome == "cancel") {
+                assertFailsWith<CancellationException> { scan() }
+            } else {
+                val result = scan()
+                if (outcome == "drift") {
+                    assertTrue(assertIs<RootMountResult.Success>(result, "$probe: $result").automaticallyRemounted)
+                    assertTrue(fixture.shell.commands.any { "force-stop" in it })
+                    assertTrue(fixture.shell.commands.any { "preflight_stable=" in it })
+                    continue
+                }
+                assertTrue(fixture.shell.commands.none { "force-stop" in it }, "Unexpected stop after $probe: $outcome")
+                assertIs<RootMountResult.Busy>(result)
+            }
+            assertEquals(if (outcome == "invalidPid") 0 else 1, probes)
+            assertEquals(0, fixture.reader.stopChecks)
+            assertEquals(0, fixture.module.enableCalls)
+            assertEquals(state, fixture.store.committed)
+            fixture.reader.running = listOf(2468)
+            assertFalse(assertIs<RootMountResult.Success>(scan()).automaticallyRemounted)
+            assertTrue(fixture.shell.commands.none { "force-stop" in it || "preflight_stable=" in it })
+            assertTrue(fixture.store.activeWrites.isEmpty())
+        }
+    }
+
+    @Test
+    fun `mount table errors and namespace timeouts are not bind drift`() = runBlocking {
+        for (failure in listOf(
+            RootCommandException("Read mount table", RootCommandResult(1, emptyList(), emptyList())),
+            IllegalStateException("namespace verification timed out", java.util.concurrent.TimeoutException()),
+            java.util.concurrent.TimeoutException()
+        )) {
+            val fixture = Fixture()
+            fixture.store.committed = committed(fixture.initial)
+            fixture.reader.running = listOf(2468)
+            fixture.verifier.verifyFailure = failure
+
+            val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+            assertIs<RootMountResult.Busy>(result)
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+            assertEquals(0, fixture.verifier.mountCalls)
+        }
+    }
+
+    @Test
+    fun `unavailable process snapshots do not justify bind namespace repair`() = runBlocking {
+        val fixture = Fixture()
+        fixture.store.committed = committed(fixture.initial)
+        fixture.reader.running = listOf(2468)
+        fixture.reader.failNextProcessQuery = true
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertIs<RootMountResult.Busy>(result)
+        assertEquals(0, fixture.verifier.mountCalls)
+        assertEquals(0, fixture.reader.stopChecks)
+        val retry = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertFalse(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+        assertEquals(2, fixture.verifier.processVerifyCalls)
+        assertTrue(fixture.shell.commands.none { "force-stop" in it })
+    }
+
+    @Test
+    fun `failed package reads cannot force reconciliation of a healthy redirect`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+        fixture.reader.running = listOf(2468)
+        fixture.reader.readFailures = 2
+        val coordinator = fixture.withRedirect(state)
+
+        val result = coordinator.reconcileCommittedTransactions(0)[PACKAGE]
+        assertIs<RootMountResult.Busy>(result)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+        val retry = coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertFalse(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+    }
+
     @Test
     fun `package reconciliation leaves a healthy committed mount running`() = runBlocking {
         val fixture = Fixture()
@@ -3542,6 +5858,377 @@ class RootMountTransactionCoordinatorTest {
         assertTrue(fixture.store.diagnostics.any { it.contains("Repaired committed mount namespaces in place") })
     }
 
+    private fun Fixture.bindWithDrift(oldPath: String) {
+        store.committed = committed(initial)
+        verifier.transientVerifyFailures = 1
+        verifier.mounts += MountInfoEntry(
+            mountId = 42,
+            parentId = 1,
+            root = RootPaths.moduleApk(PACKAGE),
+            mountPoint = oldPath,
+            options = setOf("ro"),
+            fileSystem = "ext4",
+            source = "/dev/block/test",
+            superOptions = setOf("ro")
+        )
+    }
+
+    @Test
+    fun `bind repair checks discovered redirects before stopping the app`() = runBlocking {
+        val stale = "/data/app/old/base.apk"
+        for (target in listOf(null, PACKAGE)) {
+            val fixture = Fixture()
+            fixture.bindWithDrift(stale)
+            fixture.verifier.conflictingTarget = stale
+
+            val result = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+
+            assertEquals(1, fixture.verifier.rootVerifyCalls)
+            assertTrue(fixture.shell.commands.none { "force-stop" in it })
+            assertEquals(0, fixture.verifier.mountCalls)
+            assertEquals(0, fixture.verifier.removeCalls)
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertTrue(stale in assertIs<RootMountResult.Failure>(result).message)
+            assertEquals(committed(fixture.initial), fixture.store.committed)
+        }
+    }
+
+    @Test
+    fun `a failed ownership read defers bind repair before the first stop`() = runBlocking {
+        val fixture = Fixture()
+        fixture.bindWithDrift("/data/app/old/base.apk")
+        fixture.verifier.ownershipFailure = RootCommandException(
+            "Read NoMount rules", RootCommandResult(1, emptyList(), emptyList())
+        )
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+
+        assertTrue(fixture.shell.commands.none { "force-stop" in it })
+        assertIs<RootMountResult.Busy>(result)
+        assertEquals(0, fixture.verifier.mountCalls)
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        fixture.verifier.ownershipFailure = null
+        fixture.verifier.transientVerifyFailures = 1
+        val retry = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertTrue(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertEquals(0, fixture.verifier.removeCalls)
+    }
+
+    @Test
+    fun `bind repair rechecks old targets between stop and mutation`() = runBlocking {
+        val stale = "/data/app/old/base.apk"
+        val fixture = Fixture()
+        fixture.bindWithDrift(stale)
+        fixture.reader.onNextStopCheck = { fixture.verifier.conflictingTarget = stale }
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0)[PACKAGE]
+
+        assertEquals(0, fixture.verifier.mountCalls)
+        assertEquals(1, fixture.shell.commands.count { "force-stop" in it })
+        assertTrue(stale in assertIs<RootMountResult.Failure>(result).message)
+        assertEquals(0, fixture.verifier.removeCalls)
+        assertTrue(fixture.store.activeWrites.isEmpty())
+    }
+
+    @Test
+    fun `bind repair checks discovered redirects again before the final stop`() = runBlocking {
+        val stale = "/data/app/old/base.apk"
+        val fixture = Fixture()
+        fixture.bindWithDrift(stale)
+        fixture.verifier.onMount = { fixture.verifier.conflictingTarget = stale }
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0)[PACKAGE]
+
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertEquals(1, fixture.shell.commands.count { "force-stop" in it })
+        assertTrue(stale in assertIs<RootMountResult.Failure>(result).message)
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertEquals(0, fixture.verifier.removeCalls)
+    }
+
+    @Test
+    fun `pending mount completion checks discovered redirects before stopping the app`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(status = "MOUNTED_PENDING_APP_STOP")
+        fixture.store.committed = state
+        fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+        val stale = "/data/app/old/base.apk"
+        val coordinator = fixture.withRedirect(state, staleTarget = stale)
+
+        val result = coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+        val message = assertIs<RootMountResult.Failure>(result).message
+        assertTrue(stale in message && "manager that created" in message)
+        assertEquals(state, fixture.store.committed)
+        assertTrue(fixture.store.activeWrites.isEmpty())
+    }
+
+    @Test
+    fun `inconclusive bind repair cannot skip the final stop on a healthy retry`() = runBlocking {
+        for (target in listOf(null, PACKAGE)) {
+            for (duringMount in listOf(true, false)) {
+                val fixture = Fixture()
+                val state = committed(fixture.initial)
+                fixture.store.committed = state
+                fixture.verifier.transientVerifyFailures = 1
+                fixture.verifier.onMount = {
+                    if (duringMount) {
+                        val shell = object : RootShellGateway {
+                            override suspend fun run(command: String) = RootCommandResult(43, emptyList(), emptyList())
+                        }
+                        RootMountNamespaces(shell).mount(it)
+                    } else {
+                        fixture.verifier.verifyFailure = RootCommandException(
+                            "Inspect repaired bind", RootCommandResult(1, emptyList(), emptyList())
+                        )
+                    }
+                }
+
+                val first = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+                assertIs<RootMountResult.Busy>(first)
+                assertEquals(1, fixture.reader.stopChecks)
+                assertEquals(0, fixture.module.enableCalls)
+                fixture.verifier.verifyFailure = null
+                fixture.reader.running = listOf(2468)
+                val retry = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+                assertEquals(2, fixture.reader.stopChecks)
+                assertTrue(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+                assertEquals(state, fixture.store.committed)
+                assertEquals(listOf(false), fixture.module.enableRepairPayloads)
+                val next = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+                assertFalse(assertIs<RootMountResult.Success>(next).automaticallyRemounted)
+                assertEquals(2, fixture.shell.commands.count { "force-stop" in it })
+                assertEquals(1, fixture.verifier.mountCalls)
+                assertEquals(0, fixture.verifier.removeCalls)
+                assertTrue(fixture.store.activeWrites.isEmpty())
+            }
+        }
+    }
+
+    private suspend fun Fixture.cancelBindRepair(target: String?): RootCommittedState {
+        val state = committed(initial)
+        store.committed = state
+        verifier.transientVerifyFailures = 1
+        verifier.onMount = { throw CancellationException("interrupted bind repair") }
+        assertFailsWith<CancellationException> { coordinator.reconcileCommittedTransactions(0, target) }
+        assertEquals("MOUNTED_PENDING_APP_STOP", store.committed?.status)
+        assertEquals(1, reader.stopChecks)
+        reader.state = initial.copy(baseSha256 = state.patchedSha256)
+        reader.running = listOf(2468)
+        return state
+    }
+
+    @Test
+    fun `a previous boot bind repair cannot interrupt a verified redirect`() = runBlocking {
+        for (target in listOf(null, PACKAGE)) {
+            val fixture = Fixture()
+            val state = fixture.cancelBindRepair(target)
+            fixture.shell.bootId = NEXT_BOOT
+            val coordinator = fixture.withRedirect(state)
+            repeat(2) {
+                val result = coordinator.reconcileCommittedTransactions(0, if (target == null) PACKAGE else null)[PACKAGE]
+                assertEquals(1, fixture.reader.stopChecks, "$result")
+                assertFalse(assertIs<RootMountResult.Success>(result).automaticallyRemounted)
+                assertEquals(state, fixture.store.committed)
+            }
+            assertEquals(1, fixture.shell.commands.count { "force-stop" in it })
+            assertTrue(fixture.store.activations.isEmpty())
+        }
+    }
+
+    @Test
+    fun `a pending stop on the new boot still waits for natural exit`() = runBlocking {
+        val fixture = Fixture()
+        val state = fixture.cancelBindRepair(PACKAGE)
+        fixture.shell.bootId = NEXT_BOOT
+        fixture.store.pendingBootStop = true
+        val coordinator = fixture.withRedirect(state)
+        assertIs<RootMountResult.Busy>(coordinator.reconcileCommittedTransactions(0)[PACKAGE])
+        assertTrue(fixture.store.pendingBootStop)
+        fixture.reader.running = emptyList()
+        val result = coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertFalse(assertIs<RootMountResult.Success>(result).automaticallyRemounted)
+        assertFalse(fixture.store.pendingBootStop)
+        assertEquals(1, fixture.reader.stopChecks)
+        assertEquals(state, fixture.store.committed)
+    }
+
+    @Test
+    fun `a failed boot ID read cannot authorize a new bind repair`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.verifier.transientVerifyFailures = 1
+        fixture.shell.bootId = null
+        val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertEquals(0, fixture.reader.stopChecks, "$result")
+        assertIs<RootMountResult.Busy>(result)
+        assertEquals(0, fixture.verifier.mountCalls)
+        assertEquals(state, fixture.store.committed)
+    }
+
+    @Test
+    fun `unreadable boot identity defers a pending bind stop until a same boot retry`() = runBlocking {
+        val fixture = Fixture()
+        val state = fixture.cancelBindRepair(null)
+        val pending = fixture.store.committed
+        for (id in listOf(null, "", NEXT_BOOT.dropLast(1))) {
+            fixture.shell.bootId = id
+            val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+            assertEquals(1, fixture.reader.stopChecks, "$result")
+            assertIs<RootMountResult.Busy>(result)
+            assertEquals(pending, fixture.store.committed)
+        }
+        fixture.shell.bootId = FIRST_BOOT
+        val retry = fixture.coordinator.reconcileCommittedTransactions(0)[PACKAGE]
+        assertTrue(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+        assertEquals(2, fixture.reader.stopChecks)
+        assertEquals(state, fixture.store.committed)
+    }
+
+    @Test
+    fun `cancelled namespace mutation leaves a durable stop for the next scan`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.verifier.transientVerifyFailures = 1
+        var atMount: RootCommittedState? = null
+        fixture.verifier.onMount = {
+            atMount = fixture.store.committed
+            throw CancellationException("cancelled after bind")
+        }
+
+        assertFailsWith<CancellationException> { fixture.coordinator.reconcileCommittedTransactions(0) }
+        assertEquals(1, fixture.lock.releaseCalls)
+        assertEquals(state.copy(status = "MOUNTED_PENDING_APP_STOP", pendingStopBootId = FIRST_BOOT), atMount)
+        assertEquals(atMount, fixture.store.committed)
+        val retry = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertTrue(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+        assertEquals(2, fixture.reader.stopChecks)
+        assertEquals(state, fixture.store.committed)
+        assertEquals(1, fixture.verifier.mountCalls)
+    }
+
+    @Test
+    fun `bind repair requires a durable pending stop before mounting`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.verifier.transientVerifyFailures = 1
+        fixture.store.checkpointFailure = "MOUNTED_PENDING_APP_STOP"
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertEquals(0, fixture.verifier.mountCalls)
+        assertIs<RootMountResult.Busy>(result)
+        assertEquals(0, fixture.verifier.removeCalls)
+        assertEquals(state, fixture.store.committed)
+        assertTrue(fixture.store.activeWrites.isEmpty())
+    }
+
+    @Test
+    fun `failed bind completion write never starts another mount`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.verifier.transientVerifyFailures = 1
+        fixture.store.checkpointFailure = "MOUNTED"
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0)[PACKAGE]
+        assertIs<RootMountResult.Busy>(result)
+        val pending = state.copy(status = "MOUNTED_PENDING_APP_STOP", pendingStopBootId = FIRST_BOOT)
+        assertEquals(pending, fixture.store.committed)
+        fixture.store.checkpointFailure = null
+        assertIs<RootMountResult.Success>(fixture.coordinator.reconcileCommittedTransactions(0)[PACKAGE])
+        assertEquals(state, fixture.store.committed)
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertEquals(0, fixture.verifier.removeCalls)
+    }
+
+    @Test
+    fun `repair of a bind fallback never adds a redirect over the live bind`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(preferNoMount = true)
+        fixture.store.committed = state
+        fixture.verifier.transientVerifyFailures = 1
+        var requested: RootCommittedState? = null
+        fixture.verifier.onMount = { requested = it }
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0)[PACKAGE]
+        assertIs<RootMountResult.Success>(result)
+        assertEquals(state.copy(preferNoMount = false), requested)
+        assertEquals(state, fixture.store.committed)
+        assertTrue(fixture.store.activations.isEmpty())
+    }
+
+    @Test
+    fun `a failed second preflight leaves no pending stop`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.verifier.transientVerifyFailures = 1
+        fixture.reader.onNextStopCheck = {
+            fixture.verifier.ownershipFailure = RootCommandException(
+                "Read NoMount rules", RootCommandResult(1, emptyList(), emptyList())
+            )
+        }
+
+        assertIs<RootMountResult.Busy>(fixture.coordinator.reconcileCommittedTransactions(0)[PACKAGE])
+        assertEquals(state, fixture.store.committed)
+        fixture.verifier.ownershipFailure = null
+        val retry = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertFalse(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+        assertEquals(1, fixture.reader.stopChecks)
+        assertEquals(0, fixture.verifier.mountCalls)
+    }
+
+    @Test
+    fun `a namespace wrapper preflight failure cannot tear down a working root bind`() = runBlocking {
+        for (target in listOf(null, PACKAGE)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial)
+            fixture.store.committed = state
+            fixture.verifier.transientVerifyFailures = 1
+            fixture.verifier.onMount = {
+                val shell = object : RootShellGateway {
+                    override suspend fun run(command: String) = RootCommandResult(44, emptyList(), emptyList())
+                }
+                RootMountNamespaces(shell).mount(it)
+            }
+            val result = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+            assertIs<RootMountResult.Busy>(result)
+            assertEquals(state, fixture.store.committed)
+            assertEquals(1, fixture.reader.stopChecks)
+            assertEquals(0, fixture.verifier.removeCalls)
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertEquals(0, fixture.module.enableCalls)
+
+            val retry = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+            assertFalse(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+            assertEquals(1, fixture.reader.stopChecks)
+            assertEquals(1, fixture.verifier.mountCalls)
+        }
+    }
+
+    @Test
+    fun `failed bind repair after confirmed drift falls back to full reconciliation`() = runBlocking {
+        val fixture = Fixture()
+        fixture.store.committed = committed(fixture.initial)
+        fixture.verifier.transientVerifyFailures = 1
+        fixture.shell.failOnceOn = "preflight_stable=0"
+        fixture.verifier.onMount = { RootMountNamespaces(fixture.shell).mount(it) }
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+
+        assertTrue(fixture.shell.commands.any { "preflight_stable=0" in it })
+        assertTrue(assertIs<RootMountResult.Success>(result).automaticallyRemounted)
+        assertEquals(2, fixture.verifier.mountCalls)
+        assertEquals(1, fixture.verifier.removeCalls)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+        assertTrue(fixture.store.diagnostics.any { "falling back to full reconciliation" in it })
+    }
+
     @Test
     fun `package reconciliation repairs namespace drift without unmounting the committed mount`() = runBlocking {
         val fixture = Fixture()
@@ -3552,11 +6239,12 @@ class RootMountTransactionCoordinatorTest {
         val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
 
         assertIs<RootMountResult.Success>(result)
-        assertEquals(2, fixture.verifier.verifyCalls)
+        assertEquals(3, fixture.verifier.verifyCalls)
         assertEquals(2, fixture.verifier.rootVerifyCalls)
         assertEquals(1, fixture.verifier.mountCalls)
         assertEquals(0, fixture.verifier.removeCalls)
         assertEquals(1, fixture.module.enableCalls)
+        assertEquals(listOf(false), fixture.module.enableRepairPayloads)
         assertTrue(fixture.shell.commands.any { it.contains("force-stop --user 0") })
         assertTrue(fixture.store.diagnostics.any { it.contains("Repaired committed mount namespaces in place") })
     }
@@ -3574,7 +6262,7 @@ class RootMountTransactionCoordinatorTest {
 
         assertIs<RootMountResult.Success>(result)
         assertEquals(1, fixture.verifier.mountCalls)
-        assertEquals(2, fixture.verifier.verifyCalls)
+        assertEquals(3, fixture.verifier.verifyCalls)
         assertEquals(2, fixture.verifier.processVerifyCalls)
         assertEquals(listOf(listOf(1234), listOf(1234)), fixture.verifier.verifiedProcessPids)
         assertEquals(0, fixture.verifier.removeCalls)
@@ -3597,7 +6285,7 @@ class RootMountTransactionCoordinatorTest {
 
         assertIs<RootMountResult.Success>(result)
         assertEquals(1, fixture.verifier.mountCalls)
-        assertEquals(2, fixture.verifier.verifyCalls)
+        assertEquals(3, fixture.verifier.verifyCalls)
         assertEquals(2, fixture.verifier.processVerifyCalls)
         assertEquals(listOf(listOf(4321), listOf(4321)), fixture.verifier.verifiedProcessPids)
         assertEquals(0, fixture.verifier.removeCalls)
@@ -3618,9 +6306,225 @@ class RootMountTransactionCoordinatorTest {
         assertTrue(assertIs<RootMountResult.Success>(result).automaticallyRemounted)
         assertEquals(1, fixture.verifier.rootVerifyCalls)
         assertEquals(1, fixture.verifier.mountCalls)
+        assertEquals(listOf(true), fixture.module.enableRepairPayloads)
         assertTrue(fixture.store.diagnostics.any { it.contains("Committed mount is absent") })
         assertFalse(fixture.store.diagnostics.any { it.contains("Non-destructive committed mount repair") })
         assertFalse(fixture.store.activeExists(PACKAGE))
+    }
+
+    @Test
+    fun `startup retries an empty diagnostic mount table after two clear reads`() = runBlocking {
+        checkMissingBindInspection(null, emptyList())
+    }
+
+    @Test
+    fun `targeted scan retries a damaged diagnostic mount table after two clear reads`() = runBlocking {
+        checkMissingBindInspection(PACKAGE, listOf(ROOT_MOUNT, "truncated"))
+    }
+
+    @Test
+    fun `cancelling the diagnostic mount read releases the scan lock`() = runBlocking {
+        checkMissingBindInspection(PACKAGE, null)
+    }
+
+    private suspend fun checkMissingBindInspection(target: String?, diagnostic: List<String>?) {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(preferNoMount = false)
+        fixture.store.committed = state
+        fixture.reader.running = listOf(2468)
+        var reads = 0
+        val gateway = object : RootShellGateway {
+            override suspend fun run(command: String): RootCommandResult {
+                val rows = when {
+                    command == "cat /proc/self/mountinfo" -> when (++reads) {
+                        1, 2 -> listOf(ROOT_MOUNT)
+                        3 -> diagnostic ?: throw CancellationException("cancelled mount read")
+                        else -> listOf(
+                            ROOT_MOUNT,
+                            "42 1 8:1 ${state.patchedPath} ${state.stockPath} ro - ext4 /dev/test ro"
+                        )
+                    }
+                    command.startsWith("stat -c ") -> listOf("1:42")
+                    else -> return fixture.shell.run(command)
+                }
+                return RootCommandResult(0, rows, emptyList())
+            }
+        }
+        val verifier = RootMountVerifier(gateway, MountTableReader(gateway), fixture.reader, RootMountNamespaces(gateway))
+        val coordinator = RootMountTransactionCoordinator(
+            gateway, fixture.reader, verifier, fixture.store, fixture.module, fixture.installer, fixture.lock, fixture.scheduler
+        )
+        if (diagnostic == null) {
+            assertFailsWith<CancellationException> { coordinator.reconcileCommittedTransactions(0, target) }
+        } else {
+            val result = coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+            assertEquals(RootMountPhase.VERIFYING, assertIs<RootMountResult.Busy>(result, "$result").phase)
+        }
+        assertEquals(3, reads)
+        assertEquals(1, fixture.lock.releaseCalls)
+        assertEquals(listOf(PACKAGE), fixture.scheduler.scheduledPackages)
+        assertTrue(fixture.scheduler.stoppedPackages.isEmpty())
+        assertTrue(fixture.store.diagnostics.none { "Startup reconciliation failed" in it })
+        assertEquals(0, fixture.module.enableCalls)
+        assertTrue(fixture.shell.commands.none { "umount " in it || "rule del" in it || "rule add" in it })
+
+        fixture.reader.state = fixture.initial.copy(baseSha256 = state.patchedSha256)
+        val retry = coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+        assertFalse(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+        assertEquals(4, reads)
+        assertEquals(state, fixture.store.committed)
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "preflight_stable=" in it })
+    }
+
+    @Test
+    fun `a missing mount waits for package identity before stopping the app`() = runBlocking {
+        checkIdentityRetry(afterCleanup = false) { reader.state = initial.copy(versionCode = null) }
+        checkIdentityRetry(afterCleanup = false) { reader.state = initial.copy(signerSha256 = null) }
+    }
+
+    @Test
+    fun `a failed package read before reconciliation does not stop the app`() = runBlocking {
+        checkIdentityRetry(afterCleanup = false) { reader.readFailures = 1 }
+    }
+
+    @Test
+    fun `reconciliation checks a moved APK again before stopping the app`() = runBlocking {
+        checkTargetChangeBeforeCleanup()
+    }
+
+    @Test
+    fun `a moved APK for the remaining owner is checked at the stop boundary`() = runBlocking {
+        checkTargetChangeBeforeCleanup(remainingOwner = true)
+    }
+
+    @Test
+    fun `a competing redirect added after preflight blocks the first stop`() = runBlocking {
+        checkTargetChangeBeforeCleanup(moved = false)
+    }
+
+    @Test
+    fun `an unclaimed new target requires fresh transaction preparation`() = runBlocking {
+        checkTargetChangeBeforeCleanup(conflict = false)
+    }
+
+    @Test
+    fun `a moved target during the stop prevents cleanup on stale paths`() = runBlocking {
+        checkTargetChangeBeforeCleanup(duringStop = true)
+    }
+
+    private suspend fun checkTargetChangeBeforeCleanup(
+        remainingOwner: Boolean = false,
+        moved: Boolean = true,
+        conflict: Boolean = true,
+        duringStop: Boolean = false
+    ) {
+        for (target in listOf(null, PACKAGE)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial)
+            fixture.store.committed = state
+            fixture.verifier.transientVerifyFailures = 1
+            fixture.verifier.rootVerifyFailure = IllegalStateException("missing mount")
+            if (remainingOwner) {
+                fixture.reader.state = RootPackageState(PACKAGE, 0, installed = false)
+                fixture.reader.installedUsers = setOf(10)
+                fixture.shell.otherUserPaths = listOf(state.stockPath)
+            }
+            val path = if (moved) "/data/app/moved/base.apk" else state.stockPath
+            val change = {
+                if (remainingOwner) fixture.shell.otherUserPaths = listOf(path)
+                else fixture.reader.state = fixture.initial.copy(basePath = path)
+                if (conflict) fixture.verifier.conflictingTarget = path
+            }
+            if (duringStop) fixture.reader.onNextStopCheck = change
+            else fixture.store.onStoppingApp = change
+
+            val result = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+
+            assertTrue(fixture.store.activeWrites.any { it.phase == RootMountPhase.STOPPING_APP })
+            assertEquals(if (duringStop) 1 else 0, fixture.shell.commands.count { "force-stop" in it }, "$result")
+            assertEquals(0, fixture.verifier.removeCalls)
+            assertEquals(0, fixture.verifier.mountCalls)
+            assertFalse(fixture.store.activeExists(PACKAGE))
+            assertEquals(state, fixture.store.committed)
+            assertFalse(fixture.module.disabled)
+            if (conflict) assertTrue(path in assertIs<RootMountResult.Failure>(result).message)
+            else assertIs<RootMountResult.Busy>(result)
+        }
+    }
+
+    @Test
+    fun `identity lost at the first reconciliation stop leaves the app running`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.RECONCILE)) { phase ->
+            if (phase == RootMountPhase.STOPPING_APP) fixture.reader.state = fixture.initial.copy(signerSha256 = null)
+        }
+
+        assertIs<RootMountResult.Busy>(result)
+        assertTrue(fixture.shell.commands.none { "force-stop" in it })
+        assertFalse(fixture.store.activeExists(PACKAGE))
+        assertEquals(state, fixture.store.committed)
+        assertEquals(0, fixture.verifier.removeCalls)
+    }
+
+    @Test
+    fun `identity lost after mount cleanup cannot require repatching`() = runBlocking {
+        checkIdentityRetry(afterCleanup = true) { reader.state = initial.copy(versionCode = null) }
+        checkIdentityRetry(afterCleanup = true) { reader.state = initial.copy(signerSha256 = null) }
+    }
+
+    @Test
+    fun `failed reads after mount cleanup defer without rollback`() = runBlocking {
+        checkIdentityRetry(afterCleanup = true) { reader.readFailures = 1 }
+        checkIdentityRetry(afterCleanup = true) { reader.failNextUserQuery = true }
+    }
+
+    private suspend fun checkIdentityRetry(afterCleanup: Boolean, loseIdentity: Fixture.() -> Unit) {
+        for (target in listOf(null, PACKAGE)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial)
+            fixture.store.committed = state
+            fixture.scheduler.tracked += PACKAGE
+            fixture.verifier.transientVerifyFailures = 2
+            fixture.verifier.rootVerifyFailure = IllegalStateException("root mount is missing")
+            if (afterCleanup) fixture.verifier.onRemove = { fixture.loseIdentity() } else fixture.loseIdentity()
+
+            val result = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+
+            assertIs<RootMountResult.Busy>(result)
+            assertEquals(state, fixture.store.committed)
+            assertFalse(fixture.store.activeExists(PACKAGE))
+            assertFalse(fixture.module.disabled)
+            assertTrue(fixture.scheduler.stoppedPackages.isEmpty())
+            assertEquals(0, fixture.verifier.mountCalls)
+            assertEquals(if (afterCleanup) 1 else 0, fixture.verifier.removeCalls)
+            assertEquals(if (afterCleanup) 1 else 0, fixture.shell.commands.count { "force-stop" in it })
+            if (!afterCleanup) assertTrue(fixture.store.activeWrites.isEmpty())
+
+            fixture.reader.state = fixture.initial
+            fixture.verifier.onRemove = null
+            val retry = fixture.coordinator.reconcileCommittedTransactions(0, target)[PACKAGE]
+            assertTrue(assertIs<RootMountResult.Success>(retry).automaticallyRemounted)
+            assertEquals(1, fixture.verifier.mountCalls)
+            assertEquals(true, fixture.store.committed?.active)
+        }
+    }
+
+    @Test
+    fun `a confirmed second owner still requires cleanup without local signer metadata`() = runBlocking {
+        val fixture = Fixture()
+        fixture.store.committed = committed(fixture.initial)
+        fixture.reader.installedUsers = setOf(0, 10)
+        fixture.reader.state = fixture.initial.copy(signerSha256 = null)
+
+        val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+
+        assertIs<RootMountResult.RequiresRepatch>(result)
+        assertEquals(1, fixture.verifier.removeCalls)
+        assertTrue(fixture.module.disabled)
     }
 
     @Test
@@ -3689,6 +6593,80 @@ class RootMountTransactionCoordinatorTest {
         val failure = assertIs<RootMountResult.Failure>(result)
         assertTrue(failure.message.contains("module enable failed"))
         assertTrue(fixture.store.diagnostics.any { it.contains("Startup reconciliation failed") })
+    }
+
+    @Test
+    fun `cleanup checks the APK still installed for another user before stopping it`() = runBlocking {
+        val fixture = Fixture()
+        val previous = committed(fixture.initial)
+        fixture.store.committed = previous
+        fixture.reader.state = RootPackageState(PACKAGE, 0, installed = false)
+        fixture.reader.installedUsers = setOf(10)
+        val moved = previous.copy(stockPath = "/data/app/moved/base.apk")
+        fixture.shell.otherUserPaths = listOf(moved.stockPath)
+        val coordinator = fixture.withRedirect(moved, "/other.apk")
+
+        val result = coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it })
+        assertTrue(moved.stockPath in assertIs<RootMountResult.Failure>(result).message)
+        assertEquals(previous, fixture.store.committed)
+        assertFalse(fixture.module.disabled)
+    }
+
+    @Test
+    fun `split only owner listing defers cleanup until the moved redirect can be checked`() = runBlocking {
+        checkIncompleteOwnerPaths("split_en.apk", "split_fr.apk")
+    }
+
+    @Test
+    fun `one named split cannot authorize stopping a remaining owner`() = runBlocking {
+        checkIncompleteOwnerPaths("base.config.apk")
+        checkIncompleteOwnerPaths("feature.apk")
+    }
+
+    private suspend fun checkIncompleteOwnerPaths(vararg splits: String) {
+        val fixture = Fixture()
+        val previous = committed(fixture.initial)
+        fixture.store.committed = previous
+        fixture.reader.state = RootPackageState(PACKAGE, 0, installed = false)
+        fixture.reader.installedUsers = setOf(10)
+        val moved = previous.copy(stockPath = "/data/app/moved/base.apk")
+        val coordinator = fixture.withRedirect(moved, "/other.apk")
+        fixture.shell.otherUserPaths = splits.map { "/data/app/moved/$it" }
+
+        val first = coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertTrue(fixture.shell.commands.none { "force-stop" in it }, "Unexpected stop: $first")
+        assertIs<RootMountResult.Busy>(first)
+        fixture.shell.otherUserPaths += moved.stockPath
+        val retry = coordinator.reconcileCommittedTransactions(0)[PACKAGE]
+        assertTrue(moved.stockPath in assertIs<RootMountResult.Failure>(retry).message)
+        assertTrue(fixture.shell.commands.none { "force-stop" in it || "rule del" in it || "umount " in it })
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertEquals(previous, fixture.store.committed)
+        assertFalse(fixture.module.disabled)
+    }
+
+    @Test
+    fun `remaining user cleanup needs a readable current path and stops only that owner`() = runBlocking {
+        val fixture = Fixture()
+        fixture.store.committed = committed(fixture.initial)
+        fixture.reader.state = RootPackageState(PACKAGE, 0, installed = false)
+        fixture.reader.installedUsers = setOf(10)
+
+        val blocked = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertIs<RootMountResult.Busy>(blocked)
+        assertTrue(fixture.shell.commands.none { "force-stop" in it })
+        assertEquals(0, fixture.verifier.removeCalls)
+        assertFalse(fixture.module.disabled)
+
+        fixture.shell.otherUserPaths = listOf("/data/app/moved/base.apk")
+        val result = fixture.coordinator.reconcileCommittedTransactions(0, PACKAGE)[PACKAGE]
+        assertIs<RootMountResult.RequiresRepatch>(result)
+        assertTrue(fixture.shell.commands.any { "force-stop --user 10" in it })
+        assertTrue(fixture.shell.commands.none { "force-stop --user 0" in it })
+        assertEquals(1, fixture.verifier.removeCalls)
+        assertTrue(fixture.module.disabled)
     }
 
     @Test
@@ -3785,7 +6763,10 @@ class RootMountTransactionCoordinatorTest {
         Unit
     }
 
-    private class Fixture(val initial: RootPackageState = defaultState()) {
+    private class Fixture(
+        val initial: RootPackageState = defaultState(),
+        preferNoMountSetting: suspend () -> Boolean = { true }
+    ) {
         val shell = FakeShell()
         val reader = FakePackageReader(initial)
         val verifier = FakeVerifier(reader)
@@ -3802,7 +6783,8 @@ class RootMountTransactionCoordinatorTest {
             module,
             installer,
             lock,
-            scheduler
+            scheduler,
+            preferNoMountSetting
         )
 
         fun artifact(name: String, version: Long, hash: String): Pair<File, RootArtifactState> {
@@ -3845,8 +6827,19 @@ class RootMountTransactionCoordinatorTest {
         val commands = mutableListOf<String>()
         var cancelOnceOn: String? = null
         var failOnceOn: String? = null
+        var otherUserPaths = emptyList<String>()
+        var bootId: String? = FIRST_BOOT
         override suspend fun run(command: String): RootCommandResult {
             commands += command
+            if (command == "cat /proc/sys/kernel/random/boot_id") {
+                return RootCommandResult(if (bootId == null) 1 else 0, listOfNotNull(bootId), emptyList())
+            }
+            if (command == "cat /proc/self/mountinfo") {
+                return RootCommandResult(0, listOf(ROOT_MOUNT), emptyList())
+            }
+            if (command.startsWith("pm path --user 10 ")) {
+                return RootCommandResult(0, otherUserPaths.map { "package:$it" }, emptyList())
+            }
             cancelOnceOn?.takeIf(command::contains)?.let {
                 cancelOnceOn = null
                 throw CancellationException("cancelled during $it")
@@ -3870,6 +6863,8 @@ class RootMountTransactionCoordinatorTest {
         var stopChecks = 0
         var lastExpected: RootPackageState? = null
         var installedUsers: Set<Int>? = null
+        var failNextUserQuery = false
+        var failNextProcessQuery = false
         var running = emptyList<Int>()
         val runningResults = ArrayDeque<List<Int>>()
         val inspectedPaths = mutableListOf<String>()
@@ -3882,8 +6877,13 @@ class RootMountTransactionCoordinatorTest {
             }
             return state
         }
-        override suspend fun installedUserIds(packageName: String): Set<Int> =
-            installedUsers ?: if (state.installed) setOf(state.userId) else emptySet()
+        override suspend fun installedUserIds(packageName: String): Set<Int> {
+            if (failNextUserQuery) {
+                failNextUserQuery = false
+                error("PackageManager user query failed")
+            }
+            return installedUsers ?: if (state.installed) setOf(state.userId) else emptySet()
+        }
         override fun inspect(file: File): RootArtifactState {
             inspectedPaths += file.absolutePath
             return requireNotNull(artifacts[file.absolutePath])
@@ -3896,15 +6896,41 @@ class RootMountTransactionCoordinatorTest {
             }
             return state
         }
-        override suspend fun runningPids(packageName: String): List<Int> =
-            if (runningResults.isEmpty()) running else runningResults.removeFirst()
+        override suspend fun runningPids(packageName: String): List<Int> {
+            if (failNextProcessQuery) {
+                failNextProcessQuery = false
+                throw RootCommandException("Inspect processes", RootCommandResult(1, emptyList(), emptyList()))
+            }
+            return if (runningResults.isEmpty()) running else runningResults.removeFirst()
+        }
+        var onNextStopCheck: (() -> Unit)? = null
         override suspend fun waitUntilStopped(packageName: String, timeoutMs: Long): Boolean {
             stopChecks++
+            onNextStopCheck?.also { onNextStopCheck = null }?.invoke()
             return if (stopResults.isEmpty()) stops else stopResults.removeFirst()
         }
     }
 
     private class FakeStore : RootTransactionStorage {
+        val activations = mutableListOf<Pair<String, String>>()
+        override suspend fun recordNoMountActivation(packageName: String, transactionId: String) {
+            check(checkpointFailure != "activation")
+            activations += packageName to transactionId
+        }
+
+        var pendingBootStop = false
+        var checkpointFailure: String? = null
+        override suspend fun pendingBootStop(packageName: String, transactionId: String): String? {
+            check(checkpointFailure != "read")
+            return if (pendingBootStop && committed?.transactionId == transactionId) "unfinished" else null
+        }
+
+        override suspend fun acknowledgeBootStop(packageName: String, checkpoint: String) {
+            check(checkpointFailure != "ack")
+            check(checkpoint == "unfinished")
+            pendingBootStop = false
+        }
+
         var active: RootMountJournal? = null
         var committed: RootCommittedState? = null
         var corruptActive = false
@@ -3913,6 +6939,7 @@ class RootMountTransactionCoordinatorTest {
         var clearActiveFailure: Throwable? = null
         var incompletePackages: List<String>? = null
         var writeActiveFailureOnceWhen: ((RootMountJournal) -> Boolean)? = null
+        var onStoppingApp: (() -> Unit)? = null
         var completeFailureAfterDurableWriteOnce: Throwable? = null
         val diagnostics = mutableListOf<String>()
         val activeWrites = mutableListOf<RootMountJournal>()
@@ -3926,6 +6953,7 @@ class RootMountTransactionCoordinatorTest {
             }
             active = journal
             activeWrites += journal
+            if (journal.phase == RootMountPhase.STOPPING_APP) onStoppingApp?.invoke()
         }
         override suspend fun readActive(packageName: String): RootMountJournal? {
             readActiveFailure?.let { throw it }
@@ -3941,7 +6969,10 @@ class RootMountTransactionCoordinatorTest {
             committed = null
             corruptCommitted = false
         }
-        override suspend fun writeCommitted(state: RootCommittedState) { committed = state }
+        override suspend fun writeCommitted(state: RootCommittedState) {
+            check(checkpointFailure != state.status) { "Committed state write failed" }
+            committed = state
+        }
         override suspend fun readCommitted(packageName: String): RootCommittedState? = committed
         override suspend fun committedExists(packageName: String): Boolean =
             corruptCommitted || committed != null
@@ -3975,6 +7006,7 @@ class RootMountTransactionCoordinatorTest {
 
     private class FakeModule(private val reader: FakePackageReader) : RootModuleStorage {
         var stageCalls = 0
+        var onStage: ((String, File, String) -> Unit)? = null
         var snapshotCalls = 0
         var stockSnapshotCalls = 0
         var ensureSpaceCalls = 0
@@ -3999,6 +7031,7 @@ class RootMountTransactionCoordinatorTest {
         var enableCalls = 0
         val enableRepairPayloads = mutableListOf<Boolean>()
         var enableFailure: Throwable? = null
+        var updateStateFailureOnceWhen: ((RootCommittedState) -> Boolean)? = null
         val updatedStates = mutableListOf<RootCommittedState>()
         override suspend fun ensureRollbackSpace(packageName: String, stockPaths: List<String>, incomingBytes: Long) {
             ensureSpaceCalls++
@@ -4013,6 +7046,7 @@ class RootMountTransactionCoordinatorTest {
             return snapshotHash
         }
         var installedStockPathsForRestore: List<String>? = null
+        var copiedPayloads: List<File> = emptyList()
 
         override suspend fun copyCommittedPayloads(
             state: RootCommittedState,
@@ -4020,7 +7054,7 @@ class RootMountTransactionCoordinatorTest {
             installedStockPaths: List<String>
         ): List<File> {
             installedStockPathsForRestore = installedStockPaths
-            return emptyList()
+            return copiedPayloads
         }
 
         override suspend fun snapshotInactive(state: RootCommittedState): String? =
@@ -4059,17 +7093,27 @@ class RootMountTransactionCoordinatorTest {
             label: String,
             patchedApk: File,
             compatible: RootPackageState,
-            patchedHash: String
+            patchedHash: String,
+            preferNoMount: Boolean
         ): String {
             stageCalls++
+            onStage?.invoke(transactionId, patchedApk, patchedHash)
             return RootPaths.moduleApk(packageName)
         }
         override suspend fun updateState(state: RootCommittedState) {
+            if (updateStateFailureOnceWhen?.invoke(state) == true) {
+                updateStateFailureOnceWhen = null
+                throw IllegalStateException("module state write failed")
+            }
             updatedStates += state
         }
         override suspend fun restorePrevious(packageName: String): Boolean {
             restoreCalls++
             return restoreResult
+        }
+        val verifiedRedirects = mutableListOf<Boolean>()
+        override suspend fun recordVerifiedMount(packageName: String, redirected: Boolean) {
+            verifiedRedirects += redirected
         }
         override suspend fun enable(packageName: String, repairPayloads: Boolean) {
             enableCalls++
@@ -4138,6 +7182,7 @@ class RootMountTransactionCoordinatorTest {
     }
 
     private class FakeVerifier(private val reader: FakePackageReader) : RootMountVerification {
+        var redirected = false
         var verifyCalls = 0
         var rootVerifyCalls = 0
         var processVerifyCalls = 0
@@ -4155,8 +7200,16 @@ class RootMountTransactionCoordinatorTest {
         var processVerifyFailure: Throwable? = null
         var stockProcessVerifyFailure: Throwable? = null
         var clearFailure: Throwable? = null
+        var conflictingTarget: String? = null
+        var ownershipFailure: Throwable? = null
+        var onMount: (suspend (RootCommittedState) -> Unit)? = null
+        override suspend fun checkRedirectOwnership(packageName: String, targets: Set<String>) {
+            ownershipFailure?.let { throw it }
+            check(conflictingTarget !in targets) { "A conflicting NoMount rule redirects $conflictingTarget" }
+        }
         override suspend fun mountEverywhere(expected: RootCommittedState) {
             mountCalls++
+            onMount?.invoke(expected)
         }
         override suspend fun findUrvMounts(packageName: String, extraTargets: Set<String>): List<MountInfoEntry> = mounts.toList()
         override suspend fun verifyTargetsClear(targets: Set<String>) {
@@ -4173,19 +7226,19 @@ class RootMountTransactionCoordinatorTest {
             onRemove?.invoke()
             return emptyList()
         }
-        override suspend fun verifyRootMounted(expected: RootCommittedState): RootPackageState {
+        override suspend fun verifyRootMounted(expected: RootCommittedState): VerifiedRootMount {
             rootVerifyCalls++
             rootVerifyFailure?.let { throw it }
-            return reader.state
+            return VerifiedRootMount(reader.state, redirected)
         }
-        override suspend fun verifyMounted(expected: RootCommittedState): RootPackageState {
+        override suspend fun verifyMounted(expected: RootCommittedState): VerifiedRootMount {
             verifyCalls++
             if (transientVerifyFailures > 0) {
                 transientVerifyFailures--
                 throw IllegalStateException("transient namespace verification failure")
             }
             verifyFailure?.let { throw it }
-            return reader.state
+            return VerifiedRootMount(reader.state, redirected)
         }
         override suspend fun verifyProcessMounted(expected: RootCommittedState, pids: List<Int>) {
             processVerifyCalls++
@@ -4208,9 +7261,11 @@ class RootMountTransactionCoordinatorTest {
         var releaseCalls = 0
         var acquireFailure: Throwable? = null
         var releaseFailure: Throwable? = null
+        var onAcquire: (() -> Unit)? = null
         var onRelease: (() -> Unit)? = null
         override suspend fun acquire(packageName: String, transactionId: String): RootLockHandle {
             acquireFailure?.let { throw it }
+            onAcquire?.invoke()
             return RootLockHandle(
                 packageName,
                 "/lock",
@@ -4248,6 +7303,9 @@ class RootMountTransactionCoordinatorTest {
 
     private companion object {
         const val PACKAGE = "com.example.app"
+        const val ROOT_MOUNT = "1 0 0:1 / / rw - rootfs rootfs rw"
+        const val FIRST_BOOT = "43a8d5ea-3c4f-4936-938b-d6c44a7c343e"
+        const val NEXT_BOOT = "7a70fec9-6312-4387-92a6-9806e22e925a"
 
         fun splitState(): RootPackageState {
             val paths = listOf("/data/app/$PACKAGE/split_config.en.apk", "/data/app/$PACKAGE/split_config.arm64_v8a.apk")

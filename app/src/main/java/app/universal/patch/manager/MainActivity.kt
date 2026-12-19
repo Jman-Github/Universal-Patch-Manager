@@ -126,6 +126,8 @@ import app.universal.patch.manager.ui.theme.UpmTheme
 import app.universal.patch.manager.ui.theme.Theme
 import app.universal.patch.manager.ui.viewmodel.BatchPatcherViewModel
 import app.universal.patch.manager.ui.viewmodel.DashboardViewModel
+import app.universal.patch.manager.ui.viewmodel.InstalledAppInfoViewModel
+import app.universal.patch.manager.ui.viewmodel.InstalledAppsViewModel
 import app.universal.patch.manager.ui.viewmodel.MainViewModel
 import app.universal.patch.manager.ui.viewmodel.PatcherViewModel
 import app.universal.patch.manager.ui.viewmodel.PatchesSelectorViewModel
@@ -822,6 +824,17 @@ private fun ReVancedManager(
 
         composable<InstalledApplicationInfo> {
             val data = it.toRoute<InstalledApplicationInfo>()
+            // Details has its own store. Share only the indicator state of the dashboard underneath it.
+            val dashboardEntry = remember(it) {
+                try {
+                    navController.getBackStackEntry(Dashboard)
+                } catch (_: IllegalArgumentException) {
+                    null // An exiting destination can outlive its back stack entry.
+                }
+            }
+            val dashboardApps = dashboardEntry?.let { owner ->
+                koinViewModel<InstalledAppsViewModel>(viewModelStoreOwner = owner)
+            }
 
             InstalledAppInfoScreen(
                 onPatchClick = {
@@ -839,7 +852,11 @@ private fun ReVancedManager(
                     )
                 },
                 onBackClick = navController::popBackStack,
-                viewModel = koinViewModel { parametersOf(data.packageName) },
+                viewModel = koinViewModel {
+                    parametersOf(
+                        InstalledAppInfoViewModel.Request(data.packageName, dashboardMounts = dashboardApps?.mountIndicators)
+                    )
+                },
                 initialAction = data.action
             )
         }

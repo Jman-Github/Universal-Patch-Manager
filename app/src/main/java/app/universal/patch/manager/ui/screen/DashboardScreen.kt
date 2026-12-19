@@ -157,8 +157,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
 import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.installer.InstallerManager
@@ -220,6 +224,7 @@ import app.universal.patch.manager.ui.viewmodel.MountWarningReason
 import app.universal.patch.manager.ui.viewmodel.NewPluginNotification
 import app.universal.patch.manager.ui.viewmodel.SplitMergeState
 import app.universal.patch.manager.ui.viewmodel.SplitMergeStepStatus
+import app.universal.patch.manager.ui.viewmodel.matchesActionRow
 import app.universal.patch.manager.util.RequestInstallAppsContract
 import app.universal.patch.manager.util.AppInfo
 import app.universal.patch.manager.util.BundleDeepLink
@@ -234,6 +239,7 @@ import app.universal.patch.manager.util.isAllowedPatchBundleFile
 import app.universal.patch.manager.util.isAllowedSplitArchiveFile
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.savedAppBasePackage
+import app.universal.patch.manager.util.supportsRootMount
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import java.io.File
@@ -264,6 +270,73 @@ enum class DashboardPage(
 private enum class BundleProgressBannerType {
     IMPORT,
     UPDATE,
+}
+
+internal enum class DashboardRemoval { USE_STOCK, UNINSTALL }
+
+// Repatch can replace the APK without changing its package or version. Only sorting is cosmetic.
+internal fun InstalledApp.dashboardActionKey() = copy(sortOrder = 0)
+
+internal fun dashboardInstallKey(
+    selected: InstalledApp?,
+    current: InstalledApp?,
+    cached: InstalledApp?,
+    displayedVersionCode: Long? = null
+): InstalledApp? {
+    val code = cached?.versionCode ?: displayedVersionCode
+    return selected?.takeIf { it.matchesActionRow(current, code) && it.matchesActionRow(cached, code) }
+        ?.dashboardActionKey()
+}
+
+internal fun InstalledApp.matchesDashboardStore(key: InstalledApp, cached: InstalledApp?, loaded: Boolean) =
+    dashboardActionKey() == key && (cached?.dashboardActionKey() == key || (cached == null && !loaded))
+
+// Installing or uninstalling changes the model's row, not its key in the store.
+// Replace a stale slot on the next click, not on recomposition or while a mount is busy.
+private class DashboardActionStores : ViewModel() {
+    class Store(val key: InstalledApp) : ViewModelStoreOwner {
+        override val viewModelStore = ViewModelStore()
+        var model: InstalledAppInfoViewModel? = null
+    }
+
+    private val stores = mutableMapOf<Pair<String, InstallType>, Store>()
+
+    fun select(app: InstalledApp): Store? {
+        val slot = app.currentPackageName to app.installType
+        stores[slot]?.let { store ->
+            val model = store.model
+            if (app.matchesDashboardStore(store.key, model?.installedApp, model?.hasLoadedAppInfo == true)) {
+                return store
+            }
+            if (model?.isRootMountBusy == true) return null
+            store.viewModelStore.clear()
+        }
+        return Store(app.dashboardActionKey()).also { stores[slot] = it }
+    }
+
+    override fun onCleared() {
+        stores.values.forEach { it.viewModelStore.clear() }
+        stores.clear()
+    }
+}
+
+private fun InstalledApp.isDashboardMount() =
+    installType == InstallType.MOUNT && supportsRootMount(currentPackageName)
+
+internal fun dashboardRemoval(
+    selected: InstalledApp?,
+    current: InstalledApp?,
+    cached: InstalledApp?,
+    displayedVersionCode: Long? = null
+): DashboardRemoval? {
+    if (selected == null || current == null || current.currentPackageName != cached?.currentPackageName) {
+        return null
+    }
+    val code = cached.versionCode ?: displayedVersionCode
+    if (!selected.matchesActionRow(current, code)) return null
+    // Another saved variant can replace the row without refreshing this package's detail model.
+    if (current.isDashboardMount()) return DashboardRemoval.USE_STOCK
+    return DashboardRemoval.UNINSTALL.takeIf { selected.matchesActionRow(cached, code) }
 }
 
 @SuppressLint("BatteryLife")
@@ -510,7 +583,10 @@ fun DashboardScreen(
         profilesSearchActive = false
         profilesSearchQuery = ""
     }
-    var quickActionPackage by remember { mutableStateOf<String?>(null) }
+    val quickActionStores = viewModel { DashboardActionStores() }
+    var quickActionStore by remember { mutableStateOf<DashboardActionStores.Store?>(null) }
+    var quickActionSelection by remember { mutableStateOf<InstalledApp?>(null) }
+    val quickActionPackage = quickActionSelection?.currentPackageName
     var pendingQuickAction by remember { mutableStateOf<InstalledAppAction?>(null) }
     var showQuickExportPicker by remember { mutableStateOf(false) }
     var quickExportDialogState by remember { mutableStateOf<QuickExportDialogState?>(null) }
@@ -519,9 +595,7 @@ fun DashboardScreen(
     var showQuickDeleteDialog by remember { mutableStateOf(false) }
     var quickDeleteIsEntry by remember { mutableStateOf(false) }
     var quickDeleteApp by remember { mutableStateOf<InstalledApp?>(null) }
-    var showQuickSavedUninstallDialog by remember { mutableStateOf(false) }
-    var showQuickInstallerPicker by remember { mutableStateOf(false) }
-    var quickMountPromptMode by remember { mutableStateOf<SavedAppMountPromptMode?>(null) }
+    var quickSavedUninstallApp by remember { mutableStateOf<InstalledApp?>(null) }
     var showQuickRootDiagnosticsActionsDialog by rememberSaveable { mutableStateOf(false) }
     var showQuickRootDiagnosticsExportPicker by rememberSaveable { mutableStateOf(false) }
     var quickRootDiagnosticsExportFileDialogState by remember {
@@ -648,8 +722,24 @@ fun DashboardScreen(
     val quickActionApp = remember(quickActionPackage, installedApps) {
         quickActionPackage?.let { pkg -> installedApps.firstOrNull { it.currentPackageName == pkg } }
     }
-    val quickActionViewModel = quickActionPackage?.let { pkg ->
-        koinViewModel<InstalledAppInfoViewModel>(key = "quick-action-$pkg") { parametersOf(pkg) }
+    val quickActionViewModel = quickActionStore?.let { store ->
+        val app = checkNotNull(quickActionSelection)
+        val model = koinViewModel<InstalledAppInfoViewModel>(
+            viewModelStoreOwner = store,
+            key = app.currentPackageName
+        ) { parametersOf(InstalledAppInfoViewModel.Request(app.currentPackageName, quickAction = true)) }
+        SideEffect { store.model = model }
+        model
+    }
+    val quickInstallKey = dashboardInstallKey(
+        quickActionSelection,
+        quickActionApp,
+        quickActionViewModel?.installedApp,
+        quickActionViewModel?.displayedVersionCode
+    )
+    var showQuickInstallerPicker by remember(quickInstallKey, quickActionViewModel) { mutableStateOf(false) }
+    var quickMountPromptMode by remember(quickInstallKey, quickActionViewModel) {
+        mutableStateOf<SavedAppMountPromptMode?>(null)
     }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(
@@ -745,7 +835,7 @@ fun DashboardScreen(
             onDismiss = { quickMountPromptMode = null },
             onMount = {
                 quickMountPromptMode = null
-                actionViewModel.mountOrUnmount()
+                actionViewModel.remountSavedInstallation()
             },
             onChooseDifferentInstaller = {
                 quickMountPromptMode = null
@@ -922,18 +1012,24 @@ fun DashboardScreen(
         )
     }
 
-    LaunchedEffect(
-        quickActionViewModel?.installedApp?.currentPackageName,
-        quickActionViewModel?.isMounted,
-        quickActionViewModel?.supportsRootMount
-    ) {
-        val app = quickActionViewModel?.installedApp ?: return@LaunchedEffect
-        val packageName = app.currentPackageName
-        if (app.installType == InstallType.MOUNT && quickActionViewModel.supportsRootMount) {
-            installedAppsViewModel.mountedOnDeviceMap[packageName] =
-                quickActionViewModel.isMounted
-        } else {
-            installedAppsViewModel.mountedOnDeviceMap.remove(packageName)
+    // A quick action can reuse a cached model. Only forward fresh observations and actions.
+    // Selecting another app does not cancel work in the previous model's viewModelScope.
+    var observedQuickActions by remember(installedAppsViewModel) {
+        mutableStateOf(emptySet<InstalledAppInfoViewModel>())
+    }
+    val activeQuickActions = buildSet<InstalledAppInfoViewModel> {
+        quickActionViewModel?.let { add(it) }
+        observedQuickActions.filterTo(this) { it.isRootMountBusy }
+    }
+    DisposableEffect(activeQuickActions, installedAppsViewModel) {
+        observedQuickActions = activeQuickActions
+        activeQuickActions.forEach { model ->
+            model.quickMounts = installedAppsViewModel.mountIndicators
+        }
+        onDispose {
+            activeQuickActions.forEach { model ->
+                model.quickMounts = null
+            }
         }
     }
 
@@ -1493,12 +1589,25 @@ fun DashboardScreen(
 
     LaunchedEffect(
         pendingQuickAction,
+        quickInstallKey,
+        quickActionViewModel,
+        quickActionViewModel?.hasLoadedAppInfo,
         quickActionViewModel?.installedApp,
         quickActionViewModel?.appliedPatches
     ) {
         val action = pendingQuickAction ?: return@LaunchedEffect
         val actionViewModel = quickActionViewModel ?: return@LaunchedEffect
-        val actionApp = actionViewModel.installedApp ?: return@LaunchedEffect
+        val actionApp = actionViewModel.installedApp
+        if (actionApp == null) {
+            if (actionViewModel.hasLoadedAppInfo) pendingQuickAction = null
+            return@LaunchedEffect
+        }
+        if (quickInstallKey == null &&
+            (action == InstalledAppAction.INSTALL_OR_UPDATE || action == InstalledAppAction.REPAIR_ROOT_MOUNT)
+        ) {
+            pendingQuickAction = null
+            return@LaunchedEffect
+        }
 
         when (action) {
             InstalledAppAction.OPEN -> {
@@ -1514,8 +1623,10 @@ fun DashboardScreen(
                     actionApp.installType == InstallType.MOUNT &&
                     actionViewModel.supportsRootMount
                 ) {
+                    // The list refreshes on resume, but the cached details model can predate Use stock.
+                    val mounted = installedAppsViewModel.mountedOnDeviceMap[actionApp.currentPackageName] == true
                     if (chooseInstallerPerInstall) {
-                        if (actionViewModel.isMounted) {
+                        if (mounted) {
                             if (!actionViewModel.rootInstaller.hasRootAccess()) {
                                 androidContext.toast(androidContext.getString(R.string.installer_status_requires_root))
                             } else {
@@ -1525,7 +1636,7 @@ fun DashboardScreen(
                             quickMountPromptMode = SavedAppMountPromptMode.MOUNT_OR_INSTALL
                         }
                     } else if (!actionViewModel.primaryInstallerIsMount) {
-                        val mountAction = if (actionViewModel.isMounted) {
+                        val mountAction = if (mounted) {
                             MountWarningAction.UPDATE
                         } else {
                             MountWarningAction.INSTALL
@@ -1535,11 +1646,7 @@ fun DashboardScreen(
                             MountWarningReason.PRIMARY_NOT_MOUNT_FOR_MOUNT_APP
                         )
                     } else {
-                        if (actionViewModel.isMounted) {
-                            actionViewModel.remountSavedInstallation()
-                        } else {
-                            actionViewModel.mountOrUnmount()
-                        }
+                        actionViewModel.remountSavedInstallation()
                     }
                 } else if (chooseInstallerPerInstall) {
                     showQuickInstallerPicker = true
@@ -1570,23 +1677,24 @@ fun DashboardScreen(
                 pendingQuickAction = null
             }
             InstalledAppAction.UNINSTALL -> {
-                if (
-                    actionApp.installType == InstallType.MOUNT &&
-                    actionViewModel.supportsRootMount
-                ) {
-                    actionViewModel.unmountSavedInstallation()
-                } else if (
-                    actionViewModel.primaryInstallerIsMount &&
-                    actionViewModel.supportsRootMount
-                ) {
-                    actionViewModel.showMountWarning(
-                        MountWarningAction.UNINSTALL,
-                        MountWarningReason.PRIMARY_IS_MOUNT_FOR_NON_MOUNT_APP
-                    )
-                } else {
-                    showQuickSavedUninstallDialog = true
-                }
                 pendingQuickAction = null
+                val removal = dashboardRemoval(
+                    quickActionSelection, quickActionApp, actionApp, actionViewModel.displayedVersionCode
+                )
+                when (removal) {
+                    DashboardRemoval.USE_STOCK -> actionViewModel.unmountSavedInstallation(quickActionApp)
+                    DashboardRemoval.UNINSTALL -> {
+                        if (actionViewModel.primaryInstallerIsMount && actionViewModel.supportsRootMount) {
+                            actionViewModel.showMountWarning(
+                                MountWarningAction.UNINSTALL,
+                                MountWarningReason.PRIMARY_IS_MOUNT_FOR_NON_MOUNT_APP
+                            )
+                        } else {
+                            quickSavedUninstallApp = quickActionSelection
+                        }
+                    }
+                    null -> Unit
+                }
             }
             InstalledAppAction.DELETE -> {
                 showQuickDeleteDialog = true
@@ -2203,12 +2311,17 @@ fun DashboardScreen(
 
 
 
-    if (showQuickSavedUninstallDialog) {
+    quickSavedUninstallApp?.let { selected ->
         ConfirmDialog(
-            onDismiss = { showQuickSavedUninstallDialog = false },
+            onDismiss = { quickSavedUninstallApp = null },
             onConfirm = {
-                showQuickSavedUninstallDialog = false
-                quickActionViewModel?.uninstallSavedInstallation()
+                quickSavedUninstallApp = null
+                val removal = dashboardRemoval(
+                    selected, quickActionApp, quickActionViewModel?.installedApp, quickActionViewModel?.displayedVersionCode
+                )
+                if (removal == DashboardRemoval.UNINSTALL) {
+                    quickActionViewModel?.uninstallSavedInstallation(selected)
+                }
             },
             title = stringResource(R.string.saved_app_uninstall_title),
             description = stringResource(R.string.saved_app_uninstall_description),
@@ -3015,9 +3128,12 @@ fun DashboardScreen(
                                         }
                                         return@InstalledAppsScreen
                                     }
-                                    quickActionPackage = app.currentPackageName
-                                    pendingQuickAction = null
-                                    pendingQuickAction = action
+                                    quickActionStores.select(app)?.let { store ->
+                                        quickActionStore = store
+                                        quickActionSelection = app
+                                        pendingQuickAction = null
+                                        pendingQuickAction = action
+                                    }
                                 },
                                 searchQuery = appsSearchQuery,
                                 showOrderDialog = showAppsOrderDialog,

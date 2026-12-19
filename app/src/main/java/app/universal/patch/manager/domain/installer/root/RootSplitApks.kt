@@ -1,5 +1,33 @@
 package app.universal.patch.manager.domain.installer.root
 
+/** Both the local package reader and cross-user cleanup need the same unambiguous base. */
+internal fun parseInstalledApkPaths(rows: List<String>): Pair<String, List<String>> {
+    val paths = rows.map { row ->
+        val path = row.removePrefix("package:")
+        check(row.startsWith("package:/") && path.endsWith(".apk") && !path.endsWith("/.apk") &&
+            path.none { it.isISOControl() || it == ':' } &&
+            "//" !in path && "/../" !in path && "/./" !in path
+        ) { "Invalid installed package path" }
+        path
+    }
+    check(paths.isNotEmpty()) { "Installed package paths unavailable" }
+    check(paths.distinct().size == paths.size) { "Duplicate installed APK paths" }
+    // A system APK can have its own filename. In an installed app directory, a lone
+    // feature APK is indistinguishable from a partial listing unless we see base.apk.
+    val base = paths.singleOrNull() ?: checkNotNull(paths.singleOrNull { it.endsWith("/base.apk") }) {
+        "Installed APK set has no unique base.apk"
+    }
+    check(base.endsWith("/base.apk") || !INSTALLED_APP_PATH.containsMatchIn(base)) {
+        "Installed package listing contains only a split APK"
+    }
+    val directory = base.substringBeforeLast('/')
+    val splits = paths.filterNot { it == base }.sorted()
+    check(splits.all { it.substringBeforeLast('/') == directory && SPLIT_NAME.matches(it.substringAfterLast('/')) }) {
+        "Invalid installed split APK path"
+    }
+    return base to splits
+}
+
 /** Split identity is independent of the install directory, which changes on reinstall. */
 internal fun RootPackageState.verifiedSplits(): Map<String, String> {
     require(splitPaths.distinct().size == splitPaths.size) { "Duplicate installed split paths" }
@@ -46,6 +74,7 @@ internal fun decodeSplitIdentity(value: String): Map<String, String> {
     return result
 }
 
+private val INSTALLED_APP_PATH = Regex("^/(?:data|mnt/expand/[^/]+)/app/")
 private val SPLIT_NAME = Regex("[A-Za-z0-9_][A-Za-z0-9_.-]*\\.apk")
 private val SPLIT_HASH = Regex("[0-9a-f]{64}")
 

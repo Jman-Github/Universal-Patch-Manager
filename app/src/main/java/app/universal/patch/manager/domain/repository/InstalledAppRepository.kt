@@ -12,6 +12,8 @@ import app.universal.patch.manager.domain.installer.persistedInstallerPackageNam
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.PatchSelection
+import app.universal.patch.manager.util.SAVED_APP_ENTRY_DELIMITER
+import app.universal.patch.manager.util.buildSavedAppEntryKey
 import app.universal.patch.manager.util.savedAppBasePackage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +21,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -206,6 +209,24 @@ internal fun migratedAutoPatchTargets(
     }
 }
 
+// The root coordinator releases its lock before the saved APK and its row are committed.
+// Keep activation, publication and cleanup together across details, patching and imports.
+private val savedAppMutations = AppMetadataRequestLocks()
+
+internal suspend fun <T> withSavedAppMutation(
+    entryKey: String,
+    targetPackage: String = entryKey,
+    block: suspend () -> T
+): T {
+    val source = savedAppBasePackage(entryKey)
+    val target = savedAppBasePackage(targetPackage)
+    if (source == target) return savedAppMutations.withLock(source, block)
+    // A legacy entry can migrate between keys. Always acquire both in the same order.
+    return savedAppMutations.withLock(minOf(source, target)) {
+        savedAppMutations.withLock(maxOf(source, target), block)
+    }
+}
+
 class InstalledAppRepository(
     db: AppDatabase,
     private val patchOptionInputManager: PatchOptionInputManager,
@@ -214,7 +235,28 @@ class InstalledAppRepository(
     private val pm: PM
 ) {
     private val dao = db.installedAppDao()
-    private val archiveRestoreMutex = kotlinx.coroutines.sync.Mutex()
+
+    // A package lock cannot protect against a sweep of the entire saved APK directory.
+    // Writers hold this lock from the first file replacement through the Room commit.
+    internal val patchedAppFilesMutex = kotlinx.coroutines.sync.Mutex()
+
+    internal suspend fun pruneUnreferencedPatchedAppFiles(): Int = patchedAppFilesMutex.withLock {
+        val retainedFiles = getAll().first().map { app ->
+            fs.getPatchedAppFile(app.currentPackageName, app.version)
+        }
+        fs.prunePatchedAppFiles(retainedFiles)
+    }
+
+    // Called under the package lock after the replacement row owns the selected APK.
+    internal suspend fun deleteMigratedSavedEntry(app: InstalledApp) = withContext(Dispatchers.IO) {
+        delete(app)
+        patchedAppFilesMutex.withLock {
+            val source = fs.getPatchedAppFile(app.currentPackageName, app.version)
+            // Sanitized filenames can coincide even when the database keys differ.
+            val retained = getAll().first().any { fs.getPatchedAppFile(it.currentPackageName, it.version) == source }
+            if (!retained && source.isFile) source.delete()
+        }
+    }
 
     fun getAll() = dao.getAll().distinctUntilChanged()
 
@@ -226,10 +268,22 @@ class InstalledAppRepository(
         apk: File,
         repatchInput: File?,
         selection: PatchSelection
-    ): Boolean = archiveRestoreMutex.withLock {
-        val key = record.currentPackageName
-        val existing = dao.get(key)
-        require(existing == null || existing.installType == InstallType.SAVED)
+    ): Unit = withSavedAppMutation(record.currentPackageName) {
+        restoreArchivedAppLocked(record, apk, repatchInput, selection)
+    }
+
+    private suspend fun restoreArchivedAppLocked(
+        record: InstalledApp,
+        apk: File,
+        repatchInput: File?,
+        selection: PatchSelection
+    ): Unit = patchedAppFilesMutex.withLock {
+        // AutoPatch can claim the archive key while we wait. Keep both entries on collision.
+        var key = record.currentPackageName
+        val packageName = key.substringBeforeLast(SAVED_APP_ENTRY_DELIMITER)
+        while (dao.get(key) != null) {
+            key = buildSavedAppEntryKey(packageName, "archive:" + UUID.randomUUID())
+        }
         val target = fs.getPatchedAppFile(key, record.version)
         val parent = requireNotNull(target.parentFile)
         val staging = File.createTempFile(".app-entry-", ".tmp", parent)
@@ -281,7 +335,6 @@ class InstalledAppRepository(
                     throw failure
                 }
             }
-            existing != null
         } finally {
             staging.delete()
             if (!retainBackup) backup.delete()

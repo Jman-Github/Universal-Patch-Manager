@@ -7,6 +7,16 @@ import kotlin.test.assertTrue
 
 class RootModuleStoreContractTest {
     @Test
+    fun `UPM owns the module without moving existing payloads`() {
+        val template = sequenceOf(File("app/src/main"), File("src/main"))
+            .map { it.resolve("assets/root/module.prop") }.first(File::isFile).readLines()
+        val pkg = "com.example.app"
+        val id = template.single { it.startsWith("id=") }.substringAfter('=').replace("__PKG_NAME__", pkg)
+        assertTrue(id == "$pkg-revanced" && RootPaths.module(pkg) == "${RootPaths.MODULES}/$id")
+        assertTrue("author=Universal Patch Manager" in template)
+    }
+
+    @Test
     fun `rollback restores only a verified previous payload`() {
         val source = source().readText()
         val restore = source.substringAfter("override suspend fun restorePrevious(")

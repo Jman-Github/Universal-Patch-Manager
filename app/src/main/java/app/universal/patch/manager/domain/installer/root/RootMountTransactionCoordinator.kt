@@ -18,11 +18,32 @@ private data class CorruptCommittedRecoveryDecision(
 
 private class RootTargetAppBusyException(message: String) : IllegalStateException(message)
 
+private fun Throwable?.isInconclusiveInspection(): Boolean =
+    this is RootInspectionException || this is RootCommandException || this is RootTargetAppBusyException ||
+        this is java.util.concurrent.TimeoutException || this?.cause is java.util.concurrent.TimeoutException
+
+private fun RootMountJournal.mayHaveMutated(): Boolean =
+    RootMountPolicy.interruptedJournalMayHaveChangedStock(this) ||
+        RootMountPolicy.interruptedJournalMayHaveChangedModule(this) ||
+        RootMountPolicy.interruptedJournalMayHaveChangedMounts(this) ||
+        moduleMutationStarted == true
+
+private fun RootMountJournal.recordedMountTargets(): Set<String> = setOfNotNull(
+    initialPackageState?.basePath,
+    expectedPackageState?.basePath,
+    previousCommitted?.stockPath
+) + candidateMountTargets
+
+private data class PayloadRepair(
+    val committed: RootCommittedState,
+    val module: RootCommittedState?
+)
+
 private data class RootMountPreparation(
     val initialMountedState: RootPackageState,
     val patchedArtifact: RootArtifactState?,
     val stockArtifacts: List<RootArtifactState>,
-    val preflightMounts: List<MountInfoEntry>,
+    val mountTargets: Set<String>,
     val legacyPayload: RootBackupArtifact?,
     val journalPatchedArtifact: RootArtifactState?,
     val reusableModuleState: RootCommittedState?
@@ -43,7 +64,8 @@ private data class DurableCompletion(
 
 private data class DurableCompletionCleanup(
     val snapshotCleaned: Boolean,
-    val failure: Throwable?
+    val failure: Throwable?,
+    val blocked: RootMountResult? = null
 )
 
 internal data class RootMountStateIdentity(
@@ -80,7 +102,8 @@ class RootMountTransactionCoordinator(
     private val moduleStore: RootModuleStorage,
     private val packageInstaller: RootPackageInstallation,
     private val packageLock: RootPackageLocking,
-    private val reconciliationScheduler: RootReconciliationScheduling
+    private val reconciliationScheduler: RootReconciliationScheduling,
+    private val preferNoMountSetting: suspend () -> Boolean = { true }
 ) {
     suspend fun hasActiveMountState(packageName: String): Boolean =
         withContext(Dispatchers.IO) {
@@ -109,25 +132,58 @@ class RootMountTransactionCoordinator(
         packageName: String,
         userId: Int,
         cacheDirectory: File,
-        confirmation: RootRestoreDowngradeTarget? = null
+        confirmation: RootRestoreDowngradeTarget? = null,
+        prepareSavedRequest: (suspend (stockVersionCode: Long) -> RootMountRequest)? = null
     ): RootPayloadRestoreAttempt? = withContext(Dispatchers.IO) {
         mutexFor(packageName).withLock {
             transactionStore.initialize()
             val state = transactionStore.readCommitted(packageName)?.takeIf {
-                it.userId == userId && !it.active && isValidCommittedState(packageName, it)
+                it.userId == userId && isValidCommittedState(packageName, it)
+            }
+            if (state?.active == true) {
+                check(confirmation == null) { "The saved root mount changed. Start repair again." }
+                val module = moduleStore.readCommittedState(packageName)
+                val remount = RootMountRequest(packageName, userId, RootMountOperation.MOUNT_ONLY)
+                val request = when {
+                    module != null && matchesReusableModule(state, module) -> remount
+                    // A failed boot bind can leave the exact module disabled on restored stock.
+                    module != null && !matchesDisabledModule(state, module) -> null
+                    else -> {
+                        exposedStockRepairBlock(state)?.let { return@withLock RootPayloadRestoreAttempt(it) }
+                        // Keep a saved rebuild under the same lock and digest check. Returning null
+                        // here would let a SAVED row switch builds and replace the active metadata.
+                        if (module != null) remount else prepareSavedRequest?.invoke(state.versionCode)?.takeIf {
+                            it.packageName == packageName && it.userId == userId &&
+                                (it.expectedStockVersionCode == null || it.expectedStockVersionCode == state.versionCode) &&
+                                it.patchedApk != null && it.stockApks.size == 1
+                        }?.copy(operation = RootMountOperation.MOUNT_ONLY, expectedStockVersionCode = state.versionCode)
+                    }
+                } ?: return@withLock RootPayloadRestoreAttempt(
+                    RootMountResult.Busy(RootMountPhase.VERIFYING, "Could not verify the active root module. Retry repair.")
+                )
+                // Never resume an approved repair against a different recovered transaction.
+                val result = executeLocked(request, {}, repair = PayloadRepair(state, module))
+                return@withLock RootPayloadRestoreAttempt(result)
             }
             if (state == null) {
                 check(confirmation == null) { "The saved root mount changed. Start repair again." }
                 return@withLock null
             }
-            val current = packageStateReader.read(packageName, userId)
+            val current = runCatchingPreservingCancellation {
+                packageStateReader.read(packageName, userId)
+            }.getOrElse {
+                return@withLock RootPayloadRestoreAttempt(repairInspectionRetry())
+            }
             val target = RootRestoreDowngradeTarget(
                 state.transactionId, state.stockSha256, state.patchedSha256, current.downgradeIdentity()
             )
             check(confirmation == null || confirmation == target) {
                 "The saved root mount or installed stock APK changed. Start repair again."
             }
-            val installedStockMatches = matchesCommittedStock(state, current)
+            val stock = runCatchingPreservingCancellation {
+                packageStateReader.resolveMountSigner(current, state)
+            }.getOrElse { return@withLock RootPayloadRestoreAttempt(repairInspectionRetry()) }
+            val installedStockMatches = matchesCommittedStock(state, stock)
             if (state.status != "REPAIR_REQUIRED" && installedStockMatches &&
                 moduleStore.readCommittedState(packageName)?.let { matchesReusableModule(state, it) } == true
             ) {
@@ -135,7 +191,7 @@ class RootMountTransactionCoordinator(
                     executeWithLockHeld(RootMountRequest(packageName, userId, RootMountOperation.MOUNT_ONLY), {})
                 )
             }
-            if (current.installed && current.signerSha256 != state.signerSha256) return@withLock null
+            if (stock.installed && stock.signerSha256 != state.signerSha256) return@withLock null
             val directory = kotlin.io.path.createTempDirectory(cacheDirectory.toPath(), "root-restore-").toFile()
             try {
                 // Older modules archived the stock base without its splits. Only
@@ -172,6 +228,36 @@ class RootMountTransactionCoordinator(
                 directory.deleteRecursively()
             }
         }
+    }
+
+    private fun repairInspectionRetry() = RootMountResult.Busy(
+        RootMountPhase.VERIFYING,
+        "Could not verify the installed stock APK. Retry repair."
+    )
+
+    private suspend fun exposedStockRepairBlock(state: RootCommittedState): RootMountResult? {
+        val retry = repairInspectionRetry()
+        val current = runCatchingPreservingCancellation {
+            packageStateReader.read(state.packageName, state.userId)
+        }.getOrElse { return retry }
+        val path = current.basePath?.takeIf { it.isSafeAbsoluteApkPath() } ?: return retry
+        val targets = setOf(state.stockPath, path)
+        // A foreign redirect can change the visible hash even when stock is intact.
+        runCatchingPreservingCancellation {
+            mountVerifier.checkRedirectOwnership(state.packageName, targets)
+        }.onFailure { failure ->
+            if (failure.isInconclusiveInspection()) return retry
+            return RootMountResult.Failure(
+                RootMountPhase.PREPARING, RootRecoveryState.NONE, "repair-${state.transactionId.take(8)}",
+                failure.message ?: "Could not verify redirect ownership before repair"
+            )
+        }
+        val stock = runCatchingPreservingCancellation {
+            packageStateReader.resolveMountSigner(current, state)
+        }.getOrElse { return retry }
+        if (!matchesCommittedStock(state, stock)) return retry
+        runCatchingPreservingCancellation { mountVerifier.verifyTargetsClear(targets) }.onFailure { return retry }
+        return null
     }
 
     private fun RootPackageState.downgradeIdentity(): RootPackageState =
@@ -335,19 +421,19 @@ class RootMountTransactionCoordinator(
                 "Committed root mount identity is invalid"
             }
         )
-        val canRebuildSavedPayload =
-            request.operation == RootMountOperation.MOUNT_ONLY &&
-                request.patchedApk != null &&
-                request.stockApks.size == 1
-        return if (!canRebuildSavedPayload ||
-            recovery !is RootMountResult.RecoveredToStock &&
-            recovery !is RootMountResult.Success
-        ) {
-            CorruptCommittedRecoveryDecision(resultToReturn = recovery)
+        val resumeMount = when (recovery) {
+            // Cleanup succeeded but the package is absent. Run normal preflight so only
+            // an actual installation and verified mount can satisfy a mount request.
+            is RootMountResult.Success -> request.operation in MOUNTING_OPERATIONS
+            is RootMountResult.RecoveredToStock ->
+                request.operation == RootMountOperation.MOUNT_ONLY &&
+                    request.patchedApk != null && request.stockApks.size == 1
+            else -> false
+        }
+        return if (resumeMount) {
+            CorruptCommittedRecoveryDecision(verifiedOutcome = recovery.preparingRecoveryOutcome())
         } else {
-            CorruptCommittedRecoveryDecision(
-                verifiedOutcome = recovery.preparingRecoveryOutcome()
-            )
+            CorruptCommittedRecoveryDecision(resultToReturn = recovery)
         }
     }
 
@@ -361,7 +447,17 @@ class RootMountTransactionCoordinator(
                 // A boot-time query can fail even though the installed APK set is unchanged.
                 // A manual retry still has to prove every recorded stock identity field.
                 val current = packageStateReader.read(request.packageName, request.userId)
-                if (runCatching { checkCommittedIdentity(requireNotNull(previousCommitted), current) }.isSuccess) {
+                // A foreign redirect exposes its payload hash, not the installed stock hash.
+                preflightMountTargets(current, setOf(previousCommitted.stockPath))
+                val stock = runCatchingPreservingCancellation {
+                    packageStateReader.resolveMountSigner(current, previousCommitted)
+                }.getOrElse {
+                    return RootMountResult.Busy(
+                        RootMountPhase.VERIFYING,
+                        "Could not verify the installed stock APK. Retry mount."
+                    )
+                }
+                if (runCatching { checkCommittedIdentity(previousCommitted, stock) }.isSuccess) {
                     null
                 } else {
                     changedStockRequiresRepatch()
@@ -372,25 +468,81 @@ class RootMountTransactionCoordinator(
         }
     }
 
+    private data class MountPreflight(val targets: Set<String>, val hasOwnedMounts: Boolean)
+
+    private suspend fun preflightMountTargets(
+        current: RootPackageState,
+        recorded: Set<String>
+    ): MountPreflight {
+        val packageName = current.packageName
+        val known = recorded + setOfNotNull(currentMountTarget(current))
+        val mounts = mountVerifier.findUrvMounts(packageName, known)
+        val targets = known + mounts.map { it.mountPoint }
+        mountVerifier.checkRedirectOwnership(packageName, targets)
+        return MountPreflight(targets, mounts.isNotEmpty())
+    }
+
+    private suspend fun currentMountTarget(current: RootPackageState, owners: Set<Int>? = null): String? {
+        if (current.installed) return inspectRootState { checkNotNull(current.basePath) }
+        // The remaining owner may have updated the package after this user uninstalled it.
+        return inspectRootState {
+            val packageName = current.packageName
+            val owner = (owners ?: packageStateReader.installedUserIds(packageName)).minOrNull()
+                ?: return@inspectRootState null
+            val paths = shell.runIsolatedBounded(
+                "pm path --user $owner ${shellQuote(packageName)}",
+                PACKAGE_PATH_TIMEOUT_SECONDS,
+                "root mount package path"
+            ).requireSuccess("Inspect remaining owner's APK paths").stdout
+            parseInstalledApkPaths(paths).first
+        }
+    }
+
+    private suspend fun readReconciliationState(packageName: String, userId: Int) = inspectRootState {
+        val current = packageStateReader.read(packageName, userId)
+        val owners = packageStateReader.installedUserIds(packageName)
+        check(current.installed == (userId in owners)) { "Package ownership changed during reconciliation" }
+        // Root can see the APK before PackageManager can supply its identity. A confirmed
+        // uninstall or another owner still requires cleanup, even without local metadata.
+        if (current.installed && owners.size == 1) {
+            check(current.versionCode != null && !current.signerSha256.isNullOrBlank()) {
+                "PackageManager identity unavailable for reconciliation"
+            }
+        }
+        current to owners
+    }
+
     private suspend fun prepareMountExecution(
         request: RootMountRequest,
         previousCommitted: RootCommittedState?,
-        recoveredModuleState: RootCommittedState?
+        mountOnlyModule: RootCommittedState?,
+        stockRepair: Boolean
     ): RootMountPreparation {
-        val initialMountedState = packageStateReader.read(request.packageName, request.userId)
-        if (request.operation in MOUNTING_OPERATIONS) {
-            requireExclusivePackageUser(request.packageName, request.userId)
+        val initialMountedState = if (request.operation == RootMountOperation.RECONCILE) {
+            readReconciliationState(request.packageName, request.userId).first
+        } else {
+            val observed = packageStateReader.read(request.packageName, request.userId)
+            if (request.operation == RootMountOperation.UNMOUNT && request.removeModuleAfterUnmount) {
+                observed
+            } else packageStateReader.resolveMountSigner(observed, previousCommitted)
         }
-        val patchedArtifact = request.patchedApk?.let(packageStateReader::inspect)
-        val stockArtifacts = verifiedStockSet(request.stockApks.map { stockApk ->
+        if (request.operation in MOUNTING_OPERATIONS) {
+            requireExclusivePackageUser(request.packageName, request.userId, allowMissing = !initialMountedState.installed)
+        }
+        val saved = request.patchedApk?.let(packageStateReader::inspect)
+        // Boot may have disabled the committed module after restoring stock. Drop a stale
+        // fallback entirely so a later snapshot failure cannot turn reuse into a build switch.
+        val ignoreFallback = !stockRepair && request.operation == RootMountOperation.MOUNT_ONLY &&
+            previousCommitted?.active == true && saved != null && saved.sha256 != previousCommitted.patchedSha256 &&
+            matchesCommittedStock(previousCommitted, initialMountedState) &&
+            mountOnlyModule != null && matchesActiveCommit(previousCommitted, mountOnlyModule)
+        val patchedArtifact = saved.takeUnless { ignoreFallback }
+        val stockArtifacts = if (ignoreFallback) emptyList() else verifiedStockSet(request.stockApks.map { stockApk ->
             inspectRequestedStock(request, initialMountedState, previousCommitted, stockApk)
         })
-        val preflightMounts = mountVerifier.findUrvMounts(
-            request.packageName,
-            setOfNotNull(initialMountedState.basePath, previousCommitted?.stockPath)
-        )
+        val mounts = preflightMountTargets(initialMountedState, setOfNotNull(previousCommitted?.stockPath))
         val shouldInspectLegacyPayload = previousCommitted == null && when (request.operation) {
-            RootMountOperation.UNMOUNT -> preflightMounts.isNotEmpty()
+            RootMountOperation.UNMOUNT -> mounts.hasOwnedMounts
             RootMountOperation.SWITCH_PATCHED_BUILD ->
                 stockArtifacts.isEmpty() && patchedArtifact != null
             else -> false
@@ -419,11 +571,10 @@ class RootMountTransactionCoordinator(
             previousCommitted != null &&
             !previousCommitted.active
         ) {
-            (recoveredModuleState ?: moduleStore.readCommittedState(request.packageName))
-                ?.takeIf { moduleState ->
-                    isValidCommittedState(request.packageName, moduleState) &&
-                        matchesReusableModule(previousCommitted, moduleState)
-                }
+            mountOnlyModule?.takeIf { moduleState ->
+                isValidCommittedState(request.packageName, moduleState) &&
+                    matchesReusableModule(previousCommitted, moduleState)
+            }
         } else {
             null
         }
@@ -431,7 +582,7 @@ class RootMountTransactionCoordinator(
             initialMountedState = initialMountedState,
             patchedArtifact = patchedArtifact,
             stockArtifacts = stockArtifacts,
-            preflightMounts = preflightMounts,
+            mountTargets = mounts.targets,
             legacyPayload = legacyPayload,
             journalPatchedArtifact = journalPatchedArtifact,
             reusableModuleState = reusableModuleState
@@ -461,7 +612,7 @@ class RootMountTransactionCoordinator(
                 0L
             }
             val incomingBytes = stockInputBytes +
-                (request.patchedApk?.length() ?: 0L)
+                (request.patchedApk?.takeUnless { ignoreFallback }?.length() ?: 0L)
             moduleStore.ensureRollbackSpace(request.packageName, rollbackPaths, incomingBytes)
         }
         return preparation
@@ -581,23 +732,31 @@ class RootMountTransactionCoordinator(
         }
         for (packageName in packages) {
             try {
-                val (handled, quickResult) = mutexFor(packageName).withLock {
-                    val scanId = "startup-${UUID.randomUUID().toString().take(8)}"
+                val result = mutexFor(packageName).withLock {
+                    val transactionId = UUID.randomUUID().toString()
+                    val scanId = "startup-${transactionId.take(8)}"
                     val activePhase = runCatching {
                         transactionStore.readActive(packageName)?.phase
                     }.getOrNull()
                     val rootLock = try {
-                        packageLock.acquire(packageName, scanId)
+                        packageLock.acquire(packageName, transactionId)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
-                        return@withLock true to RootMountResult.Busy(
+                        return@withLock RootMountResult.Busy(
                             activePhase,
                             "Root package lock is temporarily unavailable: " +
                                 (failure.message ?: failure.javaClass.simpleName)
                         )
-                    } ?: return@withLock true to RootMountResult.Busy(activePhase)
+                    } ?: return@withLock RootMountResult.Busy(activePhase)
                     try {
+                        // Keep both locks through repair. Another scan or the boot service could
+                        // restore the redirect between verification and a second lock acquisition.
+                        suspend fun reconcileLocked() = withContext(Dispatchers.IO) {
+                            val request = RootMountRequest(packageName, userId, RootMountOperation.RECONCILE)
+                            executeUnderPackageLock(request, rootLock) {}
+                        }
+
                         if (transactionStore.activeExists(packageName)) {
                             val active = transactionStore.readActive(packageName)
                             val activeUserId = active
@@ -619,7 +778,7 @@ class RootMountTransactionCoordinator(
                                     "Unreadable active transaction has no trustworthy Android user; " +
                                         "committed reconciliation was refused"
                                 )
-                                return@withLock true to RootMountResult.Failure(
+                                return@withLock RootMountResult.Failure(
                                     RootMountPhase.PREPARING,
                                     RootRecoveryState.NONE,
                                     diagnosticId,
@@ -627,14 +786,41 @@ class RootMountTransactionCoordinator(
                                 )
                             }
                             if (recoveryUserId != userId) {
-                                return@withLock true to null
+                                return@withLock null
                             }
-                            return@withLock false to null
+                            // Clear bookkeeping under the package lock, then verify the live mount.
+                            // Only interrupted mutations need the full recovery path.
+                            if (active == null || activeUserId == null) return@withLock reconcileLocked()
+                            when {
+                                active.phase == RootMountPhase.COMPLETED -> {
+                                    // A completed unmount can also leave a journal. Retry cleanup
+                                    // before the inactive-state check, without stopping the stock app.
+                                    val durable = readDurableCompletion(active)?.committedState
+                                        ?.takeIf { it.userId == userId } ?: return@withLock reconcileLocked()
+                                    val cleanup = cleanupDurableCompletion(
+                                        packageName, scanId, durable, active
+                                    )
+                                    cleanup.blocked?.let { return@withLock it }
+                                    if (!cleanup.snapshotCleaned || cleanup.failure != null) {
+                                        return@withLock RootMountResult.Busy(
+                                            active.phase, "Completed root transaction cleanup is pending"
+                                        )
+                                    }
+                                }
+                                active.mayHaveMutated() -> return@withLock reconcileLocked()
+                                else -> runCatchingPreservingCancellation {
+                                    transactionStore.clearActive(packageName)
+                                }.getOrElse {
+                                    return@withLock RootMountResult.Busy(
+                                        active.phase, "Untouched root transaction cleanup is pending"
+                                    )
+                                }
+                            }
                         }
                         val committedExists = transactionStore.committedExists(packageName)
                         val committed = transactionStore.readCommitted(packageName)
                         if (committed == null) {
-                            return@withLock true to if (committedExists) {
+                            return@withLock if (committedExists) {
                                 recoverCorruptCommittedState(
                                     packageName,
                                     userId,
@@ -647,7 +833,7 @@ class RootMountTransactionCoordinator(
                             }
                         }
                         if (!isValidCommittedState(packageName, committed)) {
-                            return@withLock true to recoverCorruptCommittedState(
+                            return@withLock recoverCorruptCommittedState(
                                 packageName,
                                 userId,
                                 scanId,
@@ -658,29 +844,45 @@ class RootMountTransactionCoordinator(
                             if (!committed.active && committed.userId == userId) {
                                 stopReconciliation(packageName, userId, scanId)
                             }
-                            return@withLock true to null
+                            return@withLock null
                         }
                         runCatching { reconciliationScheduler.ensureScheduled(userId, packageName) }
-                        val installedOnlyForRequestedUser = runCatching {
+                        val installedUsers = runCatchingPreservingCancellation {
                             packageStateReader.installedUserIds(packageName)
-                        }.getOrNull() == setOf(userId)
-                        if (!installedOnlyForRequestedUser) {
-                            false to null
-                        } else if (committed.status == MOUNTED_PENDING_APP_STOP_STATUS) {
+                        }.getOrElse {
+                            return@withLock RootMountResult.Busy(
+                                RootMountPhase.VERIFYING,
+                                "Unable to inspect Android users for the committed mount; retrying verification"
+                            )
+                        }
+                        // A process cannot survive a reboot. Keep legacy records without an ID
+                        // strict, and defer if we cannot tell which boot is running.
+                        val pending = committed.status == MOUNTED_PENDING_APP_STOP_STATUS
+                        val previousBoot = if (pending && committed.pendingStopBootId != null && installedUsers == setOf(userId)) {
+                            val boot = currentBootId() ?: return@withLock RootMountResult.Busy(RootMountPhase.VERIFYING)
+                            boot != committed.pendingStopBootId && isBootId(committed.pendingStopBootId)
+                        } else false
+                        if (installedUsers != setOf(userId)) {
+                            reconcileLocked()
+                        } else if (pending && !previousBoot) {
                             val pendingCompletion = runCatchingPreservingCancellation {
                                 requireExclusivePackageUser(packageName, userId)
-                                mountVerifier.verifyMounted(committed)
-                                finalizeMountedProcessState(committed)
+                                verifyAndFinalizeMount(committed, repairTargets = setOf(committed.stockPath))
+                            }
+                            if (pendingCompletion.exceptionOrNull().isInconclusiveInspection()) {
+                                return@withLock RootMountResult.Busy(RootMountPhase.VERIFYING)
                             }
                             if (pendingCompletion.isSuccess) {
-                                transactionStore.writeCommitted(committed.copy(status = "MOUNTED"))
+                                if (!saveRepairState(committed.completedMount())) {
+                                    return@withLock RootMountResult.Busy(RootMountPhase.VERIFYING)
+                                }
                                 moduleStore.enable(packageName, repairPayloads = false)
                                 cleanupCommittedModuleSnapshot(
                                     packageName,
                                     committed.transactionId,
                                     preserveCancellation = true
                                 )
-                                true to RootMountResult.Success(
+                                RootMountResult.Success(
                                     committed.transactionId,
                                     automaticallyRemounted = true
                                 )
@@ -692,60 +894,118 @@ class RootMountTransactionCoordinator(
                                         "falling back to full reconciliation: " +
                                         (pendingCompletion.exceptionOrNull()?.message ?: "unknown failure")
                                 )
-                                false to null
+                                reconcileLocked()
                             }
                         } else {
-                            val initialVerification = runCatchingPreservingCancellation {
+                            val mountCheck = runCatchingPreservingCancellation {
                                 mountVerifier.verifyMounted(committed)
+                            }
+                            // Check process namespaces for an actual bind, even if NoMount was preferred.
+                            val bind = mountCheck.getOrNull()?.takeUnless { it.redirected }
+                            val initialVerification = if (bind == null) mountCheck else runCatchingPreservingCancellation {
                                 verifyStableRunningProcessState(packageName) { pids ->
                                     mountVerifier.verifyProcessMounted(committed, pids)
                                 }
+                                bind
                             }
-                            if (initialVerification.isSuccess) {
+                            val verified = initialVerification.getOrNull() ?: run {
+                                if (bind != null) {
+                                    // Root and Zygote passed. A boot survivor can still see stock.
+                                    // Leave the checkpoint for a clean scan after natural exit.
+                                    val checkpointClear = runCatchingPreservingCancellation {
+                                        transactionStore.pendingBootStop(packageName, committed.transactionId) == null
+                                    }.getOrDefault(false)
+                                    if (!checkpointClear) return@withLock RootMountResult.Busy(
+                                        RootMountPhase.VERIFYING,
+                                        "Waiting to confirm the app stopped after boot recovery"
+                                    )
+                                }
+                                // A failed inspection is not proof of a broken mount. Recheck the root
+                                // before stopping anything. Only binds can need namespace repair.
+                                val root = runCatchingPreservingCancellation {
+                                    mountVerifier.verifyRootMounted(committed)
+                                }.getOrElse { failure ->
+                                    if (failure.isInconclusiveInspection()) {
+                                        return@withLock RootMountResult.Busy(
+                                            RootMountPhase.VERIFYING,
+                                            "Unable to inspect the committed mount; retrying verification"
+                                        )
+                                    }
+                                    val mounts = runCatchingPreservingCancellation {
+                                        mountVerifier.findUrvMounts(packageName, setOf(committed.stockPath))
+                                    }.getOrElse { inspection ->
+                                        if (!inspection.isInconclusiveInspection()) throw inspection
+                                        return@withLock RootMountResult.Busy(RootMountPhase.VERIFYING)
+                                    }
+                                    val message = if (mounts.none { it.mountPoint == committed.stockPath }) {
+                                        "Committed mount is absent; restoring it through full reconciliation"
+                                    } else {
+                                        "Committed root mount verification failed; using full reconciliation: ${failure.message}"
+                                    }
+                                    transactionStore.appendDiagnostic(packageName, scanId, message)
+                                    return@withLock reconcileLocked()
+                                }
+                                if (!root.redirected && initialVerification.exceptionOrNull().isInconclusiveInspection()) {
+                                    return@withLock RootMountResult.Busy(
+                                        RootMountPhase.VERIFYING,
+                                        "Unable to confirm the running app's mount; retrying verification"
+                                    )
+                                }
+                                root
+                            }
+                            // A boot survivor can still have the old APK open. Wait for its exit
+                            // before reporting success or repairing a stale Zygote namespace.
+                            if (!confirmBootStop(committed, alreadyStopped = false)) {
+                                return@withLock RootMountResult.Busy(
+                                    RootMountPhase.VERIFYING,
+                                    "Waiting to confirm the app stopped after boot recovery"
+                                )
+                            }
+                            if (initialVerification.isSuccess || verified.redirected) {
+                                if (previousBoot && !saveRepairState(committed.completedMount())) {
+                                    return@withLock RootMountResult.Busy(RootMountPhase.VERIFYING)
+                                }
                                 moduleStore.enable(packageName, repairPayloads = false)
+                                recordVerifiedMount(verified)
                                 cleanupCommittedModuleSnapshot(
                                     packageName,
                                     committed.transactionId,
                                     preserveCancellation = true
                                 )
-                                true to RootMountResult.Success(committed.transactionId)
+                                RootMountResult.Success(committed.transactionId)
                             } else {
-                                // Namespace repair needs an existing root mount. After reboot, restore
-                                // absent mounts through reconciliation without first stopping the app.
-                                val rootVerification = runCatchingPreservingCancellation {
-                                    mountVerifier.verifyRootMounted(committed)
+                                // Repair namespace drift without tearing down a valid root bind.
+                                // This skips transaction preparation, so check old UPM targets
+                                // as well as the current APK before interrupting the app.
+                                val beforeStop = runCatchingPreservingCancellation {
+                                    preflightMountTargets(verified.packageState, setOf(committed.stockPath))
+                                }.getOrElse { failure ->
+                                    if (!failure.isInconclusiveInspection()) throw failure
+                                    return@withLock RootMountResult.Busy(RootMountPhase.VERIFYING)
                                 }
-                                if (rootVerification.isFailure) {
-                                    val mounts = mountVerifier.findUrvMounts(packageName, setOf(committed.stockPath))
-                                    val message = if (mounts.none { it.mountPoint == committed.stockPath }) {
-                                        "Committed mount is absent; restoring it through full reconciliation"
-                                    } else {
-                                        "Committed root mount verification failed; using full reconciliation: " +
-                                            rootVerification.exceptionOrNull()?.message
-                                    }
-                                    transactionStore.appendDiagnostic(packageName, scanId, message)
-                                    return@withLock false to null
-                                }
-                                // A package or Zygote namespace can lose a propagated bind while
-                                // the root mount itself remains correct. Repair the committed mount
-                                // in place first so background reconciliation does not tear down a
-                                // working patched app just because one namespace drifted.
+                                val boot = currentBootId() ?: return@withLock RootMountResult.Busy(RootMountPhase.VERIFYING)
                                 val nonDestructiveRepair = runCatchingPreservingCancellation {
                                     try {
-                                        stopAndWait(packageName, userId)
+                                        stopAndWait(packageName, userId, beforeStop.targets)
                                     } catch (_: RootTargetAppBusyException) {
                                         // Continue after proving the existing root mount below. The
                                         // target is force-stopped again after Zygote is repaired.
                                     }
                                     requireExclusivePackageUser(packageName, userId)
                                     // Recheck after stopping the app, before changing namespaces.
-                                    mountVerifier.verifyRootMounted(committed)
-                                    mountVerifier.mountEverywhere(committed)
-                                    mountVerifier.verifyMounted(committed)
-                                    finalizeMountedProcessState(committed)
+                                    val current = mountVerifier.verifyRootMounted(committed)
+                                    if (current.redirected) return@runCatchingPreservingCancellation false
+                                    val beforeMount = preflightMountTargets(current.packageState, beforeStop.targets)
+                                    repairBindNamespaces(committed.completedMount(), beforeMount.targets, boot)
+                                }
+                                if (nonDestructiveRepair.getOrNull() == false ||
+                                    nonDestructiveRepair.exceptionOrNull().isInconclusiveInspection()
+                                ) {
+                                    return@withLock RootMountResult.Busy(RootMountPhase.VERIFYING)
                                 }
                                 if (nonDestructiveRepair.isSuccess) {
-                                    moduleStore.enable(packageName)
+                                    // Replacing a verified APK here would leave the bind on its old inode.
+                                    moduleStore.enable(packageName, repairPayloads = false)
                                     transactionStore.appendDiagnostic(
                                         packageName,
                                         "repair-${scanId.take(8)}",
@@ -757,7 +1017,7 @@ class RootMountTransactionCoordinator(
                                         committed.transactionId,
                                         preserveCancellation = true
                                     )
-                                    true to RootMountResult.Success(
+                                    RootMountResult.Success(
                                         committed.transactionId,
                                         automaticallyRemounted = true
                                     )
@@ -771,30 +1031,15 @@ class RootMountTransactionCoordinator(
                                             "; repair: " +
                                             (nonDestructiveRepair.exceptionOrNull()?.message ?: "unknown failure")
                                     )
-                                    false to null
+                                    reconcileLocked()
                                 }
                             }
                         }
                     } finally {
-                        withContext(NonCancellable) {
-                            runCatching { packageLock.release(rootLock) }.onFailure { releaseFailure ->
-                                runCatching {
-                                    transactionStore.appendDiagnostic(
-                                        packageName,
-                                        "lock-${scanId.take(8)}",
-                                        "Failed to release package lock cleanly: ${releaseFailure.message}"
-                                    )
-                                }
-                            }
-                        }
+                        releasePackageLock(rootLock)
                     }
                 }
-                when {
-                    quickResult != null -> results[packageName] = quickResult
-                    !handled -> results[packageName] = execute(
-                        RootMountRequest(packageName, userId, RootMountOperation.RECONCILE)
-                    )
-                }
+                if (result != null) results[packageName] = result
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -823,7 +1068,8 @@ class RootMountTransactionCoordinator(
 
     private suspend fun executeLocked(
         request: RootMountRequest,
-        onPhase: (RootMountPhase) -> Unit
+        onPhase: (RootMountPhase) -> Unit,
+        repair: PayloadRepair? = null
     ): RootMountResult {
         reportProgress(onPhase, RootMountPhase.PREPARING)
         transactionStore.initialize()
@@ -842,6 +1088,35 @@ class RootMountTransactionCoordinator(
                     (failure.message ?: failure.javaClass.simpleName)
             )
         } ?: return RootMountResult.Busy(activePhase)
+        return try {
+            executeUnderPackageLock(request, rootLock, repair, onPhase)
+        } finally {
+            releasePackageLock(rootLock)
+        }
+    }
+
+    private suspend fun releasePackageLock(rootLock: RootLockHandle) {
+        withContext(NonCancellable) {
+            runCatching { packageLock.release(rootLock) }.onFailure { releaseFailure ->
+                runCatching {
+                    transactionStore.appendDiagnostic(
+                        rootLock.packageName,
+                        "lock-${rootLock.transactionId.take(8)}",
+                        "Failed to release package lock cleanly: ${releaseFailure.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun executeUnderPackageLock(
+        request: RootMountRequest,
+        rootLock: RootLockHandle,
+        repair: PayloadRepair? = null,
+        onPhase: (RootMountPhase) -> Unit
+    ): RootMountResult {
+        check(rootLock.packageName == request.packageName)
+        val transactionId = rootLock.transactionId
         var journal: RootMountJournal? = null
         var currentPhase = RootMountPhase.PREPARING
         var stockChanged = false
@@ -867,6 +1142,9 @@ class RootMountTransactionCoordinator(
             }
             val interrupted = transactionStore.readActive(request.packageName)
             val activeExists = transactionStore.activeExists(request.packageName)
+            if (repair != null && (validStoredCommitted != repair.committed || activeExists || interrupted != null)) {
+                return RootMountResult.Busy(RootMountPhase.PREPARING, "The saved root mount changed. Start repair again.")
+            }
             var recoveredModuleState = if (
                 validStoredCommitted == null &&
                 !committedFileExists &&
@@ -945,24 +1223,75 @@ class RootMountTransactionCoordinator(
                 }
                 return RootMountResult.Success(transactionId)
             }
-            if (request.operation == RootMountOperation.RECONCILE && previousCommitted == null) {
+            if (request.operation == RootMountOperation.RECONCILE && previousCommitted?.active != true) {
                 stopReconciliation(request.packageName, request.userId, transactionId)
                 return RootMountResult.Success(transactionId)
             }
 
+            // A snapshot can prove the APK digest, but not which transaction the boot
+            // service will read. Reject conflicts before journaling or stopping the app.
+            val mountOnlyModule = if (request.operation == RootMountOperation.MOUNT_ONLY && previousCommitted != null) {
+                recoveredModuleState ?: moduleStore.readCommittedState(request.packageName)
+            } else null
+            if (mountOnlyModule != null && mountOnlyModule.transactionId != previousCommitted?.transactionId) {
+                return RootMountResult.Busy(RootMountPhase.PREPARING, "The root module belongs to a different transaction.")
+            }
+            val mountOnlyCommit = previousCommitted?.takeIf { request.operation == RootMountOperation.MOUNT_ONLY }
+            val activeMount = mountOnlyCommit?.takeIf { it.active }
+            if (activeMount != null && mountOnlyModule != null && !matchesActiveCommit(activeMount, mountOnlyModule)) {
+                return RootMountResult.Busy(RootMountPhase.PREPARING, "The root module does not match the active mount.")
+            }
+            if (repair != null) {
+                val approved = repair.module
+                val unchanged = if (approved == null) mountOnlyModule == null
+                else mountOnlyModule != null && matchesReusableModule(approved, mountOnlyModule)
+                if (!unchanged) {
+                    return RootMountResult.Busy(RootMountPhase.PREPARING, "The root module changed. Start repair again.")
+                }
+            }
+            val stockRepair = repair?.takeUnless { it.module?.active == true }?.committed
             val preparation = prepareMountExecution(
                 request,
                 previousCommitted,
-                recoveredModuleState
+                mountOnlyModule,
+                stockRepair = stockRepair != null
             )
             val initialMountedState = preparation.initialMountedState
+            if (stockRepair != null) {
+                // The boot service can remount between the saved lookup and this package lock.
+                // Never let that turn a stock-only rebuild into a switch behind a live bind.
+                check(matchesCommittedStock(stockRepair, initialMountedState)) {
+                    "The installed stock APK changed. Start repair again."
+                }
+            }
             val patchedArtifact = preparation.patchedArtifact
             val stockArtifacts = preparation.stockArtifacts
-            val preflightMounts = preparation.preflightMounts
+            // After Use stock the snapshot can contain the APK but no state.env. Prefer a
+            // complete, exact saved copy in that case. Keep archived recovery for other inputs.
+            val missingModule = mountOnlyCommit?.takeIf {
+                mountOnlyModule == null &&
+                    (it.active || (patchedArtifact?.sha256 == it.patchedSha256 && stockArtifacts.size == 1))
+            }
+            val rebuildOnStock = missingModule != null && matchesCommittedStock(missingModule, initialMountedState)
+            val reactivatingOnStock = activeMount != null && mountOnlyModule?.active == false &&
+                matchesCommittedStock(activeMount, initialMountedState)
+            if (stockRepair != null || rebuildOnStock || reactivatingOnStock) {
+                mountVerifier.verifyTargetsClear(preparation.mountTargets)
+            }
+            if (missingModule != null) {
+                require(patchedArtifact != null && stockArtifacts.size == 1) {
+                    "No verified root module or complete saved payload is available"
+                }
+            }
+            val knownTargets = preparation.mountTargets
             val legacyPayload = preparation.legacyPayload
             val legacyMigration = preparation.legacyMigration
             val journalPatchedArtifact = preparation.journalPatchedArtifact
             val reusableModuleState = preparation.reusableModuleState
+            val writesMountPreference = request.operation in MOUNTING_OPERATIONS ||
+                (request.operation == RootMountOperation.UNMOUNT &&
+                    !request.removeModuleAfterUnmount && legacyPayload != null)
+            val preferNoMount = if (writesMountPreference) preferNoMountSetting() else true
             reconciliationScheduler.ensureScheduled(request.userId, request.packageName)
 
             journal = createJournal(
@@ -972,8 +1301,9 @@ class RootMountTransactionCoordinator(
                 initialMountedState,
                 journalPatchedArtifact,
                 stockArtifacts.singleOrNull(),
-                previousCommitted,
-                preflightMounts.map { it.mountPoint }.distinct(),
+                // A failed snapshot must not roll back to a module with no usable state.env.
+                previousCommitted.takeUnless { rebuildOnStock },
+                knownTargets.toList(),
                 legacyMigration,
                 reusableModuleState != null
             )
@@ -986,22 +1316,23 @@ class RootMountTransactionCoordinator(
                 request,
                 restartTolerantMount,
                 transactionId,
+                knownTargets,
                 "before mount cleanup"
             )
 
             progress(RootMountPhase.REMOVING_OLD_MOUNTS)
+            recheckCleanupTargets(request.packageName, request.userId, knownTargets)
             persist { it.copy(mountMutationStarted = true) }
-            val knownTargets = setOfNotNull(
-                initialMountedState.basePath,
-                previousCommitted?.stockPath
-            ) + requireNotNull(journal).candidateMountTargets
             removeOldMountsForTransaction(
                 request.packageName, knownTargets, transactionId,
                 includeCompeting = request.operation in MOUNTING_OPERATIONS
             )
 
             if (request.operation == RootMountOperation.UNMOUNT) {
-                val rawStock = packageStateReader.read(request.packageName, request.userId)
+                val observedStock = packageStateReader.read(request.packageName, request.userId)
+                val rawStock = if (request.removeModuleAfterUnmount) observedStock else {
+                    packageStateReader.resolveMountSigner(observedStock, previousCommitted)
+                }
                 val externalStockUpdate = previousCommitted?.let {
                     isVerifiedExternalStockUpdate(it, rawStock)
                 } == true
@@ -1074,7 +1405,8 @@ class RootMountTransactionCoordinator(
                         label = request.label.ifBlank { request.packageName },
                         patchedApk = File(legacyPayload.path),
                         compatible = rawStock,
-                        patchedHash = legacyPayload.sha256
+                        patchedHash = legacyPayload.sha256,
+                        preferNoMount = preferNoMount
                     )
                     migratedLegacyState = RootCommittedState(
                         transactionId = transactionId,
@@ -1090,6 +1422,7 @@ class RootMountTransactionCoordinator(
                         stockShadowPath = RootPaths.moduleStockApk(request.packageName),
                         stockShadowSha256 = requireNotNull(rawStock.baseSha256),
                         preserveStockAcrossBoot = true,
+                        preferNoMount = preferNoMount,
                         topology = rawStock.topology,
                         stockSplits = rawStock.verifiedSplits(),
                         enabled = rawStock.enabled,
@@ -1166,15 +1499,11 @@ class RootMountTransactionCoordinator(
                 return RootMountResult.Success(transactionId)
             }
 
-            val initial = packageStateReader.read(request.packageName, request.userId)
-            check(initial.matchesSplits(initialMountedState.verifiedSplits())) {
-                "Installed split APKs changed after preflight; retry with the current package"
-            }
             if (request.operation == RootMountOperation.RECONCILE) {
                 return reconcile(
                     request,
                     requireNotNull(previousCommitted),
-                    initial,
+                    initialMountedState,
                     transactionId,
                     onPhase,
                     requireNotNull(journal)
@@ -1183,9 +1512,21 @@ class RootMountTransactionCoordinator(
                 }
             }
 
+            val observedStock = packageStateReader.read(request.packageName, request.userId)
+            val initial = packageStateReader.resolveMountSigner(observedStock, previousCommitted)
+            check(initial.matchesSplits(initialMountedState.verifiedSplits())) {
+                "Installed split APKs changed after preflight; retry with the current package"
+            }
             progress(RootMountPhase.SNAPSHOTTING)
-            persist { it.copy(initialPackageState = initial) }
-            val snapshot = snapshotPreviousModule(request, preparation, initial, previousCommitted, transactionId)
+            persist {
+                it.copy(
+                    initialPackageState = initial,
+                    previousCommitted = it.previousCommitted.takeUnless { missingModule != null }
+                )
+            }
+            val snapshot = snapshotPreviousModule(
+                request, preparation, initial, previousCommitted, transactionId, missingModule != null
+            )
             val rebuildMountOnlyModule = snapshot.rebuildMountOnlyModule
             if (snapshot.useStockForRollback) {
                 persist { it.copy(previousCommitted = null) }
@@ -1315,68 +1656,35 @@ class RootMountTransactionCoordinator(
 
             verifyStableStock(request, stableStock, effectivePatchedArtifact)
             val compatible = stableStock.copy(baseSha256 = stableStock.baseSha256)
-            val mountOnlyCommitted = if (
-                request.operation == RootMountOperation.MOUNT_ONLY &&
-                !rebuildMountOnlyModule
-            ) {
-                val previous = requireNotNull(previousCommitted) { "No committed payload is available to mount" }
-                checkCommittedIdentity(previous, compatible)
-                val currentStockPath = requireNotNull(compatible.basePath) {
-                    "Installed stock base path is unavailable"
-                }
-                check(currentStockPath.isSafeAbsoluteApkPath()) { "Installed stock base path is unsafe" }
-                val pathChanged = currentStockPath != previous.stockPath
-                val retargeted = previous.copy(
-                    transactionId = if (pathChanged) transactionId else previous.transactionId,
-                    stockPath = currentStockPath,
-                    active = true,
-                    status = "MOUNTED",
-                    committedAtEpochMs = System.currentTimeMillis()
-                )
-                if (pathChanged) {
+            val committed = prepareCommittedMount(
+                request = request,
+                transactionId = transactionId,
+                compatible = compatible,
+                previousCommitted = previousCommitted,
+                rebuildMountOnlyModule = rebuildMountOnlyModule,
+                patchedArtifact = effectivePatchedArtifact,
+                preferNoMount = preferNoMount,
+                onRetargetState = {
                     persist {
                         it.copy(
                             expectedPackageState = compatible,
                             moduleMutationStarted = true,
                             moduleRestoreRequired = false,
-                            status = "MODULE_STATE_RETARGET_PENDING"
+                            status = MODULE_STATE_RETARGET_PENDING
                         )
                     }
-                    moduleStore.updateState(retargeted)
+                },
+                onStagePayload = {
+                    progress(RootMountPhase.STAGING_PATCHED_PAYLOAD)
+                    persist {
+                        it.copy(
+                            expectedPackageState = compatible,
+                            moduleMutationStarted = true,
+                            moduleRestoreRequired = true
+                        )
+                    }
+                    moduleChanged = true
                 }
-                moduleStore.enable(request.packageName)
-                retargeted
-            } else {
-                null
-            }
-            val activePatchedPath = mountOnlyCommitted?.patchedPath ?: run {
-                progress(RootMountPhase.STAGING_PATCHED_PAYLOAD)
-                persist {
-                    it.copy(
-                        expectedPackageState = compatible,
-                        moduleMutationStarted = true,
-                        moduleRestoreRequired = true
-                    )
-                }
-                moduleChanged = true
-                moduleStore.stageAndActivate(
-                    transactionId = transactionId,
-                    packageName = request.packageName,
-                    label = request.label,
-                    patchedApk = requireNotNull(request.patchedApk),
-                    compatible = compatible,
-                    patchedHash = requireNotNull(patchedArtifact).sha256
-                )
-            }
-
-            val patchedHash = effectivePatchedArtifact?.sha256
-                ?: requireNotNull(previousCommitted).patchedSha256
-            val committed = mountOnlyCommitted ?: createCommittedState(
-                transactionId,
-                request,
-                compatible,
-                activePatchedPath,
-                patchedHash
             )
 
             progress(RootMountPhase.MOUNTING)
@@ -1395,15 +1703,16 @@ class RootMountTransactionCoordinator(
 
             progress(RootMountPhase.VERIFYING)
             persist()
-            verifyMountedTargetAfterApplication(committed, transactionId)
+            val verified = verifyMountedTargetAfterApplication(committed, transactionId)
 
             progress(RootMountPhase.COMMITTING)
             persist()
             withContext(NonCancellable) {
                 completeTransaction(
                     requireNotNull(journal),
-                    committed.copy(status = "MOUNTED"),
-                    finalizeMount = true
+                    committed.completedMount(),
+                    finalizeMount = true,
+                    activationPending = verified.activationPending
                 )
                 transactionCompleted = true
             }
@@ -1422,14 +1731,7 @@ class RootMountTransactionCoordinator(
             ) {
                 throw cancelled
             }
-            val mutationStarted = activeJournal?.let { active ->
-                stockChanged ||
-                    moduleChanged ||
-                    RootMountPolicy.interruptedJournalMayHaveChangedStock(active) ||
-                    RootMountPolicy.interruptedJournalMayHaveChangedModule(active) ||
-                    RootMountPolicy.interruptedJournalMayHaveChangedMounts(active) ||
-                    active.moduleMutationStarted == true
-            } ?: false
+            val mutationStarted = stockChanged || moduleChanged || activeJournal?.mayHaveMutated() == true
             if (activeJournal != null && !mutationStarted) {
                 withContext(NonCancellable) {
                     runCatching { transactionStore.clearActive(request.packageName) }
@@ -1481,14 +1783,9 @@ class RootMountTransactionCoordinator(
                 diagnosticId,
                 failureMessage
             )?.let { return it }
-            val mutationStarted = activeJournal?.let { active ->
-                stockChanged ||
-                    moduleChanged ||
-                    RootMountPolicy.interruptedJournalMayHaveChangedStock(active) ||
-                    RootMountPolicy.interruptedJournalMayHaveChangedModule(active) ||
-                    RootMountPolicy.interruptedJournalMayHaveChangedMounts(active) ||
-                    active.moduleMutationStarted == true
-            } ?: false
+            val mutationStarted = stockChanged || moduleChanged || activeJournal?.mayHaveMutated() == true
+            val retryInspection = request.operation == RootMountOperation.RECONCILE && failure is RootInspectionException
+            if (retryInspection && activeJournal == null) return RootMountResult.Busy(failedPhase, failureMessage)
             if (activeJournal != null && !mutationStarted) {
                 val journalCleanupFailure = runCatchingPreservingCancellation {
                     transactionStore.clearActive(request.packageName)
@@ -1497,6 +1794,7 @@ class RootMountTransactionCoordinator(
                     " The untouched journal could not be cleared and was left for a later retry: " +
                         (it.message ?: it.javaClass.simpleName)
                 }.orEmpty()
+                if (retryInspection) return RootMountResult.Busy(failedPhase, failureMessage + cleanupNote)
                 if (failure is RootTargetAppBusyException) {
                     runCatchingPreservingCancellation {
                         transactionStore.appendDiagnostic(
@@ -1566,18 +1864,6 @@ class RootMountTransactionCoordinator(
                 )
                 else -> recovery
             }
-        } finally {
-            withContext(NonCancellable) {
-                runCatching { packageLock.release(rootLock) }.onFailure { releaseFailure ->
-                    runCatching {
-                        transactionStore.appendDiagnostic(
-                            request.packageName,
-                            "lock-${transactionId.take(8)}",
-                            "Failed to release package lock cleanly: ${releaseFailure.message}"
-                        )
-                    }
-                }
-            }
         }
     }
 
@@ -1585,10 +1871,16 @@ class RootMountTransactionCoordinator(
         request: RootMountRequest,
         restartTolerant: Boolean,
         transactionId: String,
+        targets: Set<String>,
         context: String
     ) {
         try {
-            stopAndWait(request.packageName, request.userId)
+            val purpose = when (request.operation) {
+                RootMountOperation.RECONCILE -> StopPurpose.RECONCILE
+                RootMountOperation.UNMOUNT -> StopPurpose.CLEANUP
+                else -> StopPurpose.MOUNT
+            }
+            stopAndWait(request.packageName, request.userId, targets, purpose)
         } catch (busy: RootTargetAppBusyException) {
             if (!restartTolerant) throw busy
             transactionStore.appendDiagnostic(
@@ -1645,7 +1937,8 @@ class RootMountTransactionCoordinator(
         preparation: RootMountPreparation,
         initial: RootPackageState,
         previous: RootCommittedState?,
-        transactionId: String
+        transactionId: String,
+        requireSavedPayload: Boolean
     ): MountModuleSnapshot {
         val hash = preparation.reusableModuleState?.patchedSha256 ?: if (previous?.active == false) {
             moduleStore.snapshotInactive(previous)
@@ -1653,8 +1946,14 @@ class RootMountTransactionCoordinator(
             moduleStore.snapshot(request.packageName, preparation.legacyPayload)
         }
         val hasPatchedInput = preparation.patchedArtifact != null
+        // A surviving APK can identify the build, but cannot replace missing boot metadata.
+        val matchingPayload = previous != null && hash == previous.patchedSha256
+        if (matchingPayload && requireSavedPayload) {
+            check(preparation.patchedArtifact?.sha256 == hash) { "The saved APK does not match the active root mount" }
+        }
+        val verifiedModule = matchingPayload && !requireSavedPayload
         val rebuildMountOnlyModule = request.operation == RootMountOperation.MOUNT_ONLY &&
-            hasPatchedInput && (previous == null || hash != previous.patchedSha256)
+            hasPatchedInput && !verifiedModule
         if (rebuildMountOnlyModule && previous != null) {
             preflight(
                 request,
@@ -1668,15 +1967,15 @@ class RootMountTransactionCoordinator(
         preparation.legacyPayload?.let { legacy ->
             check(hash == legacy.sha256) { "Legacy root module could not be snapshotted and verified" }
         }
-        if (previous == null || hash == previous.patchedSha256) {
+        if (previous == null || verifiedModule) {
             return MountModuleSnapshot(rebuildMountOnlyModule, useStockForRollback = false)
         }
 
-        // An active mount whose module disappeared can only be rebuilt from a
-        // complete saved input against the exact stock exposed after unmounting.
+        // Recheck stock after cleanup. Restoring the committed build must not reinstall
+        // the package or undo an Android update that raced the initial inspection.
         val hasStockInput = preparation.stockArtifacts.singleOrNull() != null
         val verifiedBaseline = when {
-            previous.active -> rebuildMountOnlyModule && matchesCommittedStock(previous, initial)
+            previous.active || requireSavedPayload -> rebuildMountOnlyModule && matchesCommittedStock(previous, initial)
             initial.installed -> matchesCommittedStock(previous, initial) ||
                 isVerifiedExternalStockUpdate(previous, initial)
             else -> true
@@ -1727,6 +2026,7 @@ class RootMountTransactionCoordinator(
             request,
             restartTolerant,
             transactionId,
+            setOf(committed.stockPath),
             "before applying the new mount"
         )
         requireExclusivePackageUser(request.packageName, request.userId)
@@ -1737,15 +2037,16 @@ class RootMountTransactionCoordinator(
     private suspend fun verifyMountedTargetAfterApplication(
         committed: RootCommittedState,
         transactionId: String
-    ) {
-        mountVerifier.verifyMounted(committed)
-        if (finalizeMountedProcessState(committed)) {
+    ): MountFinalization {
+        val verified = verifyAndFinalizeMount(committed)
+        if (verified.restarted) {
             transactionStore.appendDiagnostic(
                 committed.packageName,
                 "restart-${transactionId.take(8)}",
                 "Target app restarted after the root/Zygote mount was verified; its running process namespaces also see the patched APK"
             )
         }
+        return verified
     }
 
     private suspend fun snapshotStockForRollback(
@@ -1817,8 +2118,11 @@ class RootMountTransactionCoordinator(
                 request.packageName,
                 transactionId,
                 recordedCompletionState,
-                finalizeMount = interrupted.finalizeMountOnCompletion && recordedCompletionState?.active == true
+                interrupted
             )
+            completionCleanup.blocked?.let {
+                return InterruptedJournalResolution(it, recordedCompletionState, recoveredModuleState, false)
+            }
             val cleanupFailure = completionCleanup.failure
             if (cleanupFailure != null) {
                 val diagnosticId = "complete-${transactionId.take(8)}"
@@ -1873,12 +2177,7 @@ class RootMountTransactionCoordinator(
             )
         }
 
-        val mutationStarted =
-            RootMountPolicy.interruptedJournalMayHaveChangedStock(interrupted) ||
-                RootMountPolicy.interruptedJournalMayHaveChangedModule(interrupted) ||
-                RootMountPolicy.interruptedJournalMayHaveChangedMounts(interrupted) ||
-                interrupted.moduleMutationStarted == true
-        if (!mutationStarted) {
+        if (!interrupted.mayHaveMutated()) {
             transactionStore.clearActive(request.packageName)
             return InterruptedJournalResolution(
                 previousCommitted = previousCommitted,
@@ -1895,7 +2194,6 @@ class RootMountTransactionCoordinator(
         )
         reportMandatoryRecoveryProgress(onPhase)
         val recovery = withContext(NonCancellable) {
-            transactionStore.writeActive(recoveringJournal)
             rollback(
                 journal = recoveringJournal,
                 stockChanged = RootMountPolicy.interruptedJournalMayHaveChangedStock(interrupted),
@@ -1943,11 +2241,68 @@ class RootMountTransactionCoordinator(
         status = if (legacyMigration) "LEGACY_MIGRATION" else null
     )
 
+    private suspend fun prepareCommittedMount(
+        request: RootMountRequest,
+        transactionId: String,
+        compatible: RootPackageState,
+        previousCommitted: RootCommittedState?,
+        rebuildMountOnlyModule: Boolean,
+        patchedArtifact: RootArtifactState?,
+        preferNoMount: Boolean,
+        onRetargetState: suspend () -> Unit,
+        onStagePayload: suspend () -> Unit
+    ): RootCommittedState {
+        if (request.operation == RootMountOperation.MOUNT_ONLY && !rebuildMountOnlyModule) {
+            val previous = requireNotNull(previousCommitted) { "No committed payload is available to mount" }
+            checkCommittedIdentity(previous, compatible)
+            val currentStockPath = requireNotNull(compatible.basePath) {
+                "Installed stock base path is unavailable"
+            }
+            check(currentStockPath.isSafeAbsoluteApkPath()) { "Installed stock base path is unsafe" }
+            val stateChanged = currentStockPath != previous.stockPath || preferNoMount != previous.preferNoMount
+            val retargeted = previous.copy(
+                transactionId = if (stateChanged) transactionId else previous.transactionId,
+                stockPath = currentStockPath,
+                preferNoMount = preferNoMount,
+                active = true,
+                status = "MOUNTED",
+                committedAtEpochMs = System.currentTimeMillis()
+            )
+            if (stateChanged) {
+                onRetargetState()
+                moduleStore.updateState(retargeted)
+            }
+            moduleStore.enable(request.packageName)
+            return retargeted
+        }
+
+        onStagePayload()
+        val patchedHash = requireNotNull(patchedArtifact).sha256
+        val activePatchedPath = moduleStore.stageAndActivate(
+            transactionId = transactionId,
+            packageName = request.packageName,
+            label = request.label,
+            patchedApk = requireNotNull(request.patchedApk),
+            compatible = compatible,
+            patchedHash = patchedHash,
+            preferNoMount = preferNoMount
+        )
+        return createCommittedState(
+            transactionId,
+            request,
+            compatible,
+            activePatchedPath,
+            preferNoMount,
+            patchedHash
+        )
+    }
+
     private fun createCommittedState(
         transactionId: String,
         request: RootMountRequest,
         compatible: RootPackageState,
         patchedPath: String,
+        preferNoMount: Boolean,
         patchedSha256: String
     ) = RootCommittedState(
         transactionId = transactionId,
@@ -1963,6 +2318,7 @@ class RootMountTransactionCoordinator(
         stockShadowPath = RootPaths.moduleStockApk(request.packageName),
         stockShadowSha256 = requireNotNull(compatible.baseSha256),
         preserveStockAcrossBoot = true,
+        preferNoMount = preferNoMount,
         topology = compatible.topology,
         stockSplits = compatible.verifiedSplits(),
         enabled = compatible.enabled,
@@ -2045,6 +2401,12 @@ class RootMountTransactionCoordinator(
                 }
             }
             if (request.operation == RootMountOperation.MOUNT_ONLY) {
+                // A saved rebuild on exposed stock must restore the committed patches.
+                if (committed?.active == true && patched != null && matchesCommittedStock(committed, initial)) {
+                    require(patched.sha256 == committed.patchedSha256) {
+                        "The saved APK does not match the active root mount"
+                    }
+                }
                 require(
                     committed != null || requestedPatched != null && requestedStock.size == 1
                 ) {
@@ -2069,23 +2431,61 @@ class RootMountTransactionCoordinator(
         }
     }
 
-    private suspend fun requireExclusivePackageUser(packageName: String, userId: Int) {
-        val installedUserIds = packageStateReader.installedUserIds(packageName)
+    private suspend fun requireExclusivePackageUser(
+        packageName: String,
+        userId: Int,
+        allowMissing: Boolean = false
+    ): Set<Int> {
+        val installedUserIds = inspectRootState { packageStateReader.installedUserIds(packageName) }
         val otherUserIds = installedUserIds - userId
         require(otherUserIds.isEmpty()) {
             "Safe root mounting requires the package to be installed only for Android user " +
                 "$userId; it is also installed for ${otherUserIds.sorted().joinToString()}"
         }
+        check(allowMissing || userId in installedUserIds) { "Target package user ownership could not be verified" }
+        return installedUserIds
     }
 
-    private suspend fun forceStopPackageUsers(packageName: String, userId: Int) {
-        val installedUserIds = packageStateReader.installedUserIds(packageName)
-        if (packageStateReader.read(packageName, userId).installed) {
-            check(userId in installedUserIds) {
-                "Target package user ownership could not be verified"
-            }
+    private enum class StopPurpose { MOUNT, RECONCILE, CLEANUP }
+
+    private suspend fun checkStopTargets(current: RootPackageState, owners: Set<Int>, targets: Set<String>) {
+        val path = currentMountTarget(current, owners)
+        // Report a foreign rule on the new path, but never proceed on a stale cleanup plan
+        // even when the new path is clear. The next attempt must journal it first.
+        mountVerifier.checkRedirectOwnership(current.packageName, targets + setOfNotNull(path))
+        inspectRootState {
+            check(path == null || path in targets) { "APK path changed after preflight; retrying with the new target" }
         }
-        installedUserIds.sorted().forEach { installedUserId ->
+    }
+
+    private suspend fun recheckCleanupTargets(packageName: String, userId: Int, targets: Set<String>) {
+        val current = inspectRootState { packageStateReader.read(packageName, userId) }
+        val owners = inspectRootState { packageStateReader.installedUserIds(packageName) }
+        checkStopTargets(current, owners, targets)
+    }
+
+    private suspend fun forceStopPackageUsers(
+        packageName: String,
+        userId: Int,
+        targets: Set<String>,
+        purpose: StopPurpose
+    ) {
+        val (current, installedUserIds) = if (purpose == StopPurpose.RECONCILE) {
+            readReconciliationState(packageName, userId)
+        } else {
+            val state = inspectRootState { packageStateReader.read(packageName, userId) }
+            val owners = if (purpose == StopPurpose.MOUNT) {
+                requireExclusivePackageUser(packageName, userId, allowMissing = !state.installed)
+            } else {
+                inspectRootState { packageStateReader.installedUserIds(packageName) }.also {
+                    check(!state.installed || userId in it) { "Target package user ownership could not be verified" }
+                }
+            }
+            state to owners
+        }
+        checkStopTargets(current, installedUserIds, targets)
+        installedUserIds.sorted().forEachIndexed { index, installedUserId ->
+            if (index > 0) recheckCleanupTargets(packageName, userId, targets)
             shell.runIsolatedBounded(
                 "am force-stop --user $installedUserId ${shellQuote(packageName)}",
                 FORCE_STOP_TIMEOUT_SECONDS,
@@ -2094,8 +2494,13 @@ class RootMountTransactionCoordinator(
         }
     }
 
-    private suspend fun stopAndWait(packageName: String, userId: Int) {
-        forceStopPackageUsers(packageName, userId)
+    private suspend fun stopAndWait(
+        packageName: String,
+        userId: Int,
+        targets: Set<String>,
+        purpose: StopPurpose = StopPurpose.MOUNT
+    ) {
+        forceStopPackageUsers(packageName, userId, targets, purpose)
         if (!packageStateReader.waitUntilStopped(packageName)) {
             throw RootTargetAppBusyException(
                 "Target package processes did not exit; shared-UID ownership may be unsafe"
@@ -2103,12 +2508,96 @@ class RootMountTransactionCoordinator(
         }
     }
 
-    private suspend fun finalizeMountedProcessState(expected: RootCommittedState): Boolean {
-        forceStopPackageUsers(expected.packageName, expected.userId)
-        if (packageStateReader.waitUntilStopped(expected.packageName, POST_MOUNT_STOP_GRACE_MS)) {
+    private suspend fun recordVerifiedMount(verified: VerifiedRootMount) {
+        // A module description update must never trigger repair or rollback.
+        runCatchingPreservingCancellation {
+            moduleStore.recordVerifiedMount(verified.packageState.packageName, verified.redirected)
+        }
+    }
+
+    // A process that survived boot installation may still have the stock APK open.
+    // Observe its exit without turning a pending check into a destructive repair.
+    private suspend fun confirmBootStop(state: RootCommittedState, alreadyStopped: Boolean): Boolean =
+        runCatchingPreservingCancellation {
+            val checkpoint = transactionStore.pendingBootStop(state.packageName, state.transactionId)
+                ?: return@runCatchingPreservingCancellation true
+            if (!alreadyStopped && packageStateReader.runningPids(state.packageName).isNotEmpty()) {
+                return@runCatchingPreservingCancellation false
+            }
+            transactionStore.acknowledgeBootStop(state.packageName, checkpoint)
+            true
+        }.getOrDefault(false)
+
+    private suspend fun saveRepairState(state: RootCommittedState): Boolean =
+        runCatchingPreservingCancellation { transactionStore.writeCommitted(state) }.isSuccess
+
+    private fun isBootId(value: String): Boolean =
+        runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
+
+    private suspend fun currentBootId(): String? = runCatchingPreservingCancellation {
+        shell.runIsolatedBounded(
+            "cat /proc/sys/kernel/random/boot_id",
+            BOOT_ID_TIMEOUT_SECONDS,
+            "root mount boot identity"
+        ).requireSuccess("Read boot ID for bind repair").stdout.singleOrNull()?.takeIf(::isBootId)
+    }.getOrNull()
+
+    private fun RootCommittedState.completedMount() = copy(status = "MOUNTED", pendingStopBootId = null)
+
+    private suspend fun repairBindNamespaces(
+        committed: RootCommittedState,
+        targets: Set<String>,
+        bootId: String
+    ): Boolean {
+        // A bind can succeed before the closing Zygote snapshot fails. Persist the
+        // required stop before mutation so even cancellation leaves a retryable state.
+        val pending = committed.copy(status = MOUNTED_PENDING_APP_STOP_STATUS, pendingStopBootId = bootId)
+        if (!saveRepairState(pending)) return false
+        try {
+            // Repair the observed bind, not the preferred method for a fresh install.
+            mountVerifier.mountEverywhere(committed.copy(preferNoMount = false))
+        } catch (_: RootInspectionException) {
+            // Only a failed bind preflight proves that no namespace was changed.
+            saveRepairState(committed)
             return false
         }
-        return verifyStableRunningProcessState(expected.packageName) { pids ->
+        verifyAndFinalizeMount(committed, repairTargets = targets)
+        return saveRepairState(committed)
+    }
+
+    private data class MountFinalization(val restarted: Boolean, val activationPending: Boolean)
+
+    private suspend fun verifyAndFinalizeMount(
+        expected: RootCommittedState,
+        repairTargets: Set<String>? = null
+    ): MountFinalization {
+        val beforeStop = mountVerifier.verifyMounted(expected)
+        val targets = if (repairTargets != null) preflightMountTargets(beforeStop.packageState, repairTargets).targets
+        else setOf(expected.stockPath)
+        val restarted = finalizeMountedProcessState(expected, targets)
+        // Process exit proves neither that the verified mount survived the stop nor that
+        // the same user still owns the package. Check both before writing either receipt.
+        val verified = mountVerifier.verifyMounted(expected)
+        check(verified.redirected == beforeStop.redirected) { "Root mount method changed during the final stop" }
+        requireExclusivePackageUser(expected.packageName, expected.userId)
+        if (!restarted) {
+            // The stop succeeded. A failed acknowledgement can wait for the next scan.
+            confirmBootStop(expected, alreadyStopped = true)
+        }
+        // A fresh mount can reuse the transaction ID. Only that path checked the
+        // underlying stock APK, not a pending stop or an in-place namespace repair.
+        val activationPending = verified.redirected && repairTargets == null &&
+            runCatchingPreservingCancellation {
+                transactionStore.recordNoMountActivation(expected.packageName, expected.transactionId)
+            }.isFailure
+        recordVerifiedMount(verified)
+        return MountFinalization(restarted, activationPending)
+    }
+
+    private suspend fun finalizeMountedProcessState(expected: RootCommittedState, targets: Set<String>): Boolean {
+        forceStopPackageUsers(expected.packageName, expected.userId, targets, StopPurpose.MOUNT)
+        val stopped = packageStateReader.waitUntilStopped(expected.packageName, POST_MOUNT_STOP_GRACE_MS)
+        return !stopped && verifyStableRunningProcessState(expected.packageName) { pids ->
             mountVerifier.verifyProcessMounted(expected, pids)
         }
     }
@@ -2117,7 +2606,7 @@ class RootMountTransactionCoordinator(
         if (!stock.installed) return
         val stockPath = requireNotNull(stock.basePath) { "Recovered stock base path is unavailable" }
         check(stockPath.isSafeAbsoluteApkPath()) { "Recovered stock base path is unsafe" }
-        forceStopPackageUsers(stock.packageName, stock.userId)
+        forceStopPackageUsers(stock.packageName, stock.userId, setOf(stockPath), StopPurpose.CLEANUP)
         if (packageStateReader.waitUntilStopped(stock.packageName, POST_MOUNT_STOP_GRACE_MS)) return
         verifyStableRunningProcessState(stock.packageName) { pids ->
             mountVerifier.verifyProcessStock(stock.packageName, stock.userId, stockPath, pids)
@@ -2128,20 +2617,24 @@ class RootMountTransactionCoordinator(
         packageName: String,
         verify: suspend (List<Int>) -> Unit
     ): Boolean {
+        suspend fun snapshot() = inspectRootState {
+            packageStateReader.runningPids(packageName).distinct().sorted()
+        }
+
         var sawRunningProcess = false
         repeat(PROCESS_NAMESPACE_STABILITY_ATTEMPTS) {
-            val before = packageStateReader.runningPids(packageName).distinct().sorted()
+            val before = snapshot()
             if (before.isEmpty()) return sawRunningProcess
             sawRunningProcess = true
             verify(before)
-            val after = packageStateReader.runningPids(packageName).distinct().sorted()
+            val after = snapshot()
             if (after.isEmpty()) return true
             if (before == after) {
                 // Re-check the stable PID set once more, then confirm the process list still
                 // matches after that second namespace probe. Without the final read, a process
                 // could be replaced during the second probe and the replacement would be unseen.
                 verify(after)
-                val confirmed = packageStateReader.runningPids(packageName).distinct().sorted()
+                val confirmed = snapshot()
                 if (confirmed.isEmpty()) return true
                 if (confirmed == after) return true
             }
@@ -2181,9 +2674,19 @@ class RootMountTransactionCoordinator(
     private suspend fun completeTransaction(
         journal: RootMountJournal,
         committed: RootCommittedState?,
-        finalizeMount: Boolean = false
+        finalizeMount: Boolean = false,
+        activationPending: Boolean = false
     ) = withContext(NonCancellable) {
-        transactionStore.complete(journal.copy(finalizeMountOnCompletion = finalizeMount), committed)
+        val completion = journal.copy(finalizeMountOnCompletion = finalizeMount)
+        if (activationPending) {
+            // The waiting boot service also recognizes a transaction change under the lock.
+            // Keep its active.json barrier until state.env and the durable result agree.
+            val handoff = requireNotNull(committed).copy(transactionId = UUID.randomUUID().toString())
+            transactionStore.complete(completion.copy(status = NOMOUNT_HANDOFF_PENDING), handoff)
+            if (runCatching { moduleStore.updateState(handoff) }.isFailure) return@withContext
+        } else {
+            transactionStore.complete(completion, committed)
+        }
         if (
             cleanupCommittedModuleSnapshot(
                 journal.packageName,
@@ -2262,8 +2765,40 @@ class RootMountTransactionCoordinator(
         packageName: String,
         transactionId: String,
         committedState: RootCommittedState?,
-        finalizeMount: Boolean = false
+        journal: RootMountJournal? = null
     ): DurableCompletionCleanup {
+        val finalizeMount = journal?.finalizeMountOnCompletion == true && committedState?.active == true
+        if (journal != null && committedState?.active == true &&
+            (finalizeMount || journal.status == NOMOUNT_HANDOFF_PENDING)
+        ) {
+            // Finalizing a mount retires legacy payloads and boot hooks. Ownership may have
+            // changed since the original commit, even if the journal is still durable.
+            runCatchingPreservingCancellation {
+                val current = inspectRootState { packageStateReader.read(packageName, committedState.userId) }
+                preflightMountTargets(current, journal.recordedMountTargets() + committedState.stockPath)
+                if (journal.status == NOMOUNT_HANDOFF_PENDING) {
+                    inspectRootState {
+                        val module = checkNotNull(moduleStore.readCommittedState(packageName))
+                        val expectedIds = setOfNotNull(
+                            committedState.transactionId, journal.transactionId, journal.previousCommitted?.transactionId
+                        )
+                        check(module.transactionId in expectedIds)
+                        check(matchesReusableModule(committedState.copy(transactionId = module.transactionId), module))
+                        if (module.transactionId != committedState.transactionId) moduleStore.updateState(committedState)
+                    }
+                }
+            }.onFailure { failure ->
+                val blocked = if (failure.isInconclusiveInspection()) {
+                    RootMountResult.Busy(RootMountPhase.COMPLETED, "Unable to check ownership before mount cleanup")
+                } else {
+                    RootMountResult.Failure(
+                        RootMountPhase.COMPLETED, RootRecoveryState.NONE, "cleanup-${transactionId.take(8)}",
+                        failure.message ?: "Could not verify ownership before mount cleanup"
+                    )
+                }
+                return DurableCompletionCleanup(snapshotCleaned = false, failure = null, blocked = blocked)
+            }
+        }
         val committedStateCleanupFailure = runCatchingPreservingCancellation {
             if (committedState == null) transactionStore.clearCommitted(packageName)
         }.exceptionOrNull()
@@ -2296,7 +2831,7 @@ class RootMountTransactionCoordinator(
     private suspend fun reconcile(
         request: RootMountRequest,
         committed: RootCommittedState,
-        current: RootPackageState,
+        initialMountedState: RootPackageState,
         transactionId: String,
         onPhase: (RootMountPhase) -> Unit,
         journal: RootMountJournal,
@@ -2304,15 +2839,30 @@ class RootMountTransactionCoordinator(
     ): RootMountResult {
         suspend fun completeReconciliation(
             completionJournal: RootMountJournal,
-            state: RootCommittedState?
+            state: RootCommittedState?,
+            activationPending: Boolean = false
         ) {
             withContext(NonCancellable) {
-                completeTransaction(completionJournal, state)
+                completeTransaction(completionJournal, state, activationPending = activationPending)
                 onTransactionCompleted()
             }
         }
 
-        val otherUserIds = packageStateReader.installedUserIds(request.packageName) - request.userId
+        val (current, owners) = try {
+            val (stock, users) = readReconciliationState(request.packageName, request.userId)
+            if (users == setOf(request.userId)) {
+                packageStateReader.resolveMountSigner(stock, committed) to users
+            } else stock to users
+        } catch (failure: RootInspectionException) {
+            // Old mounts are clear. Neither stock nor the module changed. Keep the
+            // committed request scheduled instead of rolling back or declaring an update.
+            completeReconciliation(journal.copy(phase = RootMountPhase.COMPLETED), committed)
+            return RootMountResult.Busy(RootMountPhase.VERIFYING, failure.message)
+        }
+        check(current.matchesSplits(initialMountedState.verifiedSplits())) {
+            "Installed split APKs changed after preflight; retry with the current package"
+        }
+        val otherUserIds = owners - request.userId
         if (otherUserIds.isNotEmpty()) {
             val reason = "Root mounting is unsafe because the package is also installed for Android " +
                 "users ${otherUserIds.sorted().joinToString()}"
@@ -2394,12 +2944,12 @@ class RootMountTransactionCoordinator(
             moduleMutationStarted = journal.moduleMutationStarted == true || stockPathChanged,
             moduleRestoreRequired = false,
             mountMutationStarted = true,
-            status = if (stockPathChanged) "MODULE_STATE_RETARGET_PENDING" else journal.status
+            status = if (stockPathChanged) MODULE_STATE_RETARGET_PENDING else journal.status
         )
         transactionStore.writeActive(mountingJournal)
         if (stockPathChanged) moduleStore.updateState(reconciledState)
         try {
-            stopAndWait(request.packageName, request.userId)
+            stopAndWait(request.packageName, request.userId, setOf(reconciledState.stockPath))
         } catch (_: RootTargetAppBusyException) {
             // The old mount has already been removed, so rolling back solely because the app
             // relaunched would turn temporary process activity into repair-required state.
@@ -2414,9 +2964,8 @@ class RootMountTransactionCoordinator(
         transactionStore.writeActive(
             mountingJournal.copy(phase = RootMountPhase.VERIFYING)
         )
-        mountVerifier.verifyMounted(reconciledState)
-        val restartedAfterMount = finalizeMountedProcessState(reconciledState)
-        if (restartedAfterMount) {
+        val verified = verifyAndFinalizeMount(reconciledState)
+        if (verified.restarted) {
             transactionStore.appendDiagnostic(
                 request.packageName,
                 "restart-${transactionId.take(8)}",
@@ -2425,7 +2974,8 @@ class RootMountTransactionCoordinator(
         }
         completeReconciliation(
             mountingJournal.copy(phase = RootMountPhase.COMPLETED),
-            reconciledState.copy(active = true, status = "MOUNTED")
+            reconciledState.completedMount(),
+            activationPending = verified.activationPending
         )
         return RootMountResult.Success(transactionId, automaticallyRemounted = true)
     }
@@ -2447,6 +2997,41 @@ class RootMountTransactionCoordinator(
         check(current.enabled == committed.enabled) { "Enabled state mismatch" }
     }
 
+    private fun recoveryFailure(diagnosticId: String, reason: String, failure: Throwable) =
+        RootMountResult.Failure(
+            RootMountPhase.ROLLING_BACK,
+            RootRecoveryState.NONE,
+            diagnosticId,
+            "$reason; automatic recovery failed: ${failure.message ?: failure.javaClass.simpleName}"
+        )
+
+    private suspend fun clearRecoveryMounts(
+        packageName: String,
+        userId: Int,
+        targets: Set<String>,
+        diagnosticId: String,
+        allowRestart: Boolean
+    ) {
+        try {
+            stopAndWait(packageName, userId, targets, StopPurpose.CLEANUP)
+        } catch (busy: RootTargetAppBusyException) {
+            if (!allowRestart) throw busy
+            transactionStore.appendDiagnostic(
+                packageName, diagnosticId,
+                "Target app restarted during rollback; continuing with ownership-verified mount cleanup"
+            )
+        }
+        recheckCleanupTargets(packageName, userId, targets)
+        val lazyUnmounts = mountVerifier.removeAllUrvMounts(packageName, targets, allowLazyRecovery = true)
+        if (lazyUnmounts.isNotEmpty()) {
+            transactionStore.appendDiagnostic(
+                packageName, diagnosticId,
+                "Recovery used ownership-verified lazy unmount: ${lazyUnmounts.joinToString()}"
+            )
+        }
+        mountVerifier.verifyTargetsClear(targets)
+    }
+
     private suspend fun rollback(
         journal: RootMountJournal,
         stockChanged: Boolean,
@@ -2456,9 +3041,23 @@ class RootMountTransactionCoordinator(
         reason: String
     ): RootMountResult {
         val packageName = journal.packageName
+        val recordedTargets = journal.recordedMountTargets()
+        suspend fun checkedTargets(): Set<String> = preflightMountTargets(
+            packageStateReader.read(packageName, journal.userId), recordedTargets
+        ).targets
+
+        // Leave the original journal intact if another manager now owns the target.
+        val targets = runCatchingPreservingCancellation { checkedTargets() }
+            .getOrElse { return recoveryFailure(diagnosticId, reason, it) }
+        // The status can change to REPAIR_REQUIRED between recovery attempts.
+        val restoreModuleState = !moduleChanged && (
+            (journal.moduleMutationStarted == true && journal.moduleRestoreRequired == false) ||
+                journal.status == MODULE_STATE_RETARGET_PENDING
+            )
         val rollbackFromPhase = journal.rollbackFromPhase
             ?: journal.phase.takeUnless { it == RootMountPhase.ROLLING_BACK }
-        return try {
+        // Neither rollback nor its stock fallback may run without the durable marker.
+        runCatchingPreservingCancellation {
             transactionStore.writeActive(
                 journal.copy(
                     phase = RootMountPhase.ROLLING_BACK,
@@ -2467,6 +3066,8 @@ class RootMountTransactionCoordinator(
                     diagnosticId = diagnosticId
                 )
             )
+        }.getOrElse { return recoveryFailure(diagnosticId, reason, it) }
+        runCatchingPreservingCancellation {
             transactionStore.appendDiagnostic(
                 packageName,
                 diagnosticId,
@@ -2477,33 +3078,9 @@ class RootMountTransactionCoordinator(
                     "moduleRestoreRequired=${journal.moduleRestoreRequired ?: "legacy-unknown"}, " +
                     "mountMutationStarted=${journal.mountMutationStarted ?: "legacy-unknown"}"
             )
-            try {
-                stopAndWait(packageName, journal.userId)
-            } catch (_: RootTargetAppBusyException) {
-                transactionStore.appendDiagnostic(
-                    packageName,
-                    diagnosticId,
-                    "Target app restarted during rollback; continuing with ownership-verified mount cleanup"
-                )
-            }
-            val targets = setOfNotNull(
-                journal.initialPackageState?.basePath,
-                journal.expectedPackageState?.basePath,
-                journal.previousCommitted?.stockPath
-            ) + journal.candidateMountTargets
-            val lazyUnmounts = mountVerifier.removeAllUrvMounts(
-                packageName,
-                targets,
-                allowLazyRecovery = true
-            )
-            if (lazyUnmounts.isNotEmpty()) {
-                transactionStore.appendDiagnostic(
-                    packageName,
-                    diagnosticId,
-                    "Recovery used ownership-verified lazy unmount: ${lazyUnmounts.joinToString()}"
-                )
-            }
-            mountVerifier.verifyTargetsClear(targets)
+        }
+        return try {
+            clearRecoveryMounts(packageName, journal.userId, targets, diagnosticId, allowRestart = true)
 
             val initial = journal.initialPackageState
             var retainedExternalUpdate = false
@@ -2542,11 +3119,15 @@ class RootMountTransactionCoordinator(
                 }
             }
 
-            val restoredState = packageStateReader.read(packageName, journal.userId)
+            val observed = packageStateReader.read(packageName, journal.userId)
+            mountVerifier.checkRedirectOwnership(packageName, setOfNotNull(observed.basePath))
             val previous = journal.previousCommitted
             if (moduleChanged) {
                 val restoredModule = moduleStore.restorePrevious(packageName)
                 if (previous != null) check(restoredModule) { "Previous root module could not be restored" }
+            }
+            val restoredState = if (stockChanged) observed else {
+                packageStateReader.resolveMountSigner(observed, previous)
             }
             val previousMountUserSafe = runCatchingPreservingCancellation {
                 packageStateReader.installedUserIds(packageName) == setOf(journal.userId)
@@ -2565,11 +3146,11 @@ class RootMountTransactionCoordinator(
                     stockPath = requireNotNull(restoredState.basePath),
                     committedAtEpochMs = System.currentTimeMillis()
                 )
-                if (restoredPrevious.stockPath != previous.stockPath) {
+                if (restoreModuleState || restoredPrevious.stockPath != previous.stockPath) {
                     moduleStore.updateState(restoredPrevious)
                 }
                 try {
-                    stopAndWait(packageName, journal.userId)
+                    stopAndWait(packageName, journal.userId, setOf(restoredPrevious.stockPath))
                 } catch (_: RootTargetAppBusyException) {
                     // The previous payload will be re-established in root/Zygote first, then
                     // any restarted target process is verified after one more force-stop.
@@ -2578,9 +3159,8 @@ class RootMountTransactionCoordinator(
                 moduleStore.enable(packageName)
                 mountVerifier.verifyTargetsClear(setOf(restoredPrevious.stockPath))
                 mountVerifier.mountEverywhere(restoredPrevious)
-                mountVerifier.verifyMounted(restoredPrevious)
-                finalizeMountedProcessState(restoredPrevious)
-                completeTransaction(journal, restoredPrevious.copy(status = "MOUNTED"))
+                val verified = verifyAndFinalizeMount(restoredPrevious)
+                completeTransaction(journal, restoredPrevious.completedMount(), activationPending = verified.activationPending)
                 RootMountResult.RecoveredToPreviousMount(journal.transactionId, diagnosticId, reason)
             } else {
                 moduleStore.disable(packageName)
@@ -2591,7 +3171,8 @@ class RootMountTransactionCoordinator(
                     val stockState = inactiveCommittedForVerifiedStock(
                         previous,
                         restoredState,
-                        repatchRequired = externalStockUpdate
+                        repatchRequired = externalStockUpdate,
+                        restoreModuleState = restoreModuleState
                     )
                     if (stockState == null) transactionStore.clearCommitted(packageName)
                     completeTransaction(journal, stockState)
@@ -2620,16 +3201,18 @@ class RootMountTransactionCoordinator(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (rollbackFailure: Throwable) {
-            val durableCompletedRecovery = runCatchingPreservingCancellation {
+            val completion = runCatchingPreservingCancellation {
                 transactionStore.readActive(packageName)?.let { active ->
-                    readDurableCompletion(active)
+                    readDurableCompletion(active)?.let { active to it }
                 }
             }.getOrNull()
-            if (durableCompletedRecovery != null) {
+            if (completion != null) {
+                val (completedJournal, durableCompletedRecovery) = completion
                 cleanupDurableCompletion(
                     packageName,
                     journal.transactionId,
-                    durableCompletedRecovery.committedState
+                    durableCompletedRecovery.committedState,
+                    completedJournal
                 ).failure?.let { cleanupFailure ->
                     runCatchingPreservingCancellation {
                         transactionStore.appendDiagnostic(
@@ -2662,36 +3245,17 @@ class RootMountTransactionCoordinator(
                     "Rollback failed: ${rollbackFailure.stackTraceToString()}"
                 )
             }
+            // A restore can move the APK or reveal a different manager's rule.
+            // Do not disable the module or replace its commit if cleanup is blocked.
+            runCatchingPreservingCancellation {
+                clearRecoveryMounts(packageName, journal.userId, checkedTargets(), diagnosticId, allowRestart = true)
+            }.getOrElse { return recoveryFailure(diagnosticId, reason, it) }
             var stockFallback = runCatchingPreservingCancellation {
-                try {
-                    stopAndWait(packageName, journal.userId)
-                } catch (_: RootTargetAppBusyException) {
-                    transactionStore.appendDiagnostic(
-                        packageName,
-                        diagnosticId,
-                        "Target app restarted during stock fallback; continuing with ownership-verified cleanup"
-                    )
-                }
-                val targets = setOfNotNull(
-                    journal.initialPackageState?.basePath,
-                    journal.expectedPackageState?.basePath,
-                    journal.previousCommitted?.stockPath
-                ) + journal.candidateMountTargets
-                val lazyUnmounts = mountVerifier.removeAllUrvMounts(
-                    packageName,
-                    targets,
-                    allowLazyRecovery = true
-                )
-                if (lazyUnmounts.isNotEmpty()) {
-                    transactionStore.appendDiagnostic(
-                        packageName,
-                        diagnosticId,
-                        "Stock fallback used ownership-verified lazy unmount: ${lazyUnmounts.joinToString()}"
-                    )
-                }
-                mountVerifier.verifyTargetsClear(targets)
                 moduleStore.disable(packageName)
-                val stock = packageStateReader.read(packageName, journal.userId)
+                val observed = packageStateReader.read(packageName, journal.userId)
+                val stock = if (stockChanged) observed else {
+                    packageStateReader.resolveMountSigner(observed, journal.previousCommitted)
+                }
                 val externalStockUpdate = isVerifiedExternalStockUpdate(journal, stock)
                 check(isVerifiedStockRecovery(journal, stock) || externalStockUpdate) {
                     "Stock fallback state could not be verified"
@@ -2700,7 +3264,8 @@ class RootMountTransactionCoordinator(
                 val inactive = inactiveCommittedForVerifiedStock(
                     journal.previousCommitted,
                     stock,
-                    repatchRequired = externalStockUpdate
+                    repatchRequired = externalStockUpdate,
+                    restoreModuleState = restoreModuleState
                 )
                 if (inactive == null) transactionStore.clearCommitted(packageName)
                 completeTransaction(journal, inactive)
@@ -2745,14 +3310,21 @@ class RootMountTransactionCoordinator(
                         transactionStore.writeCommitted(previous.copy(active = false, status = "REPAIR_REQUIRED"))
                     }
                 }
-                RootMountResult.Failure(
-                    RootMountPhase.ROLLING_BACK,
-                    RootRecoveryState.NONE,
-                    diagnosticId,
-                    "$reason; automatic recovery failed: ${rollbackFailure.message}"
-                )
+                recoveryFailure(diagnosticId, reason, rollbackFailure)
             }
         }
+    }
+
+    private suspend fun clearCorruptMount(
+        packageName: String,
+        userId: Int,
+        previousPath: String?,
+        diagnosticId: String
+    ): Result<Unit> = runCatchingPreservingCancellation {
+        val current = packageStateReader.read(packageName, userId)
+        val targets = preflightMountTargets(current, setOfNotNull(previousPath)).targets
+        clearRecoveryMounts(packageName, userId, targets, diagnosticId, allowRestart = false)
+        moduleStore.disable(packageName)
     }
 
     private suspend fun recoverCorruptJournal(
@@ -2769,34 +3341,14 @@ class RootMountTransactionCoordinator(
         transactionId: String
     ): RootMountResult {
         val diagnosticId = "corrupt-${transactionId.take(8)}"
-        val current = packageStateReader.read(request.packageName, request.userId)
-        val stopped = runCatching {
-            stopAndWait(request.packageName, request.userId)
-            true
-        }.getOrDefault(false)
-        val mountsRemoved = stopped && runCatching {
-            val targets = setOfNotNull(current.basePath, previousCommitted?.stockPath)
-            val lazyUnmounts = mountVerifier.removeAllUrvMounts(
-                request.packageName,
-                targets,
-                allowLazyRecovery = true
-            )
-            if (lazyUnmounts.isNotEmpty()) {
-                transactionStore.appendDiagnostic(
-                    request.packageName,
-                    diagnosticId,
-                    "Corrupt-journal recovery used lazy unmount: ${lazyUnmounts.joinToString()}"
-                )
-            }
-            mountVerifier.verifyTargetsClear(targets)
-        }.isSuccess
-        val moduleDisabled = runCatching { moduleStore.disable(request.packageName) }.isSuccess
+        clearCorruptMount(request.packageName, request.userId, previousCommitted?.stockPath, diagnosticId)
+            .getOrElse { return recoveryFailure(diagnosticId, "Unreadable transaction journal", it) }
 
         var restored = packageStateReader.read(request.packageName, request.userId)
         var externalStockUpdate = previousCommitted?.let {
             isVerifiedExternalStockUpdate(it, restored)
         } == true
-        if (stopped && mountsRemoved && previousCommitted != null &&
+        if (previousCommitted != null &&
             !matchesCommittedStock(previousCommitted, restored) && !externalStockUpdate
         ) {
             val backupHashes = listOf(previousCommitted.stockSha256) +
@@ -2830,15 +3382,9 @@ class RootMountTransactionCoordinator(
             matchesCommittedStock(it, restored) || externalStockUpdate
         }
             ?: isStructurallyVerifiedStock(restored)
-        val processStateProven = if (stopped && mountsRemoved && moduleDisabled && stockProven) {
-            runCatchingPreservingCancellation {
-                finalizeStockProcessState(restored)
-            }.isSuccess
-        } else {
-            false
-        }
-        val recoveryProven =
-            stopped && mountsRemoved && moduleDisabled && stockProven && processStateProven
+        val recoveryProven = stockProven && runCatchingPreservingCancellation {
+            finalizeStockProcessState(restored)
+        }.isSuccess
         val inactive = previousCommitted?.copy(
             active = false,
             status = when {
@@ -2890,43 +3436,13 @@ class RootMountTransactionCoordinator(
         reason: String
     ): RootMountResult {
         val diagnosticId = "committed-${transactionId.take(8)}"
-        val initial = packageStateReader.read(packageName, userId)
-        val stopped = runCatching {
-            stopAndWait(packageName, userId)
-            true
-        }.getOrDefault(false)
-        val mountsRemoved = stopped && runCatching {
-            val discovered = mountVerifier.findUrvMounts(
-                packageName,
-                setOfNotNull(initial.basePath)
-            )
-            val targets = setOfNotNull(initial.basePath) + discovered.map(MountInfoEntry::mountPoint)
-            val lazyUnmounts = mountVerifier.removeAllUrvMounts(
-                packageName,
-                targets,
-                allowLazyRecovery = true
-            )
-            if (lazyUnmounts.isNotEmpty()) {
-                transactionStore.appendDiagnostic(
-                    packageName,
-                    diagnosticId,
-                    "Corrupt committed-state recovery used lazy unmount: ${lazyUnmounts.joinToString()}"
-                )
-            }
-            mountVerifier.verifyTargetsClear(targets)
-        }.isSuccess
-        val moduleDisabled = runCatching { moduleStore.disable(packageName) }.isSuccess
+        clearCorruptMount(packageName, userId, null, diagnosticId)
+            .getOrElse { return recoveryFailure(diagnosticId, reason, it) }
         val restored = packageStateReader.read(packageName, userId)
         val stockProven = !restored.installed || isStructurallyVerifiedStock(restored)
-        val processStateProven = if (stopped && mountsRemoved && moduleDisabled && stockProven) {
-            runCatchingPreservingCancellation {
-                finalizeStockProcessState(restored)
-            }.isSuccess
-        } else {
-            false
-        }
-        val recoveryProven =
-            stopped && mountsRemoved && moduleDisabled && stockProven && processStateProven
+        val recoveryProven = stockProven && runCatchingPreservingCancellation {
+            finalizeStockProcessState(restored)
+        }.isSuccess
         transactionStore.appendDiagnostic(
             packageName,
             diagnosticId,
@@ -3033,27 +3549,19 @@ class RootMountTransactionCoordinator(
             state.matchesSplits(committed.stockSplits) &&
             state.enabled == committed.enabled
 
+    private fun matchesActiveCommit(committed: RootCommittedState, module: RootCommittedState): Boolean =
+        matchesReusableModule(committed, module) || matchesDisabledModule(committed, module)
+
+    private fun matchesDisabledModule(committed: RootCommittedState, module: RootCommittedState): Boolean =
+        !module.active && module.status == "STOCK" && module.stockPath == committed.stockPath &&
+            sameCommittedPayloadIdentity(committed, module)
+
     private fun matchesReusableModule(
         committed: RootCommittedState,
         module: RootCommittedState
     ): Boolean =
-        module.packageName == committed.packageName &&
-            module.userId == committed.userId &&
-            module.versionName == committed.versionName &&
-            module.versionCode == committed.versionCode &&
-            module.signerSha256 == committed.signerSha256 &&
-            module.stockPath == committed.stockPath &&
-            module.stockSha256 == committed.stockSha256 &&
-            module.active == committed.active &&
-            module.patchedPath == committed.patchedPath &&
-            module.patchedSha256 == committed.patchedSha256 &&
-            module.stockShadowPath == committed.stockShadowPath &&
-            module.stockShadowSha256 == committed.stockShadowSha256 &&
-            module.preserveStockAcrossBoot == committed.preserveStockAcrossBoot &&
-            module.topology == committed.topology &&
-            module.stockSplits == committed.stockSplits &&
-            module.enabled == committed.enabled &&
-            module.launcherResolvable == committed.launcherResolvable
+        module.stockPath == committed.stockPath && module.active == committed.active &&
+            sameCommittedPayloadIdentity(committed, module)
 
     private fun isVerifiedExternalStockUpdate(
         journal: RootMountJournal,
@@ -3099,7 +3607,8 @@ class RootMountTransactionCoordinator(
     private suspend fun inactiveCommittedForVerifiedStock(
         previous: RootCommittedState?,
         restored: RootPackageState,
-        repatchRequired: Boolean = false
+        repatchRequired: Boolean = false,
+        restoreModuleState: Boolean = false
     ): RootCommittedState? {
         previous ?: return null
         val inactive = if (repatchRequired) {
@@ -3124,7 +3633,7 @@ class RootMountTransactionCoordinator(
                 committedAtEpochMs = System.currentTimeMillis()
             )
         }
-        if (!repatchRequired && inactive.stockPath != previous.stockPath) {
+        if (restoreModuleState || (!repatchRequired && inactive.stockPath != previous.stockPath)) {
             moduleStore.updateState(inactive)
         }
         return inactive
@@ -3236,6 +3745,7 @@ class RootMountTransactionCoordinator(
             actual.patchedSha256 == expected.patchedSha256 &&
             actual.stockShadowPath == expected.stockShadowPath &&
             actual.stockShadowSha256 == expected.stockShadowSha256 &&
+            actual.preferNoMount == expected.preferNoMount &&
             actual.preserveStockAcrossBoot == expected.preserveStockAcrossBoot &&
             actual.topology == expected.topology &&
             actual.stockSplits == expected.stockSplits &&
@@ -3384,6 +3894,8 @@ class RootMountTransactionCoordinator(
     }
 
     private companion object {
+        const val NOMOUNT_HANDOFF_PENDING = "NOMOUNT_HANDOFF_PENDING"
+        const val MODULE_STATE_RETARGET_PENDING = "MODULE_STATE_RETARGET_PENDING"
         val mutexes = ConcurrentHashMap<String, Mutex>()
         val MOUNTING_OPERATIONS = setOf(
             RootMountOperation.MOUNT_ONLY,
@@ -3400,6 +3912,8 @@ class RootMountTransactionCoordinator(
             RootMountOperation.RECOVER
         )
         val RESUMABLE_AFTER_RECOVERY_OPERATIONS = MOUNTING_OPERATIONS + RootMountOperation.UNMOUNT
+        const val PACKAGE_PATH_TIMEOUT_SECONDS = 15L
+        const val BOOT_ID_TIMEOUT_SECONDS = 5L
         const val FORCE_STOP_TIMEOUT_SECONDS = 15L
         const val POST_MOUNT_STOP_GRACE_MS = 1_000L
         const val PROCESS_NAMESPACE_STABILITY_ATTEMPTS = 5

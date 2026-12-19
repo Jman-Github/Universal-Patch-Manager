@@ -274,7 +274,6 @@ internal class AppEntryArchive(
         val context = currentCoroutineContext()
         val checkCancelled = { context.ensureActive() }
         var imported = 0
-        var updated = 0
         var skipped = 0
         ZipFile(plan.file).use { zip ->
             val entries = readManifest(zip).entries
@@ -345,22 +344,17 @@ internal class AppEntryArchive(
                                 ?.let(SharedApkFiles::resolve)?.takeIf(File::isFile)
                                 ?.let { contentHash(it, checkCancelled) == contentHash(repatch!!, checkCancelled) } == true)
                     }
-                    // A key collision with different patching state must retain both entries.
-                    var restoredKey = entry.restoreKey()
-                    if (!duplicate && apps.get(restoredKey) != null) {
-                        restoredKey = buildSavedAppEntryKey(entry.packageName, "archive:" + java.util.UUID.randomUUID())
-                    }
                     val record = InstalledApp(
-                        restoredKey, entry.originalPackageName, entry.version, InstallType.SAVED, 0,
+                        entry.restoreKey(), entry.originalPackageName, entry.version, InstallType.SAVED, 0,
                         selectionPayload = payload, createdAt = entry.createdAt, useMount = entry.useMount,
                         versionCode = entry.versionCode
                     )
                     if (duplicate) {
                         skipped++
                     } else {
-                        val wasUpdated = apps.restoreArchivedApp(record, apk, repatch, selection.filterKeys { it in used })
+                        apps.restoreArchivedApp(record, apk, repatch, selection.filterKeys { it in used })
                         committed = true
-                        if (wasUpdated) updated++ else imported++
+                        imported++
                     }
                 } catch (error: CancellationException) {
                     throw error
@@ -377,7 +371,7 @@ internal class AppEntryArchive(
                 onProgress(Progress(Stage.Importing, processed + 1, selected.size, entry.label))
             }
         }
-        ImportResult(imported, updated, skipped)
+        ImportResult(imported, updated = 0, skipped = skipped)
     }
 
     // Local option inputs are copied on restore, so compare their content, not their paths.

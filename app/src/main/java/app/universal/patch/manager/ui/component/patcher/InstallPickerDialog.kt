@@ -44,11 +44,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.universal.patch.manager.R
+import app.universal.patch.manager.domain.installer.RootInstaller
 import app.universal.patch.manager.domain.installer.InstallerManager
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.util.toast
 import com.google.accompanist.drawablepainter.rememberDrawablePainter
 import app.universal.patch.manager.ui.component.CenteredDialogTitle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 
@@ -90,6 +92,7 @@ fun InstallerPickerDialog(
     var playStoreConfigurationToken by remember {
         mutableStateOf<InstallerManager.Token?>(null)
     }
+    var savingNoMount by remember { mutableStateOf(false) }
     var selectedToken by remember(initialSelection) {
         mutableStateOf(
             initialSelection
@@ -144,9 +147,9 @@ fun InstallerPickerDialog(
     val scrollState = rememberScrollState()
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!savingNoMount) onDismiss() },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = { if (!savingNoMount) onDismiss() }, enabled = !savingNoMount) {
                 Text(stringResource(R.string.cancel))
             }
         },
@@ -156,7 +159,7 @@ fun InstallerPickerDialog(
                     onConfirm(effectiveToken)
                     onDismiss()
                 },
-                enabled = confirmEnabled
+                enabled = confirmEnabled && !savingNoMount
             ) {
                 Text(stringResource(confirmLabel))
             }
@@ -270,16 +273,16 @@ fun InstallerPickerDialog(
                                 Text(stringResource(R.string.configure))
                             }
                         }
-                    } else if (hasPlayStoreConfiguration) {
+                    } else if (hasPlayStoreConfiguration || option.token == InstallerManager.Token.AutoSaved) {
                         FilledTonalButton(
                             onClick = {
-                                if (selectedToken != option.token) {
+                                if (enabled && selectedToken != option.token) {
                                     installAsPlayStore = false
                                 }
-                                selectedToken = option.token
+                                if (enabled) selectedToken = option.token
                                 playStoreConfigurationToken = option.token
                             },
-                            enabled = enabled,
+                            enabled = enabled || option.token == InstallerManager.Token.AutoSaved,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -319,6 +322,47 @@ fun InstallerPickerDialog(
 
     playStoreConfigurationToken?.let { configurationToken ->
         PlayStoreSourceConfigurationDialog(
+            canDismiss = !savingNoMount,
+            playStoreEnabled = playStoreModeAvailable(configurationToken),
+            additionalOptions = {
+                if (configurationToken == InstallerManager.Token.AutoSaved) {
+                    val rootInstaller: RootInstaller = koinInject()
+                    val preferred by prefs.preferNoMount.getAsState()
+                    var available by remember { mutableStateOf(false) }
+                    LaunchedEffect(rootInstaller) {
+                        available = try {
+                            rootInstaller.isNoMountAvailable()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                    ConfigurationToggle(
+                        title = stringResource(R.string.installer_prefer_nomount),
+                        description = stringResource(if (available) R.string.installer_prefer_nomount_description
+                            else R.string.installer_prefer_nomount_unavailable),
+                        checked = preferred,
+                        enabled = available && !savingNoMount,
+                        onCheckedChange = { enabled ->
+                            if (!savingNoMount) {
+                                savingNoMount = true
+                                scope.launch {
+                                    try {
+                                        prefs.preferNoMount.update(enabled)
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        context.toast(context.getString(R.string.installer_prefer_nomount_save_failed))
+                                    } finally {
+                                        savingNoMount = false
+                                    }
+                                }
+                            }
+                        }
+                    )
+                }
+            },
             installerName = visibleOptions
                 .firstOrNull { it.token == configurationToken }
                 ?.label
@@ -328,7 +372,7 @@ fun InstallerPickerDialog(
                 selectedToken = configurationToken
                 installAsPlayStore = enabled
             },
-            onDismiss = { playStoreConfigurationToken = null }
+            onDismiss = { if (!savingNoMount) playStoreConfigurationToken = null }
         )
     }
 }

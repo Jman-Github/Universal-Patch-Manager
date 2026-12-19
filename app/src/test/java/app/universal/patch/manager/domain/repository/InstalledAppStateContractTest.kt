@@ -128,6 +128,39 @@ class InstalledAppStateContractTest {
         )
     }
 
+    @Test
+    fun `archive restore chooses a free key inside both publication locks`() {
+        val restore = source("domain/repository/InstalledAppRepository.kt")
+            .substringAfter("internal suspend fun restoreArchivedApp(", "")
+            .substringBefore("suspend fun rememberVersionCode(")
+        val lock = restore.indexOf("withSavedAppMutation(record.currentPackageName)")
+        val files = restore.indexOf("patchedAppFilesMutex.withLock")
+        val collision = restore.indexOf("while (dao.get(key) != null)")
+        val retry = restore.indexOf("key = buildSavedAppEntryKey(")
+        val target = restore.indexOf("fs.getPatchedAppFile(key, record.version)")
+        assertTrue(lock >= 0 && files > lock && collision > files, "archive key can be claimed before publication")
+        assertTrue(retry > collision && target > retry)
+        assertTrue(restore.indexOf("currentPackageName = key") > target)
+    }
+
+    @Test
+    fun `explicit clear holds the publication lock from saved snapshot through file deletion`() {
+        val clear = source("ui/screen/settings/StorageSettingsScreen.kt")
+            .substringAfter("StorageClearTarget.PatchedApps ->", "")
+            .substringBefore("StorageClearTarget.RetainedOriginals ->")
+        val locked = clear.substringAfter("installedAppRepository.patchedAppFilesMutex.withLock {", "")
+            .substringBefore("\n        }")
+        val snapshot = locked.indexOf("installedAppRepository.getByInstallType(InstallType.SAVED)")
+        val remove = locked.indexOf("installedAppRepository.delete(app)")
+        val files = locked.indexOf("deleteContentsAndReturnBytes()")
+        assertTrue(snapshot >= 0 && remove > snapshot && files > remove, "a new saved APK can be swept without its row")
+        assertFalse(locked.contains("withSavedAppMutation("))
+    }
+
+    private fun source(path: String) = sequenceOf("app/src/main", "src/main")
+        .map { java.io.File("$it/java/app/universal/patch/manager/$path") }
+        .first { it.isFile }.readText().replace("\r\n", "\n")
+
     private fun record(
         currentPackageName: String,
         createdAt: Long,

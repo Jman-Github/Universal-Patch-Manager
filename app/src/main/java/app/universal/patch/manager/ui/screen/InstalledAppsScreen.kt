@@ -225,14 +225,8 @@ fun InstalledAppsScreen(
                     val isInstalledOnDevice = viewModel.installedOnDeviceMap[packageName] == true
                     val hasSavedCopy = viewModel.savedCopyMap[packageName] == true
                     val savedApkAbiLabel = viewModel.savedApkAbiLabelMap[packageName]
-                    val isMounted = if (
-                        installedApp.installType == InstallType.MOUNT && supportsRootMount
-                    ) {
-                        viewModel.mountedOnDeviceMap[packageName]
-                            ?: (viewModel.installedOnDeviceMap[packageName] == true)
-                    } else {
-                        false
-                    }
+                    val isMounted = installedApp.installType == InstallType.MOUNT &&
+                        supportsRootMount && viewModel.mountedOnDeviceMap[packageName] == true
                     val bundleSummaries = viewModel.bundleSummaries[packageName].orEmpty()
 
                     if (showPlaceholder) {

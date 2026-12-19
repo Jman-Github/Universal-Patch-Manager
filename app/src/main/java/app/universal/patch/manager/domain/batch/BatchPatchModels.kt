@@ -52,6 +52,18 @@ data class BatchBundleRef(
     val usesRevancedPatcher22: Boolean = false,
 )
 
+// The saved path can be reused by a later patch of the same package and version.
+@Serializable
+data class BatchSavedOutput(
+    val entryKey: String,
+    val packageName: String,
+    val version: String,
+    val versionCode: Long?,
+    val createdAt: Long,
+    val sha256: String,
+    val repatchSourcePath: String? = null
+)
+
 /** Resolve the label from the same preflight snapshot as the picker, without another row update. */
 internal fun List<BatchBundleRef>.engineFor(selection: PatchSelection): String? = selection
     .filterValues { it.isNotEmpty() }.keys
@@ -127,6 +139,7 @@ data class BatchPatchItem(
     val signatureInjection: SignatureMetadataWorkflowProgress = SignatureMetadataWorkflowProgress(),
     // The requested target (possibly a saved variant), or the unique row key in a manual queue.
     val key: String = packageName,
+    val savedOutput: BatchSavedOutput? = null,
     val patchWarnings: PatchRunWarnings = PatchRunWarnings(),
     // Preflight only; raw legacy options must never be submitted to the worker.
     val pendingMorpheOptions: PatchProfilePayload? = null,
@@ -505,6 +518,7 @@ data class BatchResultItemSnapshot(
     val logLines: List<String> = emptyList(),
     // Results saved before queue items had their own keys fall back to the package name.
     val key: String? = null,
+    val savedOutput: BatchSavedOutput? = null,
     val patchWarnings: PatchRunWarnings = PatchRunWarnings(),
     val preserveOnAttach: Boolean = false,
     val followsPickerDefaults: Boolean = false,

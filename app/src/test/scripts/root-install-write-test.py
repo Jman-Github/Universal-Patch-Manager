@@ -41,7 +41,8 @@ deps += [artifact("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm"),
 base = ROOT / "app/src/main/java/app/universal/patch/manager/domain/installer/root"
 tests = ROOT / "app/src/test/java/app/universal/patch/manager/domain/installer/root"
 main_names = ["RootInstallCommands", "RootPaths", "RootMountModels", "RootMountBoundaries",
-              "RootSplitApks", "RootMountPolicy", "RootMountTransactionCoordinator", "MountTableReader"]
+              "RootSplitApks", "RootMountPolicy", "RootMountTransactionCoordinator", "MountTableReader",
+              "RootMountVerifier", "RootMountNamespaces", "RootNoMount"]
 test_names = ["RootInstallCommandsTest", "RootSplitApksTest", "RootMountPolicyTest", "RootMountTransactionCoordinatorTest"]
 with tempfile.TemporaryDirectory(prefix="root-install-write-", dir=ROOT / "build") as directory:
     work = Path(directory)
