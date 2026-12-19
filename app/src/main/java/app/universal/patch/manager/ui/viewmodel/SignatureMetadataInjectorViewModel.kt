@@ -1058,67 +1058,68 @@ class SignatureMetadataInjectorViewModel(
                 }
             }
             val sessionId = packageInstaller.createSession(params)
-            val session = packageInstaller.openSession(sessionId)
             val confirmation = sessionInstaller.watchConfirmation(sessionId, expectedPackage)
             val result = CompletableDeferred<InstallOutcome>()
             var completed = false
             try {
-                apkFiles.forEachIndexed { index, file ->
-                    currentCoroutineContext().ensureActive()
-                    file.inputStream().use { input ->
-                        session.openWrite("$index.apk", 0, file.length()).use { output ->
-                            input.copyInstallPayloadTo(output)
-                            session.fsync(output)
+                packageInstaller.openSession(sessionId).use { session ->
+                    apkFiles.forEachIndexed { index, file ->
+                        currentCoroutineContext().ensureActive()
+                        file.inputStream().use { input ->
+                            session.openWrite("$index.apk", 0, file.length()).use { output ->
+                                input.copyInstallPayloadTo(output)
+                                session.fsync(output)
+                            }
                         }
                     }
-                }
 
-                val intentSender = IntentSenderCompat.create { resultIntent ->
-                    val status = resultIntent.getIntExtra(
-                        AndroidPackageInstaller.EXTRA_STATUS,
-                        AndroidPackageInstaller.STATUS_FAILURE
-                    )
-                    if (status == AndroidPackageInstaller.STATUS_PENDING_USER_ACTION) {
-                        val confirmationIntent = resultIntent.readConfirmationIntent()
-                        if (confirmationIntent == null) {
+                    val intentSender = IntentSenderCompat.create { resultIntent ->
+                        val status = resultIntent.getIntExtra(
+                            AndroidPackageInstaller.EXTRA_STATUS,
+                            AndroidPackageInstaller.STATUS_FAILURE
+                        )
+                        if (status == AndroidPackageInstaller.STATUS_PENDING_USER_ACTION) {
+                            val confirmationIntent = resultIntent.readConfirmationIntent()
+                            if (confirmationIntent == null) {
+                                confirmation.close()
+                                result.complete(
+                                    InstallOutcome(
+                                        AndroidPackageInstaller.STATUS_FAILURE,
+                                        app.getString(R.string.split_installer_failed)
+                                    )
+                                )
+                            } else {
+                                appendLog("Waiting for Package Installer confirmation")
+                                viewModelScope.launch(Dispatchers.Main.immediate) {
+                                    if (result.isCompleted) return@launch
+                                    confirmation.show(
+                                        open = { confirmationIntent.launchInstallConfirmation(app) },
+                                        onCancel = { result.cancel(CancellationException("Installation cancelled")) },
+                                        onError = { error ->
+                                            result.complete(InstallOutcome(AndroidPackageInstaller.STATUS_FAILURE, error.message))
+                                        }
+                                    )
+                                }
+                            }
+                        } else if (!result.isCompleted) {
                             confirmation.close()
                             result.complete(
                                 InstallOutcome(
-                                    AndroidPackageInstaller.STATUS_FAILURE,
-                                    app.getString(R.string.split_installer_failed)
+                                    status,
+                                    resultIntent.getStringExtra(
+                                        AndroidPackageInstaller.EXTRA_STATUS_MESSAGE
+                                    )
                                 )
                             )
-                        } else {
-                            appendLog("Waiting for Package Installer confirmation")
-                            viewModelScope.launch(Dispatchers.Main.immediate) {
-                                if (result.isCompleted) return@launch
-                                confirmation.show(
-                                    open = { confirmationIntent.launchInstallConfirmation(app) },
-                                    onCancel = { result.cancel(CancellationException("Installation cancelled")) },
-                                    onError = { error ->
-                                        result.complete(InstallOutcome(AndroidPackageInstaller.STATUS_FAILURE, error.message))
-                                    }
-                                )
-                            }
                         }
-                    } else if (!result.isCompleted) {
-                        confirmation.close()
-                        result.complete(
-                            InstallOutcome(
-                                status,
-                                resultIntent.getStringExtra(
-                                    AndroidPackageInstaller.EXTRA_STATUS_MESSAGE
-                                )
-                            )
-                        )
                     }
+                    confirmation.start { success ->
+                        result.completeFromSessionFinished(success, InstallOutcome(AndroidPackageInstaller.STATUS_SUCCESS, null),
+                            InstallOutcome(AndroidPackageInstaller.STATUS_FAILURE, null), this)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    session.commit(intentSender)
                 }
-                confirmation.start { success ->
-                    result.completeFromSessionFinished(success, InstallOutcome(AndroidPackageInstaller.STATUS_SUCCESS, null),
-                        InstallOutcome(AndroidPackageInstaller.STATUS_FAILURE, null), this)
-                }
-                currentCoroutineContext().ensureActive()
-                session.commit(intentSender)
                 val installOutcome = withTimeoutOrNull(SPLIT_INSTALL_TIMEOUT_MS) { result.await() }
                     ?: InstallOutcome(AndroidPackageInstaller.STATUS_FAILURE_TIMEOUT, app.getString(R.string.installer_hint_timeout))
                 completed = installOutcome.status ==
@@ -1127,7 +1128,6 @@ class SignatureMetadataInjectorViewModel(
             } finally {
                 result.cancel()
                 confirmation.close()
-                runCatching { session.close() }
                 if (!completed) {
                     runCatching { packageInstaller.abandonSession(sessionId) }
                 }

@@ -17,6 +17,33 @@ class PendingInstallConfirmationsTest {
     }
 
     @Test
+    fun `install activity retires stale actions but keeps completion and later requests`() {
+        val s = Session()
+        val results = mutableListOf<Boolean>()
+        s.monitor.start { results += it }
+        s.monitor.retirePrompt()
+        var opens = 0
+        s.monitor.show({ opens++ }, { error("stale cancellation") }, { throw it })
+        val old = s.registry.pending.value.getValue(42)
+        s.monitor.retirePrompt()
+        assertTrue(s.registry.pending.value.isEmpty())
+        old.open()
+        old.cancel()
+        assertEquals(1, opens)
+        assertEquals(0, s.unregisters)
+        assertTrue(results.isEmpty())
+
+        s.monitor.show({ opens++ }, { error("unexpected cancellation") }, { throw it })
+        s.registry.reopen(s.registry.pending.value.getValue(42))
+        assertEquals(3, opens)
+        s.finish(true)
+        s.delayed.single().invoke()
+        assertEquals(listOf(true), results)
+        assertTrue(s.registry.pending.value.isEmpty())
+        assertEquals(1, s.unregisters)
+    }
+
+    @Test
     fun `callback-only completion works even before any confirmation intent`() {
         val s = Session()
         val results = mutableListOf<Boolean>()

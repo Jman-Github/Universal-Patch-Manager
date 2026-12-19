@@ -1769,6 +1769,13 @@ Enable them again (or pick alternatives) and then try patching once more.</strin
     <string name="installer_choose_per_install_title">Choose installer per install</string>
     <string name="installer_choose_per_install_description">When enabled, the patcher, saved patched app, and downloaded apps screens will ask which installer to use each time. Primary and fallback installer settings below are disabled while this is on</string>
     <string name="installer_choose_for_this_install_title">Choose installer for this install</string>
+    <string name="install_confirmation_help">Installer not showing?</string>
+    <string name="install_confirmation_pending">Waiting for the installer</string>
+    <string name="install_confirmation_no_package">If you already confirmed the installation, you can dismiss this dialog. Otherwise, open the installer to continue.</string>
+    <string name="install_confirmation_explanation">If you already confirmed the installation of %1$s, you can dismiss this dialog. Otherwise, open the installer to continue.</string>
+    <string name="install_confirmation_open">Open installer</string>
+    <string name="install_confirmation_cancel">Cancel install</string>
+    <string name="install_confirmation_next">Install %1$d of %2$d · Show next</string>
     <string name="installer_fallback_prompt_title">Try fallback installer?</string>
     <string name="installer_fallback_prompt_failure_label">Primary installer failed</string>
     <string name="installer_fallback_prompt_fallback_label">Try fallback installer: %1$s</string>
