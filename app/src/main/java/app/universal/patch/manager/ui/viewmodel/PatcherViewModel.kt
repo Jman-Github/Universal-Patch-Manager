@@ -4271,10 +4271,9 @@ class PatcherViewModel(
                         val installedStock = installedBaseInfo?.applicationInfo?.sourceDir
                             ?.let(::File)
                             ?.takeIf(File::isFile)
-                            ?: throw IllegalStateException(
-                                app.getString(R.string.install_app_fail_missing_stock)
-                            )
-                        listOf(installedStock)
+                        // If only root sees the base, the coordinator must prove the
+                        // committed stock identity after clearing the previous bind.
+                        listOfNotNull(installedStock)
                     }
                 }
                 (installedBaseInfo != null) to RootMountRequest(

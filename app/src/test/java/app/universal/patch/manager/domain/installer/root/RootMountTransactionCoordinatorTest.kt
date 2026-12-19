@@ -3850,6 +3850,218 @@ class RootMountTransactionCoordinatorTest {
     }
 
     @Test
+    fun `soft reboot can remount exact stock with the committed patch signer`() = runBlocking {
+        for (manual in listOf(false, true)) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial).copy(
+                active = !manual, status = if (manual) "REPATCH_REQUIRED" else "MOUNTED"
+            )
+            fixture.store.committed = state
+            fixture.module.snapshotHash = state.patchedSha256
+            val signer = testSha256("patch signer")
+            fixture.reader.state = fixture.initial.copy(signerSha256 = signer)
+            fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+                state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256
+            )
+            val result = fixture.coordinator.execute(fixture.request(
+                if (manual) RootMountOperation.MOUNT_ONLY else RootMountOperation.RECONCILE
+            ))
+            assertIs<RootMountResult.Success>(result, "manual=$manual: $result")
+            assertEquals(1, fixture.verifier.mountCalls)
+            assertEquals(state.signerSha256, fixture.store.committed?.signerSha256)
+            assertEquals("MOUNTED", fixture.store.committed?.status)
+            assertTrue(fixture.installer.replaceCalls.isEmpty())
+        }
+    }
+
+    @Test
+    fun `soft reboot repair retries an unreadable patch then enables the disabled module`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.module.committedState = state.copy(active = false, status = "STOCK")
+        fixture.module.snapshotHash = state.patchedSha256
+        val signer = testSha256("patch signer")
+        fixture.reader.state = fixture.initial.copy(signerSha256 = signer)
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            suspend fun repair() = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)?.result
+            assertIs<RootMountResult.Busy>(repair())
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertEquals(0, fixture.module.enableCalls)
+            fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+                state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256
+            )
+            assertIs<RootMountResult.Success>(repair())
+            assertEquals(1, fixture.module.enableCalls)
+            assertEquals(state.signerSha256, fixture.store.committed?.signerSha256)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `soft reboot inactive repair remounts a matching disabled module`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "REPATCH_REQUIRED")
+        fixture.store.committed = state
+        fixture.module.committedState = state.copy(active = false, status = "STOCK")
+        fixture.module.snapshotHash = state.patchedSha256
+        val signer = testSha256("patch signer")
+        fixture.reader.state = fixture.initial.copy(signerSha256 = signer)
+        fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+            state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256
+        )
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val result = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)?.result
+            assertIs<RootMountResult.Success>(result, "$result")
+            assertEquals(1, fixture.module.enableCalls)
+            assertEquals("MOUNTED", fixture.store.committed?.status)
+            assertEquals(state.signerSha256, fixture.store.committed?.signerSha256)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `soft reboot inactive repair rebuilds backups with the committed stock signer`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "REPAIR_REQUIRED")
+        fixture.store.committed = state
+        val signer = testSha256("patch signer")
+        fixture.reader.state = fixture.initial.copy(signerSha256 = signer)
+        fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+            state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256
+        )
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val patched = cache.resolve("backup-patched.apk").apply { writeText("patched") }
+            val stock = cache.resolve("backup-stock.apk").apply { writeText("stock") }
+            fixture.reader.artifacts[patched.absolutePath] = RootArtifactState(
+                patched.absolutePath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256,
+                topology = state.topology
+            )
+            fixture.reader.artifacts[stock.absolutePath] = RootArtifactState(
+                stock.absolutePath, PACKAGE, state.versionName, state.versionCode, state.signerSha256,
+                state.stockSha256, topology = state.topology
+            )
+            fixture.module.copiedPayloads = listOf(patched, stock)
+
+            val result = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)?.result
+
+            assertIs<RootMountResult.Success>(result, "$result")
+            assertEquals(1, fixture.module.stageCalls)
+            assertEquals(state.signerSha256, fixture.store.committed?.signerSha256)
+            assertEquals(true, fixture.store.committed?.active)
+            assertTrue(fixture.installer.replaceCalls.isEmpty())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `soft reboot permanent module removal skips patch signer inspection`() = runBlocking {
+        val raw = defaultState()
+        val previous = committed(raw)
+        val patchSigner = testSha256("patch signer")
+        val fixture = Fixture(initial = raw.copy(signerSha256 = patchSigner))
+        fixture.store.committed = previous
+        fixture.module.snapshotHash = previous.patchedSha256
+        fixture.verifier.onRemove = { fixture.reader.state = raw.copy(signerSha256 = patchSigner) }
+
+        val result = fixture.coordinator.execute(
+            fixture.request(RootMountOperation.UNMOUNT).copy(removeModuleAfterUnmount = true)
+        )
+
+        assertIs<RootMountResult.Success>(result, "$result")
+        assertEquals(1, fixture.module.removeCalls)
+        assertEquals(null, fixture.store.committed)
+        assertFalse(fixture.store.activeExists(PACKAGE))
+    }
+
+    @Test
+    fun `soft reboot mount only defers an unreadable patch`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "REPATCH_REQUIRED")
+        fixture.store.committed = state
+        fixture.module.committedState = state.copy(active = false, status = "STOCK")
+        fixture.module.snapshotHash = state.patchedSha256
+        fixture.reader.state = fixture.initial.copy(signerSha256 = testSha256("patch signer"))
+
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.MOUNT_ONLY))
+
+        assertIs<RootMountResult.Busy>(result, "$result")
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertEquals(0, fixture.module.enableCalls)
+        assertEquals(0, fixture.verifier.mountCalls)
+        assertEquals(state, fixture.store.committed)
+    }
+
+    @Test
+    fun `soft reboot inactive repair defers an unreadable patch`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial).copy(active = false, status = "REPATCH_REQUIRED")
+        fixture.store.committed = state
+        fixture.module.committedState = state.copy(active = false, status = "STOCK")
+        fixture.module.snapshotHash = state.patchedSha256
+        fixture.reader.state = fixture.initial.copy(signerSha256 = testSha256("patch signer"))
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val result = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache)?.result
+            assertIs<RootMountResult.Busy>(result, "$result")
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertEquals(0, fixture.module.enableCalls)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `soft reboot rollback restores a verified previous bind without replacing stock`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        fixture.store.active = journal(RootMountPhase.MOUNTING, fixture.initial, state).copy(
+            operation = RootMountOperation.MOUNT_ONLY, stockMutationStarted = false, registrationGap = false,
+            moduleMutationStarted = false, mountMutationStarted = true
+        )
+        val signer = testSha256("patch signer")
+        fixture.reader.state = fixture.initial.copy(signerSha256 = signer)
+        fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+            state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256
+        )
+        val result = fixture.coordinator.execute(fixture.request(RootMountOperation.RECOVER))
+        assertIs<RootMountResult.RecoveredToPreviousMount>(result, "$result")
+        assertEquals(0, fixture.installer.backupRestoreCalls)
+        assertEquals(1, fixture.verifier.mountCalls)
+        assertEquals(state.signerSha256, fixture.store.committed?.signerSha256)
+        assertTrue(fixture.installer.replaceCalls.isEmpty())
+    }
+
+    @Test
+    fun `soft reboot cannot excuse foreign signer or changed bytes`() = runBlocking {
+        for (change in listOf("foreign", "stock", "patch", "path")) {
+            val fixture = Fixture()
+            val state = committed(fixture.initial)
+            fixture.store.committed = state
+            val signer = testSha256("patch signer")
+            fixture.reader.state = fixture.initial.copy(
+                signerSha256 = if (change == "foreign") testSha256("foreign") else signer,
+                baseSha256 = if (change == "stock") testSha256("update") else state.stockSha256,
+                basePath = if (change == "path") "/data/app/new/base.apk" else state.stockPath
+            )
+            fixture.reader.artifacts[File(state.patchedPath).absolutePath] = RootArtifactState(
+                state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer,
+                if (change == "patch") testSha256("replacement") else state.patchedSha256
+            )
+            val result = fixture.coordinator.execute(fixture.request(RootMountOperation.RECONCILE))
+            assertIs<RootMountResult.RequiresRepatch>(result, change)
+            assertEquals(0, fixture.verifier.mountCalls)
+        }
+    }
+
+    @Test
     fun `manual mount retries a stale repatch status when stock identity still matches`() = runBlocking {
         val fixture = Fixture()
         val previous = committed(fixture.initial).copy(active = false, status = "REPATCH_REQUIRED")
@@ -6834,6 +7046,7 @@ class RootMountTransactionCoordinatorTest {
             return snapshotHash
         }
         var installedStockPathsForRestore: List<String>? = null
+        var copiedPayloads: List<File> = emptyList()
 
         override suspend fun copyCommittedPayloads(
             state: RootCommittedState,
@@ -6841,7 +7054,7 @@ class RootMountTransactionCoordinatorTest {
             installedStockPaths: List<String>
         ): List<File> {
             installedStockPathsForRestore = installedStockPaths
-            return emptyList()
+            return copiedPayloads
         }
 
         override suspend fun snapshotInactive(state: RootCommittedState): String? =

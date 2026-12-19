@@ -178,6 +178,27 @@ class AndroidPackageStateReader(
         }
     }
 
+    // Cache only the identity of immutable bytes, never a path or a mount decision.
+    private val patchIdentities = android.util.LruCache<String, RootArtifactState>(16)
+
+    override suspend fun inspectCommittedPatch(state: RootCommittedState): RootArtifactState {
+        patchIdentities.get(state.patchedSha256)?.let { return it }
+        val source = shellQuote(RootPaths.moduleApk(state.packageName))
+        val copy = File.createTempFile("mount-identity-", ".apk", pm.application.cacheDir)
+        try {
+            // Manager owns the destination. Only the module read needs root privileges.
+            runQuery(
+                "[ -f $source ] && [ ! -L $source ] && cat $source > ${shellQuote(copy.absolutePath)}",
+                HASH_TIMEOUT_SECONDS
+            ).requireSuccess("Read committed patch for signer verification")
+            val artifact = inspect(copy).copy(path = state.patchedPath)
+            if (artifact.sha256 == state.patchedSha256) patchIdentities.put(artifact.sha256, artifact)
+            return artifact
+        } finally {
+            copy.delete()
+        }
+    }
+
     override fun inspect(file: File): RootArtifactState {
         require(file.isFile) { "APK is missing: ${file.name}" }
         val manifest = ZipFile(file).use { zip ->

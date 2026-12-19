@@ -192,6 +192,29 @@ class RootMountVerifierTest {
     }
 
     @Test
+    fun `soft reboot accepts only the verified bind payload signer`() = runBlocking {
+        val expected = committedState().copy(signerSha256 = "a".repeat(64))
+        val shell = MountShell(
+            TARGET,
+            mountLayerSources = listOf(RootPaths.moduleStockApk(PACKAGE), RootPaths.moduleApk(PACKAGE))
+        )
+        val patchSigner = "b".repeat(64)
+        val matching = MatchingPackageReader(expected.copy(signerSha256 = patchSigner))
+        var digest = expected.patchedSha256
+        val reader = object : PackageStateReader by matching {
+            override suspend fun inspectCommittedPatch(state: RootCommittedState) = RootArtifactState(
+                state.patchedPath, PACKAGE, expected.versionName, expected.versionCode, patchSigner, digest
+            )
+        }
+        val verifier = verifier(shell, reader)
+        assertFalse(verifier.verifyMounted(expected).redirected)
+        assertFalse(verifier.verifyRootMounted(expected).redirected)
+        digest = expected.stockSha256
+        assertFailsWith<IllegalStateException> { verifier.verifyMounted(expected) }
+        Unit
+    }
+
+    @Test
     fun `launcher visibility is not part of mounted APK identity`() = runBlocking {
         val expected = committedState().copy(launcherResolvable = true)
         val shell = MountShell(

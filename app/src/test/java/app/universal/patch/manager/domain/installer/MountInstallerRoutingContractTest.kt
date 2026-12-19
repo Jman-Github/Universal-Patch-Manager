@@ -359,6 +359,22 @@ class MountInstallerRoutingContractTest {
     }
 
     @Test
+    fun `soft reboot leaves same version stock verification to root when the app cannot see the base`() {
+        val patcher = source("ui/viewmodel/PatcherViewModel.kt")
+            .substringAfter("private suspend fun performRootMount(")
+            .substringAfter("val stockApks = when {")
+        val sameVersion = patcher.substringAfter("appMounted ->").substringBefore("to RootMountRequest(")
+        assertTrue(sameVersion.contains("listOfNotNull(installedStock)"))
+        assertFalse(sameVersion.contains("install_app_fail_missing_stock"))
+        assertTrue(patcher.substringBefore("appMounted ->").contains("installedSignerMatchesStockSource"))
+        val saved = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+            .substringAfter("private suspend fun stockApksForRootSwitch(")
+            .substringBefore("fun unmountSavedInstallation(")
+        assertTrue(saved.contains("listOfNotNull("))
+        assertFalse(saved.contains("install_app_fail_missing_stock"))
+    }
+
+    @Test
     fun `patcher does not treat a mounted payload as stock proof`() {
         val patcher = source("ui/viewmodel/PatcherViewModel.kt")
         val rootMount = patcher.substringAfter("private suspend fun performRootMount(")

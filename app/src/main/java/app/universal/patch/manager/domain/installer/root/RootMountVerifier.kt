@@ -314,13 +314,16 @@ class RootMountVerifier(
             "PackageManager version changed during mount"
         }
         check(packageState.versionName == expected.versionName) { "PackageManager version name changed during mount" }
-        check(packageState.signerSha256 == expected.signerSha256) { "PackageManager signer changed during mount" }
         check(packageState.basePath == expected.stockPath) { "PackageManager base path changed during mount" }
         // Only a complete split identity can establish a change that warrants repair.
         val splits = inspectRootState { packageState.verifiedSplits() }
         check(packageState.topology == expected.topology) { "Package topology changed during mount" }
         check(splits == expected.stockSplits) { "Installed split APKs changed during mount" }
         check(packageState.enabled == expected.enabled) { "Package enabled state changed during mount" }
+        val identity = if (redirected) packageState else {
+            packageStateReader.resolveMountSigner(packageState, expected, mounted = true)
+        }
+        check(identity.signerSha256 == expected.signerSha256) { "PackageManager signer changed during mount" }
         return packageState
     }
 

@@ -1932,13 +1932,9 @@ class InstalledAppInfoViewModel(request: Request) : ViewModel(), KoinComponent {
         if (rootInstaller.isAppMounted(packageName)) return emptyList()
         val installed = pm.getPackageInfo(packageName)
             ?: error(context.getString(R.string.root_mount_requires_installed_stock))
-        val stockPath = installed.applicationInfo?.sourceDir
-            ?: error(context.getString(R.string.install_app_fail_missing_stock))
-        val stockApk = File(stockPath)
-        check(stockApk.isFile) {
-            context.getString(R.string.install_app_fail_missing_stock)
-        }
-        return listOf(stockApk)
+        // The app namespace may not expose the base after a userspace restart.
+        // An empty list requires the coordinator to establish stock identity itself.
+        return listOfNotNull(installed.applicationInfo?.sourceDir?.let(::File)?.takeIf(File::isFile))
     }
 
     fun unmountSavedInstallation(mountApp: InstalledApp? = null) = viewModelScope.launch {

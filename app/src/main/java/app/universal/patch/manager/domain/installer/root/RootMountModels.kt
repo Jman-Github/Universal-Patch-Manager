@@ -253,6 +253,7 @@ interface PackageStateReader {
     suspend fun read(packageName: String, userId: Int): RootPackageState
     suspend fun installedUserIds(packageName: String): Set<Int>
     fun inspect(file: File): RootArtifactState
+    suspend fun inspectCommittedPatch(state: RootCommittedState): RootArtifactState = inspect(File(state.patchedPath))
     suspend fun waitForStable(expected: RootPackageState, consecutiveReads: Int = 3): RootPackageState
     suspend fun runningPids(packageName: String): List<Int>
     suspend fun waitUntilStopped(packageName: String, timeoutMs: Long = 10_000): Boolean

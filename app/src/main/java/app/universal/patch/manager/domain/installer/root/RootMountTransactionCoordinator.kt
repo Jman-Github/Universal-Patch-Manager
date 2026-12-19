@@ -169,14 +169,21 @@ class RootMountTransactionCoordinator(
                 check(confirmation == null) { "The saved root mount changed. Start repair again." }
                 return@withLock null
             }
-            val current = packageStateReader.read(packageName, userId)
+            val current = runCatchingPreservingCancellation {
+                packageStateReader.read(packageName, userId)
+            }.getOrElse {
+                return@withLock RootPayloadRestoreAttempt(repairInspectionRetry())
+            }
             val target = RootRestoreDowngradeTarget(
                 state.transactionId, state.stockSha256, state.patchedSha256, current.downgradeIdentity()
             )
             check(confirmation == null || confirmation == target) {
                 "The saved root mount or installed stock APK changed. Start repair again."
             }
-            val installedStockMatches = matchesCommittedStock(state, current)
+            val stock = runCatchingPreservingCancellation {
+                packageStateReader.resolveMountSigner(current, state)
+            }.getOrElse { return@withLock RootPayloadRestoreAttempt(repairInspectionRetry()) }
+            val installedStockMatches = matchesCommittedStock(state, stock)
             if (state.status != "REPAIR_REQUIRED" && installedStockMatches &&
                 moduleStore.readCommittedState(packageName)?.let { matchesReusableModule(state, it) } == true
             ) {
@@ -184,7 +191,7 @@ class RootMountTransactionCoordinator(
                     executeWithLockHeld(RootMountRequest(packageName, userId, RootMountOperation.MOUNT_ONLY), {})
                 )
             }
-            if (current.installed && current.signerSha256 != state.signerSha256) return@withLock null
+            if (stock.installed && stock.signerSha256 != state.signerSha256) return@withLock null
             val directory = kotlin.io.path.createTempDirectory(cacheDirectory.toPath(), "root-restore-").toFile()
             try {
                 // Older modules archived the stock base without its splits. Only
@@ -223,8 +230,13 @@ class RootMountTransactionCoordinator(
         }
     }
 
+    private fun repairInspectionRetry() = RootMountResult.Busy(
+        RootMountPhase.VERIFYING,
+        "Could not verify the installed stock APK. Retry repair."
+    )
+
     private suspend fun exposedStockRepairBlock(state: RootCommittedState): RootMountResult? {
-        val retry = RootMountResult.Busy(RootMountPhase.VERIFYING, "Could not verify the installed stock APK. Retry repair.")
+        val retry = repairInspectionRetry()
         val current = runCatchingPreservingCancellation {
             packageStateReader.read(state.packageName, state.userId)
         }.getOrElse { return retry }
@@ -240,7 +252,10 @@ class RootMountTransactionCoordinator(
                 failure.message ?: "Could not verify redirect ownership before repair"
             )
         }
-        if (!matchesCommittedStock(state, current)) return retry
+        val stock = runCatchingPreservingCancellation {
+            packageStateReader.resolveMountSigner(current, state)
+        }.getOrElse { return retry }
+        if (!matchesCommittedStock(state, stock)) return retry
         runCatchingPreservingCancellation { mountVerifier.verifyTargetsClear(targets) }.onFailure { return retry }
         return null
     }
@@ -434,7 +449,15 @@ class RootMountTransactionCoordinator(
                 val current = packageStateReader.read(request.packageName, request.userId)
                 // A foreign redirect exposes its payload hash, not the installed stock hash.
                 preflightMountTargets(current, setOf(previousCommitted.stockPath))
-                if (runCatching { checkCommittedIdentity(previousCommitted, current) }.isSuccess) {
+                val stock = runCatchingPreservingCancellation {
+                    packageStateReader.resolveMountSigner(current, previousCommitted)
+                }.getOrElse {
+                    return RootMountResult.Busy(
+                        RootMountPhase.VERIFYING,
+                        "Could not verify the installed stock APK. Retry mount."
+                    )
+                }
+                if (runCatching { checkCommittedIdentity(previousCommitted, stock) }.isSuccess) {
                     null
                 } else {
                     changedStockRequiresRepatch()
@@ -498,7 +521,10 @@ class RootMountTransactionCoordinator(
         val initialMountedState = if (request.operation == RootMountOperation.RECONCILE) {
             readReconciliationState(request.packageName, request.userId).first
         } else {
-            packageStateReader.read(request.packageName, request.userId)
+            val observed = packageStateReader.read(request.packageName, request.userId)
+            if (request.operation == RootMountOperation.UNMOUNT && request.removeModuleAfterUnmount) {
+                observed
+            } else packageStateReader.resolveMountSigner(observed, previousCommitted)
         }
         if (request.operation in MOUNTING_OPERATIONS) {
             requireExclusivePackageUser(request.packageName, request.userId, allowMissing = !initialMountedState.installed)
@@ -1303,7 +1329,10 @@ class RootMountTransactionCoordinator(
             )
 
             if (request.operation == RootMountOperation.UNMOUNT) {
-                val rawStock = packageStateReader.read(request.packageName, request.userId)
+                val observedStock = packageStateReader.read(request.packageName, request.userId)
+                val rawStock = if (request.removeModuleAfterUnmount) observedStock else {
+                    packageStateReader.resolveMountSigner(observedStock, previousCommitted)
+                }
                 val externalStockUpdate = previousCommitted?.let {
                     isVerifiedExternalStockUpdate(it, rawStock)
                 } == true
@@ -1483,7 +1512,8 @@ class RootMountTransactionCoordinator(
                 }
             }
 
-            val initial = packageStateReader.read(request.packageName, request.userId)
+            val observedStock = packageStateReader.read(request.packageName, request.userId)
+            val initial = packageStateReader.resolveMountSigner(observedStock, previousCommitted)
             check(initial.matchesSplits(initialMountedState.verifiedSplits())) {
                 "Installed split APKs changed after preflight; retry with the current package"
             }
@@ -2819,7 +2849,10 @@ class RootMountTransactionCoordinator(
         }
 
         val (current, owners) = try {
-            readReconciliationState(request.packageName, request.userId)
+            val (stock, users) = readReconciliationState(request.packageName, request.userId)
+            if (users == setOf(request.userId)) {
+                packageStateReader.resolveMountSigner(stock, committed) to users
+            } else stock to users
         } catch (failure: RootInspectionException) {
             // Old mounts are clear. Neither stock nor the module changed. Keep the
             // committed request scheduled instead of rolling back or declaring an update.
@@ -3086,12 +3119,15 @@ class RootMountTransactionCoordinator(
                 }
             }
 
-            val restoredState = packageStateReader.read(packageName, journal.userId)
-            mountVerifier.checkRedirectOwnership(packageName, setOfNotNull(restoredState.basePath))
+            val observed = packageStateReader.read(packageName, journal.userId)
+            mountVerifier.checkRedirectOwnership(packageName, setOfNotNull(observed.basePath))
             val previous = journal.previousCommitted
             if (moduleChanged) {
                 val restoredModule = moduleStore.restorePrevious(packageName)
                 if (previous != null) check(restoredModule) { "Previous root module could not be restored" }
+            }
+            val restoredState = if (stockChanged) observed else {
+                packageStateReader.resolveMountSigner(observed, previous)
             }
             val previousMountUserSafe = runCatchingPreservingCancellation {
                 packageStateReader.installedUserIds(packageName) == setOf(journal.userId)
@@ -3216,7 +3252,10 @@ class RootMountTransactionCoordinator(
             }.getOrElse { return recoveryFailure(diagnosticId, reason, it) }
             var stockFallback = runCatchingPreservingCancellation {
                 moduleStore.disable(packageName)
-                val stock = packageStateReader.read(packageName, journal.userId)
+                val observed = packageStateReader.read(packageName, journal.userId)
+                val stock = if (stockChanged) observed else {
+                    packageStateReader.resolveMountSigner(observed, journal.previousCommitted)
+                }
                 val externalStockUpdate = isVerifiedExternalStockUpdate(journal, stock)
                 check(isVerifiedStockRecovery(journal, stock) || externalStockUpdate) {
                     "Stock fallback state could not be verified"
