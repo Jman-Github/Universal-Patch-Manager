@@ -17,8 +17,12 @@
         <item quantity="other">%d apps selected</item>
     </plurals>
     <plurals name="selected_apps_delete_dialog_description_quantity">
-        <item quantity="one">Are you sure you want to delete the selected app?\nRooted mount entries will also be unmounted and their root modules removed. Stock apps will remain installed.</item>
-        <item quantity="other">Are you sure you want to delete the selected apps?\nRooted mount entries will also be unmounted and their root modules removed. Stock apps will remain installed.</item>
+        <item quantity="one">Delete the selected app entry?</item>
+        <item quantity="other">Delete all %1$d selected app entries?</item>
+    </plurals>
+    <plurals name="selected_root_mount_delete_warning">
+        <item quantity="one">%1$d selected app uses a root mount. UPM will unmount the patched APK and remove its root module. The original stock app will be available again.</item>
+        <item quantity="other">%1$d selected apps use root mounts. UPM will unmount their patched APKs and remove their root modules. The original stock apps will be available again.</item>
     </plurals>
     <plurals name="patches_delete_multiple_dialog_description_quantity">
         <item quantity="one">Are you sure you want to delete the selected patch bundle?</item>

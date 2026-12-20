@@ -374,12 +374,14 @@ class InstalledAppsViewModel(
         installedAppsRepository.reorderApps(orderedPackageNames)
     }
 
-    fun deleteSelectedApps() = viewModelScope.launch {
-        if (selectedApps.isEmpty()) return@launch
+    internal fun deleteSelection() = SavedAppDeleteSelection(selectedEntries)
+
+    internal fun deleteSelectedApps(selection: SavedAppDeleteSelection) = viewModelScope.launch {
+        if (selection.entries.isEmpty() || selection.entries != selectedEntries) return@launch
 
         // Use the list for visibility, not to retarget a selection to a replacement build.
-        val selection = selectedEntries.toMap()
-        val toDelete = apps.first().mapNotNull { selection[it.currentPackageName] }
+        val toDelete = apps.first().mapNotNull { selection.entries[it.currentPackageName] }
+        if (selection.entries != selectedEntries) return@launch
         if (toDelete.isEmpty()) {
             selectedApps.clear()
             return@launch
@@ -842,6 +844,11 @@ class InstalledAppsViewModel(
         } else {
             app.currentPackageName
         }
+}
+
+internal class SavedAppDeleteSelection(selected: Map<String, InstalledApp>) {
+    val entries = selected.toMap()
+    val rootMountCount = entries.values.count { it.installType == InstallType.MOUNT }
 }
 
 // Room can emit the historical copy before the replacement row. Only the writer

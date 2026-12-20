@@ -2059,18 +2059,29 @@ fun DashboardScreen(
     var showDeleteConfirmationDialog by rememberSaveable { mutableStateOf(false) }
     var showDeleteProfilesConfirmationDialog by rememberSaveable { mutableStateOf(false) }
     if (showDeleteSavedAppsDialog) {
+        val selection = installedAppsViewModel.deleteSelection()
+        val rootMountCount = selection.rootMountCount
+        val question = pluralStringResource(
+            R.plurals.selected_apps_delete_dialog_description_quantity,
+            selection.entries.size,
+            selection.entries.size
+        )
+        val description = if (rootMountCount > 0) {
+            val warning = pluralStringResource(
+                R.plurals.selected_root_mount_delete_warning,
+                rootMountCount,
+                rootMountCount
+            )
+            "$question\n\n$warning"
+        } else question
         ConfirmDialog(
             onDismiss = { showDeleteSavedAppsDialog = false },
             onConfirm = {
-                installedAppsViewModel.deleteSelectedApps()
+                installedAppsViewModel.deleteSelectedApps(selection)
                 showDeleteSavedAppsDialog = false
             },
             title = stringResource(R.string.delete),
-            description = pluralStringResource(
-                R.plurals.selected_apps_delete_dialog_description_quantity,
-                selectedAppCount,
-                selectedAppCount
-            ),
+            description = description,
             icon = Icons.Outlined.Delete
         )
     }

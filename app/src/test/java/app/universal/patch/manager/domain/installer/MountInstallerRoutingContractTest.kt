@@ -1436,6 +1436,18 @@ class MountInstallerRoutingContractTest {
         assertTrue(screen.contains("delete_root_mount_saved_app_progress"))
     }
 
+    @Test
+    fun `bulk delete warns about root modules before confirming the displayed selection`() {
+        val dialog = source("ui/screen/DashboardScreen.kt")
+            .substringAfter("if (showDeleteSavedAppsDialog)")
+            .substringBefore("if (showDeleteConfirmationDialog)")
+        assertTrue(dialog.contains("selection.rootMountCount"), "Check the actual delete selection")
+        assertTrue(dialog.contains("if (rootMountCount > 0)"))
+        assertTrue(dialog.contains("R.plurals.selected_root_mount_delete_warning"))
+        assertTrue(dialog.contains("R.plurals.selected_apps_delete_dialog_description_quantity"))
+        assertTrue(dialog.substringAfter("onConfirm =").contains("deleteSelectedApps(selection)"))
+    }
+
     private fun source(relativePath: String): String = sequenceOf(
         File("app/src/main/java/app/universal/patch/manager/$relativePath"),
         File("src/main/java/app/universal/patch/manager/$relativePath")

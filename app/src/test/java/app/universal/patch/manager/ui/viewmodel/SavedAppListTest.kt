@@ -22,6 +22,24 @@ class SavedAppListTest {
     )
 
     @Test
+    fun `bulk delete counts only entries that remove a root module`() {
+        val rows = listOf(
+            saved.copy(useMount = true),
+            installed.copy(currentPackageName = "other.app", installType = InstallType.DEFAULT),
+            installed.copy(currentPackageName = "store.app", installType = InstallType.ROOT_PLAY_STORE)
+        ).associateByTo(mutableMapOf()) { it.currentPackageName }
+        assertEquals(0, SavedAppDeleteSelection(rows).rootMountCount)
+        rows[installed.currentPackageName] = installed
+        val mixed = SavedAppDeleteSelection(rows)
+        assertEquals(4, mixed.entries.size)
+        assertEquals(1, mixed.rootMountCount)
+        rows["other.app"] = installed.copy(currentPackageName = "other.app")
+        assertEquals(2, SavedAppDeleteSelection(rows).rootMountCount)
+        assertEquals(InstallType.DEFAULT, mixed.entries.getValue("other.app").installType)
+        assertEquals(1, SavedAppDeleteSelection(mapOf(installed.currentPackageName to installed)).rootMountCount)
+    }
+
+    @Test
     fun `bundle remap keeps the mounted row actionable and preserves installer attribution`() {
         val selected = installed.copy(customInstallerPackageName = "com.android.vending")
         val current = selected.copy(sortOrder = 3, versionCode = 42L)
