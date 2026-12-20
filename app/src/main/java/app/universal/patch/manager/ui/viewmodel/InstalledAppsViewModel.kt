@@ -32,6 +32,7 @@ import app.universal.patch.manager.domain.repository.recordedSourceRows
 import app.universal.patch.manager.domain.repository.recordedSourceTitle
 import app.universal.patch.manager.domain.repository.resolveSavedSelection
 import app.universal.patch.manager.domain.repository.toSignatureMap
+import app.universal.patch.manager.domain.repository.withSavedAppMutation
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.PatchSelection
 import app.universal.patch.manager.util.mutableStateSetOf
@@ -60,6 +61,80 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Locale
 
+// Owned by the dashboard back stack entry, not by a particular details screen or composition.
+class DashboardMountIndicators internal constructor(private val states: MutableMap<String, Boolean>) {
+    private var sequence = 0L
+    private val observedAt = mutableMapOf<String, Long>()
+    private var mountRows: Set<String>? = null
+
+    internal fun updateRows(rows: List<InstalledApp>) {
+        val packages = rows.mapTo(mutableSetOf()) { it.currentPackageName }
+        synchronized(states) { observedAt.keys.retainAll(packages) }
+        mountRows = rows.filter { it.installType == InstallType.MOUNT && it.supportsRootMount(it.currentPackageName) }
+            .mapTo(mutableSetOf()) { it.currentPackageName }
+    }
+
+    internal fun beginObservation(): Long = synchronized(states) { ++sequence }
+
+    // Order successful observations by when the probe started, not when it resumed.
+    internal fun record(
+        pkg: String,
+        mounted: Boolean,
+        order: Long = beginObservation()
+    ): Boolean = synchronized(states) {
+        if (order > (observedAt[pkg] ?: 0L)) {
+            observedAt[pkg] = order
+            states[pkg] = mounted
+        }
+        states[pkg] ?: false
+    }
+
+    internal fun forget(pkg: String, order: Long = beginObservation()) {
+        synchronized(states) {
+            if (order > (observedAt[pkg] ?: 0L)) {
+                // A probe already in flight cannot resurrect a cleared entry.
+                observedAt[pkg] = order
+                states.remove(pkg)
+            }
+        }
+    }
+
+    // Reading a fallback is not a new observation. A probe already in flight can still supersede it.
+    internal fun lastKnownMount(app: InstalledApp): Boolean? = synchronized(states) {
+        val pkg = app.currentPackageName
+        if (app.installType != InstallType.MOUNT || !app.supportsRootMount(pkg) ||
+            savedAppBasePackage(pkg) != pkg || mountRows?.contains(pkg) == false
+        ) null else states[pkg]
+    }
+
+    internal fun recordQuickState(app: InstalledApp, mounted: Boolean, confirmedPackage: String?) {
+        val pkg = app.currentPackageName
+        if (app.installType == InstallType.MOUNT && app.supportsRootMount(pkg)) {
+            if (confirmedPackage == pkg) record(pkg, mounted)
+        } else if (mountRows?.contains(pkg) == false) {
+            // A passive refresh of a cached saved row must not erase the replacement mount.
+            forget(pkg)
+        }
+    }
+
+    internal fun detailsResult(app: InstalledApp?, pkg: String, mounted: Boolean): ((String) -> Boolean)? {
+        if (app == null || !app.supportsRootMount(pkg)) return null
+        val order = beginObservation()
+        if (app.installType == InstallType.MOUNT) {
+            if (app.currentPackageName == pkg) record(pkg, mounted, order)
+            return null
+        }
+        // A saved variant can roll back an existing mount, even when its first probe failed.
+        if (app.installType == InstallType.SAVED && (mountRows?.contains(pkg) ?: (pkg in states))) {
+            record(pkg, mounted, order)
+        }
+        // A new row is not a mount until persistence confirms this exact package. Retain the
+        // activation order so a newer observation of stock wins while the write is suspended.
+        if (!mounted) return null
+        return { target -> target == pkg && record(pkg, true, order) }
+    }
+}
+
 class InstalledAppsViewModel(
     private val installedAppsRepository: InstalledAppRepository,
     private val patchBundleRepository: PatchBundleRepository,
@@ -71,23 +146,28 @@ class InstalledAppsViewModel(
 ) : ViewModel() {
     val apps = combine(
         installedAppsRepository.getAll(),
-        prefs.enableSavedApps.flow
-    ) { installedApps, savedAppsEnabled ->
-        if (savedAppsEnabled) installedApps
-        else installedApps.filter { it.installType != InstallType.SAVED }
+        prefs.enableSavedApps.flow,
+        prefs.disableSavedAppOverwrite.flow
+    ) { entries, savedAppsEnabled, keepDuplicates ->
+        visibleAppEntries(entries, savedAppsEnabled, keepDuplicates) { saved, installed ->
+            savedApkFile(installed) != null &&
+                savedEntryIdentity(saved) == savedEntryIdentity(installed) &&
+                installedAppsRepository.savedApkMatchesPackage(saved, installed.currentPackageName)
+        }
     }.flowOn(Dispatchers.IO)
 
     val packageInfoMap = mutableStateMapOf<String, PackageInfo?>()
     val installedOnDeviceMap = mutableStateMapOf<String, Boolean>()
     val mountedOnDeviceMap = mutableStateMapOf<String, Boolean>()
+    internal val mountIndicators = DashboardMountIndicators(mountedOnDeviceMap)
     val playStoreInstallerSourceMap = mutableStateMapOf<String, Boolean>()
     val savedCopyMap = mutableStateMapOf<String, Boolean>()
     val savedApkAbiLabelMap = mutableStateMapOf<String, String>()
     val appLabelMap = mutableStateMapOf<String, String>()
     val customInstallerLabelMap = mutableStateMapOf<String, String>()
     private val devicePackageLookupMap = mutableStateMapOf<String, String>()
-    private var normalizingSavedEntries = false
-    val selectedApps = mutableStateSetOf<String>()
+    private val selectedEntries = mutableStateMapOf<String, InstalledApp>()
+    val selectedApps = selectedEntries.keys
     val missingPackages = mutableStateSetOf<String>()
     val bundleSummaries = mutableStateMapOf<String, List<AppBundleSummary>>()
     val bundleSummaryLoaded = mutableStateSetOf<String>()
@@ -95,9 +175,7 @@ class InstalledAppsViewModel(
     init {
         viewModelScope.launch {
             apps.collect { installedApps ->
-                if (normalizeDuplicateSavedEntries(installedApps)) {
-                    return@collect
-                }
+                mountIndicators.updateRows(installedApps)
                 val seenPackages = mutableSetOf<String>()
                 val newMissing = mutableSetOf<String>()
 
@@ -117,7 +195,7 @@ class InstalledAppsViewModel(
                 stalePackages.forEach { packageName ->
                     packageInfoMap.remove(packageName)
                     installedOnDeviceMap.remove(packageName)
-                    mountedOnDeviceMap.remove(packageName)
+                    mountIndicators.forget(packageName)
                     playStoreInstallerSourceMap.remove(packageName)
                     savedCopyMap.remove(packageName)
                     savedApkAbiLabelMap.remove(packageName)
@@ -296,11 +374,14 @@ class InstalledAppsViewModel(
         installedAppsRepository.reorderApps(orderedPackageNames)
     }
 
-    fun deleteSelectedApps() = viewModelScope.launch {
-        if (selectedApps.isEmpty()) return@launch
+    internal fun deleteSelection() = SavedAppDeleteSelection(selectedEntries)
 
-        val snapshot = apps.first()
-        val toDelete = snapshot.filter { it.currentPackageName in selectedApps }
+    internal fun deleteSelectedApps(selection: SavedAppDeleteSelection) = viewModelScope.launch {
+        if (selection.entries.isEmpty() || selection.entries != selectedEntries) return@launch
+
+        // Use the list for visibility, not to retarget a selection to a replacement build.
+        val toDelete = apps.first().mapNotNull { selection.entries[it.currentPackageName] }
+        if (selection.entries != selectedEntries) return@launch
         if (toDelete.isEmpty()) {
             selectedApps.clear()
             return@launch
@@ -401,7 +482,7 @@ class InstalledAppsViewModel(
         val packageName = installedApp.currentPackageName
 
         if (shouldSelect) {
-            selectedApps.add(packageName)
+            selectedEntries[packageName] = installedApp
         } else {
             selectedApps.remove(packageName)
         }
@@ -442,8 +523,14 @@ class InstalledAppsViewModel(
                     if (savedCopy == null) {
                         if (clearSavedData(installedApp, deleteRecord = true)) return@withContext null
                     } else {
-                        removeRootMountModule(installedApp)
-                        removedMount = true
+                        withSavedAppMutation(packageName) {
+                            if (installedAppsRepository.get(packageName) == installedApp &&
+                                !rootInstaller.isAppInstalled(packageName)
+                            ) {
+                                removeRootMountModule(installedApp)
+                                removedMount = true
+                            }
+                        }
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -454,11 +541,29 @@ class InstalledAppsViewModel(
 
             val activeMountEntry = installedApp.installType == InstallType.MOUNT && supportsRootMount && !removedMount
             val mounted = if (activeMountEntry) {
-                runCatching { rootInstaller.isAppMounted(packageName) }.getOrDefault(false).also {
-                    mountedOnDeviceMap[packageName] = it
+                try {
+                    val order = mountIndicators.beginObservation()
+                    mountIndicators.record(packageName, rootInstaller.isAppMounted(packageName), order)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w("InstalledAppsViewModel", "Could not check mount for $packageName", error)
+                    mountedOnDeviceMap[packageName] ?: false
                 }
             } else {
-                mountedOnDeviceMap.remove(packageName)
+                // A list refresh can still have the old row after the picker converts it to a mount.
+                val order = mountIndicators.beginObservation()
+                if (mountedOnDeviceMap[packageName] != null) {
+                    val current = try {
+                        installedAppsRepository.get(packageName) == installedApp
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        Log.w("InstalledAppsViewModel", "Could not check the current entry for $packageName", error)
+                        false
+                    }
+                    if (current) mountIndicators.forget(packageName, order)
+                }
                 false
             }
 
@@ -498,22 +603,25 @@ class InstalledAppsViewModel(
                             installedApp.installType != InstallType.SAVED ||
                                 (archiveVersion != null && archiveVersion != installedApp.version) ||
                                 (archiveVersionCode != null && archiveVersionCode != installedApp.versionCode)
-                        ) && installedAppsRepository.get(packageName) == installedApp
-                    ) {
-                        val selection = installedAppsRepository.getAppliedPatches(packageName)
-                        installedAppsRepository.addOrUpdate(
-                            currentPackageName = installedApp.currentPackageName,
-                            originalPackageName = installedApp.originalPackageName,
-                            version = archiveVersion ?: installedApp.version,
-                            installType = InstallType.SAVED,
-                            patchSelection = selection,
-                            selectionPayload = installedApp.selectionPayload,
-                            useMount = installedApp.useMount,
-                            updateUseMount = true,
-                            createdAtOverride = installedApp.createdAt,
-                            versionCode = archiveVersionCode,
-                            updateVersionCode = archivePackageInfo != null
                         )
+                    ) {
+                        withSavedAppMutation(packageName) {
+                            if (installedAppsRepository.get(packageName) != installedApp) return@withSavedAppMutation
+                            val selection = installedAppsRepository.getAppliedPatches(packageName)
+                            installedAppsRepository.addOrUpdate(
+                                currentPackageName = installedApp.currentPackageName,
+                                originalPackageName = installedApp.originalPackageName,
+                                version = archiveVersion ?: installedApp.version,
+                                installType = InstallType.SAVED,
+                                patchSelection = selection,
+                                selectionPayload = installedApp.selectionPayload,
+                                useMount = installedApp.useMount,
+                                updateUseMount = true,
+                                createdAtOverride = installedApp.createdAt,
+                                versionCode = archiveVersionCode,
+                                updateVersionCode = archivePackageInfo != null
+                            )
+                        }
                     }
                     archivePackageInfo ?: installedInfo
                 }
@@ -670,8 +778,19 @@ class InstalledAppsViewModel(
         }
     }
 
-    private suspend fun deleteAppEntry(app: InstalledApp): Boolean {
+    private suspend fun deleteAppEntry(app: InstalledApp): Boolean =
+        withSavedAppMutation(app.currentPackageName) { deleteAppEntryLocked(app) }
+
+    private suspend fun deleteAppEntryLocked(app: InstalledApp): Boolean {
         return try {
+            val key = app.currentPackageName
+            val current = app.isCurrentForDelete(installedAppsRepository::get) {
+                packageInfoMap[key]?.versionCodeFor(app.version)
+            }
+            if (!current) {
+                if (selectedEntries[key] == app) selectedApps.remove(key)
+                return false
+            }
             if (app.installType == InstallType.MOUNT) {
                 removeRootMountModule(app)
             }
@@ -711,54 +830,6 @@ class InstalledAppsViewModel(
     private suspend fun loadAppliedPatches(packageName: String): PatchSelection =
         withContext(Dispatchers.IO) { installedAppsRepository.getAppliedPatches(packageName) }
 
-    private suspend fun normalizeDuplicateSavedEntries(installedApps: List<InstalledApp>): Boolean {
-        // When overwrite protection is active, duplicate saved entries for the
-        // currently installed variant are intentional and should remain visible.
-        if (prefs.enableSavedApps.get() && prefs.disableSavedAppOverwrite.get()) return false
-        if (normalizingSavedEntries || installedApps.isEmpty()) return false
-        val duplicateSavedEntries = withContext(Dispatchers.IO) {
-            val duplicates = mutableListOf<InstalledApp>()
-            installedApps
-                .groupBy(::appsBasePackage)
-                .forEach { (packageName, entries) ->
-                    val installedEntries = entries.filter { entry ->
-                        entry.installType != InstallType.SAVED && savedApkFile(entry) != null
-                    }
-                    if (installedEntries.isEmpty()) return@forEach
-                    val installedIdentities = installedEntries.mapTo(mutableSetOf()) { app ->
-                        savedEntryIdentity(app)
-                    }
-                    entries
-                        .filter { it.installType == InstallType.SAVED }
-                        .forEach { savedEntry ->
-                            if (savedEntryIdentity(savedEntry) in installedIdentities &&
-                                installedAppsRepository.savedApkMatchesPackage(savedEntry, packageName)
-                            ) {
-                                duplicates += savedEntry
-                            }
-                        }
-                }
-            duplicates
-        }
-        if (duplicateSavedEntries.isEmpty()) return false
-
-        normalizingSavedEntries = true
-        try {
-            withContext(Dispatchers.IO) {
-                duplicateSavedEntries.forEach { savedEntry ->
-                    installedAppsRepository.delete(savedEntry)
-                    filesystem.getPatchedAppFile(
-                        savedEntry.currentPackageName,
-                        savedEntry.version
-                    ).takeIf { it.exists() }?.delete()
-                }
-            }
-        } finally {
-            normalizingSavedEntries = false
-        }
-        return true
-    }
-
     private suspend fun savedEntryIdentity(app: InstalledApp): String =
         buildSavedAppVariantIdentity(
             appVersion = app.version,
@@ -773,6 +844,34 @@ class InstalledAppsViewModel(
         } else {
             app.currentPackageName
         }
+}
+
+internal class SavedAppDeleteSelection(selected: Map<String, InstalledApp>) {
+    val entries = selected.toMap()
+    val rootMountCount = entries.values.count { it.installType == InstallType.MOUNT }
+}
+
+// Room can emit the historical copy before the replacement row. Only the writer
+// knows when it is safe to delete a saved APK or its Repatch input.
+internal suspend fun visibleAppEntries(
+    entries: List<InstalledApp>,
+    savedAppsEnabled: Boolean,
+    keepDuplicates: Boolean,
+    isDuplicate: suspend (saved: InstalledApp, installed: InstalledApp) -> Boolean
+): List<InstalledApp> {
+    if (!savedAppsEnabled) return entries.filterNot { it.installType == InstallType.SAVED }
+    if (keepDuplicates || entries.none { it.installType == InstallType.SAVED }) return entries
+
+    val byPackage = entries.associateBy(InstalledApp::currentPackageName)
+    return entries.filterNot { saved ->
+        if (saved.installType != InstallType.SAVED) return@filterNot false
+        val installed = byPackage[savedAppBasePackage(saved.currentPackageName)] ?: return@filterNot false
+        if (installed.installType == InstallType.SAVED || installed.version != saved.version) return@filterNot false
+        if (!saved.repatchSourcePath.isNullOrBlank() &&
+            installed.repatchSourcePath?.let(::File)?.isFile != true
+        ) return@filterNot false
+        isDuplicate(saved, installed)
+    }
 }
 
 internal fun installedAppBundleSummaries(

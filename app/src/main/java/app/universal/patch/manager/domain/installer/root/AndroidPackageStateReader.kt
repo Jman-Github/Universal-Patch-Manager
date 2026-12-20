@@ -12,22 +12,96 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 
+private const val PER_USER_RANGE = 100_000
+
+// pm filters by literal substring. Validate every row before treating a missing exact match as absence.
+private const val PACKAGE_ROW = "package:[A-Za-z][A-Za-z0-9_]*([.][A-Za-z][A-Za-z0-9_]*)+"
+private val packageRow = Regex(PACKAGE_ROW)
+
+private fun List<String>.listsPackage(packageName: String): Boolean {
+    check(all { packageRow.matches(it) && packageName in it }) { "Invalid package listing" }
+    val matches = count { it == "package:$packageName" }
+    check(matches <= 1) { "Invalid package listing" }
+    return matches == 1
+}
+
+internal fun rootPackageUsersQuery(packageName: String): String = """
+    set -eu
+    user_dump="$(pm list users 2>/dev/null)"
+    users="$(printf '%s\n' "${'$'}user_dump" | awk -F '[{:]' '
+      /^[[:space:]]*Users:[[:space:]]*$/ || !NF { next }
+      /^[[:space:]]*UserInfo[{][0-9]+:/ { print $2; next }
+      { exit 1 }
+    ')"
+    [ -n "${'$'}users" ]
+    for user in ${'$'}users; do
+      packages="$(pm list packages --user "${'$'}user" ${shellQuote(packageName)} 2>/dev/null)"
+      [ -n "${'$'}packages" ] || continue
+      printf '%s\n' "${'$'}packages" | awk -v pkg=${shellQuote(packageName)} -v user="${'$'}user" '
+        $0 !~ /^${PACKAGE_ROW}$/ || !index($0, pkg) { exit 1 }
+        $0 == "package:" pkg { if (found++) exit 1; print user }
+      '
+    done
+""".trimIndent()
+
+internal suspend fun remainingPackageUid(
+    packageName: String,
+    owners: Set<Int>,
+    runQuery: suspend (String) -> RootCommandResult
+): Int {
+    // Only a confirmed uninstall for all users permits a name-only match.
+    if (owners.isEmpty()) return -1
+    val row = Regex("""($PACKAGE_ROW)\s+uid:([0-9]+)""")
+    val uids = owners.map { userId ->
+        val packages = runQuery("pm list packages --user $userId -U ${shellQuote(packageName)} 2>/dev/null")
+            .requireSuccess("Inspect target UID for Android user $userId").stdout
+        val uid = packages.map { line ->
+            val match = checkNotNull(row.matchEntire(line)) { "Invalid package UID listing" }
+            check(packageName in match.groupValues[1]) { "Invalid package UID listing" }
+            match.groupValues
+        }.singleOrNull { it[1] == "package:$packageName" }?.last()?.toIntOrNull()
+        check(uid != null && uid / PER_USER_RANGE == userId && uid % PER_USER_RANGE != 0) {
+            "Cannot verify the installed package UID for Android user $userId"
+        }
+        uid
+    }
+    // Android assigns the same app ID in each user's UID range.
+    val firstUid = uids.first()
+    check(uids.all { it % PER_USER_RANGE == firstUid % PER_USER_RANGE }) {
+        "Inconsistent target package UIDs across Android users"
+    }
+    return firstUid
+}
+
+internal fun rootPackageProcessQuery(packageName: String, packageUid: Int): String {
+    val appId = if (packageUid >= 0) packageUid % PER_USER_RANGE else -1
+    // A custom process name can only be matched by UID. Never accept a name-only snapshot.
+    return """
+        rows="$(ps -A -o PID,UID,NAME 2>/dev/null)" ||
+          rows="$(ps -A -o PID,UID,ARGS 2>/dev/null)" || exit 1
+        printf '%s\n' "${'$'}rows" | awk -v pkg=${shellQuote(packageName)} -v app_id=$appId \
+            -v per_user=$PER_USER_RANGE '
+          NR == 1 && NF == 3 && $1 == "PID" && $2 == "UID" { next }
+          {
+            if (NF < 3 || $1 !~ /^[0-9]+$/ || $1 < 1 || $1 > ${Int.MAX_VALUE} ||
+                $2 !~ /^[0-9]+$/ || $2 > ${Int.MAX_VALUE}) exit 1
+            seen=1
+            if ((app_id >= 0 && $2 % per_user == app_id) ||
+                $3 == pkg || index($3, pkg ":") == 1) print $1
+          }
+          END { if (!seen) exit 1 }
+        '
+    """.trimIndent()
+}
+
 class AndroidPackageStateReader(
     private val pm: PM,
     private val shell: RootShellGateway
 ) : PackageStateReader {
     override suspend fun installedUserIds(packageName: String): Set<Int> {
-        val result = runQuery(
-            "set -eu; users=\"\$(pm list users 2>/dev/null | " +
-                "sed -n 's/.*UserInfo{\\([0-9][0-9]*\\):.*/\\1/p')\"; " +
-                "[ -n \"\$users\" ]; for user in \$users; do " +
-                "packages=\"\$(pm list packages --user \"\$user\" ${shellQuote(packageName)} 2>/dev/null)\"; " +
-                "if printf '%s\\n' \"\$packages\" | " +
-                "grep -Fx ${shellQuote("package:$packageName")} >/dev/null; then " +
-                "printf '%s\\n' \"\$user\"; fi; done"
-        )
+        val result = runQuery(rootPackageUsersQuery(packageName))
         result.requireSuccess("Inspect Android users for target package")
-        return result.stdout.mapNotNull { it.trim().toIntOrNull() }.toSet()
+        return result.stdout.map { it.trim().toInt() }.toSet()
     }
 
     @Suppress("DEPRECATION")
@@ -42,22 +116,18 @@ class AndroidPackageStateReader(
             @Suppress("DEPRECATION")
             PackageManager.GET_SIGNATURES
         }
-        val paths = runQuery(
-            "pm path --user $userId ${shellQuote(packageName)} 2>/dev/null || " +
-                "cmd package path --user $userId ${shellQuote(packageName)} 2>/dev/null"
-        ).stdout.mapNotNull { line ->
-            line.substringAfter("package:", "").trim().takeIf(String::isNotEmpty)
-        }
-        val installedForUser = paths.isNotEmpty() && runQuery(
-            "pm list packages --user $userId ${shellQuote(packageName)} 2>/dev/null | grep -Fx " +
-                shellQuote("package:$packageName")
-        ).isSuccess
-        if (!installedForUser) {
+        // Only a successful package listing can establish absence. A failed path
+        // lookup can also mean that PackageManager is temporarily unavailable.
+        val target = "--user $userId ${shellQuote(packageName)}"
+        val packages = runQuery("pm list packages $target 2>/dev/null")
+            .requireSuccess("Inspect installed packages").stdout
+        if (!packages.listsPackage(packageName)) {
             return RootPackageState(packageName, userId, installed = false)
         }
-        val basePath = paths.firstOrNull { it.substringAfterLast('/').startsWith("base") }
-            ?: paths.first()
-        val splitPaths = paths.filterNot { it == basePath }.sorted()
+        val primary = runQuery("pm path $target 2>/dev/null")
+        val paths = (if (primary.isSuccess) primary else runQuery("cmd package path $target 2>/dev/null"))
+            .requireSuccess("Inspect installed package paths").stdout
+        val (basePath, splitPaths) = parseInstalledApkPaths(paths)
         // Do not parse the mounted base path as an archive fallback. It may be the patched payload,
         // while recovery needs the package identity registered by PackageManager.
         val info = pm.getPackageInfo(packageName, flags)
@@ -70,10 +140,8 @@ class AndroidPackageStateReader(
             "Installed APK set could not be fully verified"
         }
         val baseHash = hashes.first()
-        val disabledForUser = runQuery(
-            "pm list packages -d --user $userId ${shellQuote(packageName)} 2>/dev/null | " +
-                "grep -Fx ${shellQuote("package:$packageName")}"
-        ).isSuccess
+        val disabledForUser = runQuery("pm list packages -d $target 2>/dev/null")
+            .requireSuccess("Inspect disabled packages").stdout.listsPackage(packageName)
         val launcherForUser = runQuery(
             "cmd package resolve-activity --brief --user $userId " +
                 "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +
@@ -107,6 +175,27 @@ class AndroidPackageStateReader(
         )
         return result.isSuccess && result.stdout.any { line ->
             SYSTEM_PACKAGE_FLAG.containsMatchIn(line)
+        }
+    }
+
+    // Cache only the identity of immutable bytes, never a path or a mount decision.
+    private val patchIdentities = android.util.LruCache<String, RootArtifactState>(16)
+
+    override suspend fun inspectCommittedPatch(state: RootCommittedState): RootArtifactState {
+        patchIdentities.get(state.patchedSha256)?.let { return it }
+        val source = shellQuote(RootPaths.moduleApk(state.packageName))
+        val copy = File.createTempFile("mount-identity-", ".apk", pm.application.cacheDir)
+        try {
+            // Manager owns the destination. Only the module read needs root privileges.
+            runQuery(
+                "[ -f $source ] && [ ! -L $source ] && cat $source > ${shellQuote(copy.absolutePath)}",
+                HASH_TIMEOUT_SECONDS
+            ).requireSuccess("Read committed patch for signer verification")
+            val artifact = inspect(copy).copy(path = state.patchedPath)
+            if (artifact.sha256 == state.patchedSha256) patchIdentities.put(artifact.sha256, artifact)
+            return artifact
+        } finally {
+            copy.delete()
         }
     }
 
@@ -159,20 +248,13 @@ class AndroidPackageStateReader(
     }
 
     override suspend fun runningPids(packageName: String): List<Int> {
-        val packageUid = pm.getApplicationInfo(packageName)?.uid ?: -1
-        val packageAppId = if (packageUid >= 0) packageUid % PER_USER_RANGE else -1
-        val result = runQuery(
-            "if ps -A -o PID,UID,NAME >/dev/null 2>&1; then " +
-                "ps -A -o PID,UID,NAME 2>/dev/null | " +
-                "awk -v pkg=${shellQuote(packageName)} -v app_id=$packageAppId " +
-                "-v per_user=$PER_USER_RANGE " +
-                "'((app_id >= 0) && (${'$'}2 % per_user) == app_id) || " +
-                "${'$'}3 == pkg || index(${'$'}3, pkg \":\") == 1 { print ${'$'}1 }'; " +
-                "else ps -A -o PID,NAME 2>/dev/null | awk -v pkg=${shellQuote(packageName)} " +
-                "'${'$'}2 == pkg || index(${'$'}2, pkg \":\") == 1 { print ${'$'}1 }'; fi"
-        )
+        val packageUid = pm.getApplicationInfo(packageName)?.uid?.takeIf { it >= 0 }
+            ?: remainingPackageUid(packageName, installedUserIds(packageName)) { runQuery(it) }
+        val result = runQuery(rootPackageProcessQuery(packageName, packageUid))
         result.requireSuccess("Inspect target package processes")
-        return result.stdout.mapNotNull { it.trim().toIntOrNull() }.distinct()
+        return result.stdout.map { line ->
+            checkNotNull(line.trim().toIntOrNull()?.takeIf { it > 0 }) { "Invalid process ID in target listing" }
+        }.distinct()
     }
 
     override suspend fun waitUntilStopped(packageName: String, timeoutMs: Long): Boolean {
@@ -208,7 +290,6 @@ class AndroidPackageStateReader(
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 
     private companion object {
-        const val PER_USER_RANGE = 100_000
         const val QUERY_TIMEOUT_SECONDS = 30L
         const val HASH_TIMEOUT_SECONDS = 60L
         val SYSTEM_PACKAGE_FLAG = Regex("\\b(SYSTEM|UPDATED_SYSTEM_APP)\\b")

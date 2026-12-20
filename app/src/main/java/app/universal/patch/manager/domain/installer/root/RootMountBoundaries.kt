@@ -14,6 +14,9 @@ interface RootTransactionStorage {
     suspend fun writeCommitted(state: RootCommittedState)
     suspend fun readCommitted(packageName: String): RootCommittedState?
     suspend fun committedExists(packageName: String): Boolean
+    suspend fun pendingBootStop(packageName: String, transactionId: String): String?
+    suspend fun acknowledgeBootStop(packageName: String, checkpoint: String)
+    suspend fun recordNoMountActivation(packageName: String, transactionId: String)
     suspend fun complete(journal: RootMountJournal, committed: RootCommittedState?)
     suspend fun appendDiagnostic(packageName: String, diagnosticId: String, message: String)
     suspend fun markRepatchRequired(packageName: String, reason: String): RootCommittedState?
@@ -42,11 +45,13 @@ interface RootModuleStorage {
         label: String,
         patchedApk: File,
         compatible: RootPackageState,
-        patchedHash: String
+        patchedHash: String,
+        preferNoMount: Boolean = true
     ): String
     suspend fun updateState(state: RootCommittedState)
     suspend fun restorePrevious(packageName: String): Boolean
     suspend fun enable(packageName: String, repairPayloads: Boolean = true)
+    suspend fun recordVerifiedMount(packageName: String, redirected: Boolean)
     suspend fun disableCompetingBootHooks(packageName: String) {}
     suspend fun disable(packageName: String)
     suspend fun removeActive(packageName: String)
@@ -89,7 +94,21 @@ interface RootReconciliationScheduling {
     fun trackedPackages(userId: Int): Set<String>
 }
 
+// Keep failed observations distinct from a successfully observed mismatch.
+internal class RootInspectionException(cause: Exception) : IllegalStateException(cause.message, cause)
+
+internal inline fun <T> inspectRootState(read: () -> T): T = try {
+    read()
+} catch (cancelled: kotlin.coroutines.cancellation.CancellationException) {
+    throw cancelled
+} catch (failure: Exception) {
+    throw RootInspectionException(failure)
+}
+
+data class VerifiedRootMount(val packageState: RootPackageState, val redirected: Boolean)
+
 interface RootMountVerification {
+    suspend fun checkRedirectOwnership(packageName: String, targets: Set<String>)
     suspend fun mountEverywhere(expected: RootCommittedState)
     suspend fun findUrvMounts(packageName: String, extraTargets: Set<String> = emptySet()): List<MountInfoEntry>
     suspend fun verifyTargetsClear(targets: Set<String>)
@@ -99,8 +118,8 @@ interface RootMountVerification {
         allowLazyRecovery: Boolean,
         includeCompeting: Boolean = false
     ): List<String>
-    suspend fun verifyRootMounted(expected: RootCommittedState): RootPackageState
-    suspend fun verifyMounted(expected: RootCommittedState): RootPackageState
+    suspend fun verifyRootMounted(expected: RootCommittedState): VerifiedRootMount
+    suspend fun verifyMounted(expected: RootCommittedState): VerifiedRootMount
     suspend fun verifyProcessMounted(expected: RootCommittedState, pids: List<Int>)
     suspend fun verifyProcessStock(packageName: String, userId: Int, stockPath: String, pids: List<Int>)
 }

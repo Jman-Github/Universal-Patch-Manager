@@ -104,6 +104,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
 import java.io.File
@@ -1053,7 +1054,8 @@ private suspend fun loadStorageSnapshot(
     repatchSourceCleanup: RepatchSourceCleanup
 ): StorageSnapshot = withContext(Dispatchers.IO) {
     repatchSourceCleanup.pruneUnusedSources()
-    pruneUnreferencedPatchedAppFiles(filesystem, installedAppRepository)
+    installedAppRepository.pruneUnreferencedPatchedAppFiles()
+    installedAppRepository.pruneRetainedOriginals()
 
     val dataRoot = context.managerStorageRoot
     val customBackgroundsDir = context.managerStorageContext.filesDir.resolve("custom_background")
@@ -1380,14 +1382,16 @@ private suspend fun clearStorageTarget(
     StorageClearTarget.LsposedModules -> measureClearedStorage(context.managerStorageContext.filesDir.resolve("lsposed_modules")) {
         lsposedRepository.clearStoredLocalModules()
     }
-    StorageClearTarget.PatchedApps -> measureClearedStorage(context.privateAppDir("patched-apps")) {
-        val savedApps = installedAppRepository.getByInstallType(InstallType.SAVED)
-        savedApps.forEach { app ->
-            installedAppRepository.delete(app)
-        }
-        prefs.savedAppLauncherShortcutPackages.update(emptySet())
-        withContext(Dispatchers.IO) {
-            context.privateAppDir("patched-apps").deleteContentsAndReturnBytes()
+    StorageClearTarget.PatchedApps -> installedAppRepository.patchedAppFilesMutex.withLock {
+        measureClearedStorage(context.privateAppDir("patched-apps")) {
+            val savedApps = installedAppRepository.getByInstallType(InstallType.SAVED)
+            savedApps.forEach { app ->
+                installedAppRepository.delete(app)
+            }
+            prefs.savedAppLauncherShortcutPackages.update(emptySet())
+            withContext(Dispatchers.IO) {
+                context.privateAppDir("patched-apps").deleteContentsAndReturnBytes()
+            }
         }
     }
     StorageClearTarget.RetainedOriginals -> clearStorageDirectories(
@@ -1470,21 +1474,6 @@ private suspend fun measureClearedStorage(
 
 private fun Context.privateAppDir(name: String): File =
     File(managerStorageRoot, "app_$name")
-
-private suspend fun pruneUnreferencedPatchedAppFiles(
-    filesystem: Filesystem,
-    installedAppRepository: InstalledAppRepository
-) {
-    val installedApps = installedAppRepository.getAll().first()
-    val retainedFiles = installedApps.map { installedApp ->
-        filesystem.getPatchedAppFile(
-            installedApp.currentPackageName,
-            installedApp.version
-        )
-    }
-    filesystem.prunePatchedAppFiles(retainedFiles)
-    installedAppRepository.pruneRetainedOriginals()
-}
 
 internal fun retainedOriginalPackageName(installedApp: InstalledApp): String =
     installedApp.originalPackageName.takeIf(String::isNotBlank)

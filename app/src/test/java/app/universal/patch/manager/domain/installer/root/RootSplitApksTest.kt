@@ -48,6 +48,50 @@ class RootSplitApksTest {
     )
 
     @Test
+    fun `installed APK rows preserve spaces and identify the exact base regardless of order`() {
+        val directory = "/data/app/example app"
+        val basePath = "$directory/base.apk"
+        val splits = listOf("$directory/base.config.apk", "$directory/split_en.apk")
+        val rows = listOf(splits.first(), basePath, splits.last()).map { "package:$it" }
+        assertEquals(basePath to splits, parseInstalledApkPaths(rows))
+        val system = "/system/priv-app/Example/Example.apk"
+        assertEquals(system to emptyList<String>(), parseInstalledApkPaths(listOf("package:$system")))
+    }
+
+    @Test
+    fun `incomplete or ambiguous package paths cannot establish APK topology`() {
+        val baseRow = "package:/data/app/example/base.apk"
+        val splitRow = "package:/data/app/example/split_en.apk"
+        for (rows in listOf(
+            listOf(baseRow, splitRow, splitRow), listOf(baseRow, baseRow), emptyList(),
+            listOf(splitRow), listOf(splitRow, "package:/data/app/example/split_fr.apk"),
+            listOf(baseRow, "package:/data/app/other/base.apk"),
+            listOf(baseRow, "package:/data/app/other/split_en.apk"),
+            listOf(baseRow, "package:/data/app/example/split_fr.ap"),
+            listOf(baseRow, "Error"), listOf("package:base.apk"), listOf("$baseRow\t"),
+            listOf("package:/data/app/../base.apk"), listOf("package:/data/app//base.apk"),
+            listOf("package:/data/app/.apk"), listOf("$baseRow:package:/other.apk")
+        )) {
+            assertFailsWith<IllegalStateException>(rows.toString()) { parseInstalledApkPaths(rows) }
+        }
+    }
+
+    @Test
+    fun `a single package directory entry must identify the base APK`() {
+        for (directory in listOf("/data/app/moved", "/mnt/expand/volume/app/moved")) {
+            for (file in listOf("base.config.apk", "feature.apk", "split_en.apk")) {
+                assertFailsWith<IllegalStateException>("$directory/$file") {
+                    parseInstalledApkPaths(listOf("package:$directory/$file"))
+                }
+            }
+            val base = "$directory/base.apk"
+            assertEquals(base to emptyList<String>(), parseInstalledApkPaths(listOf("package:$base")))
+        }
+        val system = "/system/app/Example/Example App.apk"
+        assertEquals(system to emptyList<String>(), parseInstalledApkPaths(listOf("package:$system")))
+    }
+
+    @Test
     fun `split identity survives install directory relocation`() {
         val identity = state().verifiedSplits()
         assertEquals(mapOf("split_config.en.apk" to hash), identity)

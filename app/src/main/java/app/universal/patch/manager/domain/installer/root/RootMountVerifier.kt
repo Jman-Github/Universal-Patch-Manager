@@ -4,13 +4,27 @@ class RootMountVerifier(
     private val shell: RootShellGateway,
     private val mountTableReader: MountTableReader,
     private val packageStateReader: PackageStateReader,
-    private val namespaces: RootMountNamespaces
+    private val namespaces: RootMountNamespaces,
+    private val noMount: RootNoMount = RootNoMount(shell)
 ) : RootMountVerification {
+    override suspend fun checkRedirectOwnership(packageName: String, targets: Set<String>) {
+        require(targets.all(::isSafeApkPath)) { "Unsafe APK mount target" }
+        // Both an empty target and our own redirect are safe to prepare for cleanup.
+        for (target in targets) noMount.verifiedRedirect(target, RootPaths.moduleApk(packageName))
+    }
+
     override suspend fun mountEverywhere(expected: RootCommittedState) {
+        // NoMount redirects in the kernel and leaves the mount table clean. Fall back
+        // to UPM's bind-mount path when the driver or its scoped-rule protocol is absent.
+        if (expected.preferNoMount && noMount.redirect(expected.stockPath, expected.patchedPath)) return
+        if (!expected.preferNoMount) check(!inspectRootState { noMount.anyRule(setOf(expected.stockPath)) }) {
+            "Cannot bind mount over an existing NoMount redirect"
+        }
         namespaces.mount(expected)
     }
     override suspend fun verifyTargetsClear(targets: Set<String>) {
         require(targets.all(::isSafeApkPath)) { "Unsafe APK mount target" }
+        check(!noMount.anyRule(targets)) { "APK mount target still has a NoMount redirect" }
         val occupied = mountTableReader.mountsAt(targets)
         check(occupied.isEmpty()) {
             "APK mount target is occupied by another mount: " +
@@ -107,6 +121,12 @@ class RootMountVerifier(
         includeCompeting: Boolean
     ): List<String> {
         require(extraTargets.all(::isSafeApkPath)) { "Unsafe mount target in transaction state" }
+        // A redirect must be lifted before the bind layers, or the stock APK stays
+        // patched for every UID while PackageManager is being reconciled.
+        noMount.removeRules(extraTargets, RootPaths.moduleApk(packageName))
+        check(!noMount.anyRule(extraTargets)) {
+            "NoMount redirect remained after cleanup: ${extraTargets.joinToString()}"
+        }
         val lazyUnmounts = mutableListOf<String>()
         val inodesByScope = mutableMapOf<Boolean, Set<String>>()
         fun includesCompetitor(target: String) = includeCompeting && target in extraTargets
@@ -188,25 +208,33 @@ class RootMountVerifier(
         }
         val remaining = findCleanupMounts()
         check(remaining.isEmpty()) { "UPM mount remained after unmount: ${remaining.joinToString { it.mountPoint }}" }
+        check(!noMount.anyRule(extraTargets)) {
+            "NoMount redirect remained after unmount: ${extraTargets.joinToString()}"
+        }
         return lazyUnmounts.distinct()
     }
 
-    override suspend fun verifyRootMounted(expected: RootCommittedState): RootPackageState =
-        verifyMountedState(expected, verifyShadowHash = true)
+    override suspend fun verifyRootMounted(expected: RootCommittedState): VerifiedRootMount {
+        val redirected = noMount.verifiedRedirect(expected.stockPath, expected.patchedPath)
+        val packageState = verifyMountedState(expected, verifyShadowHash = true, redirected = redirected)
+        return VerifiedRootMount(packageState, redirected)
+    }
 
-    override suspend fun verifyMounted(expected: RootCommittedState): RootPackageState {
-        val packageState = verifyMountedState(expected, verifyShadowHash = false)
-        namespaces.verify(expected)
-        if (expected.preserveStockAcrossBoot) {
-            val stockShadowPath = requireNotNull(expected.stockShadowPath)
-            check(sha256(stockShadowPath) == expected.stockShadowSha256) {
-                "Stock shadow hash mismatch"
-            }
-        }
-        return packageState
+    override suspend fun verifyMounted(expected: RootCommittedState): VerifiedRootMount {
+        val redirected = noMount.verifiedRedirect(expected.stockPath, expected.patchedPath)
+        val packageState = verifyMountedState(expected, verifyShadowHash = false, redirected = redirected)
+        if (!redirected) namespaces.verify(expected)
+        if (expected.preserveStockAcrossBoot) verifyStockShadow(expected)
+        return VerifiedRootMount(packageState, redirected)
     }
 
     override suspend fun verifyProcessMounted(expected: RootCommittedState, pids: List<Int>) {
+        if (pids.isEmpty()) return
+        // A root-visible rule cannot attest to the mappings of a process that
+        // survived force-stop (or to its UID not being excluded by NoMount).
+        check(!noMount.verifiedRedirect(expected.stockPath, expected.patchedPath)) {
+            "Cannot verify a NoMount redirect while the target app is still running"
+        }
         namespaces.verifyProcesses(expected, pids)
     }
 
@@ -225,76 +253,161 @@ class RootMountVerifier(
 
     private suspend fun verifyMountedState(
         expected: RootCommittedState,
-        verifyShadowHash: Boolean
+        verifyShadowHash: Boolean,
+        redirected: Boolean
     ): RootPackageState {
         val allAtTarget = mountTableReader.mountsAt(setOf(expected.stockPath))
-        val mounts = findUrvMounts(expected.packageName, allAtTarget)
-        val requiredLayers = if (expected.preserveStockAcrossBoot) 2 else 1
-        check(allAtTarget.size == mounts.size) {
-            "A foreign mount layer shares the rooted APK target"
+        check(expected.preferNoMount || !redirected) {
+            "NoMount redirect is active for a bind-only install"
         }
-        check(allAtTarget.size in requiredLayers..MAX_URV_MOUNT_LAYERS) {
-            "Expected at least $requiredLayers bounded UPM mount layers at ${expected.stockPath}, " +
-                "found ${allAtTarget.size}"
-        }
-        check(mounts.any { it.referencesMountSource(expected.patchedPath) }) {
-            "Patched payload mount layer is missing"
-        }
-        if (expected.preserveStockAcrossBoot) {
-            val stockShadowPath = requireNotNull(expected.stockShadowPath)
-            check(mounts.any { it.referencesMountSource(stockShadowPath) }) {
-                "Stock shadow mount layer is missing"
+        if (redirected) {
+            // NoMount keeps the target out of the mount table, so a bind layer here
+            // would defeat the redirect and must not be reported as healthy.
+            check(allAtTarget.isEmpty()) {
+                "NoMount redirect is active while a bind mount still covers ${expected.stockPath}"
             }
-            if (verifyShadowHash) {
-                check(sha256(stockShadowPath) == expected.stockShadowSha256) {
-                    "Stock shadow hash mismatch"
+            if (verifyShadowHash && expected.preserveStockAcrossBoot) verifyStockShadow(expected)
+        } else {
+            val mounts = findUrvMounts(expected.packageName, allAtTarget)
+            val requiredLayers = if (expected.preserveStockAcrossBoot) 2 else 1
+            check(allAtTarget.size == mounts.size) {
+                "A foreign mount layer shares the rooted APK target"
+            }
+            check(allAtTarget.size in requiredLayers..MAX_URV_MOUNT_LAYERS) {
+                "Expected at least $requiredLayers bounded UPM mount layers at ${expected.stockPath}, " +
+                    "found ${allAtTarget.size}"
+            }
+            check(mounts.any { it.referencesMountSource(expected.patchedPath) }) {
+                "Patched payload mount layer is missing"
+            }
+            if (expected.preserveStockAcrossBoot) {
+                val stockShadowPath = requireNotNull(expected.stockShadowPath)
+                check(mounts.any { it.referencesMountSource(stockShadowPath) }) {
+                    "Stock shadow mount layer is missing"
                 }
             }
+            val sourceInode = inspectRootState {
+                val result = stat(expected.patchedPath)
+                if (result.mayBeMissing() && patchedPayloadMissing(expected, mounts)) return@inspectRootState null
+                checkNotNull(result.inodeOrNull())
+            }
+            checkNotNull(sourceInode) { "Patched payload is missing" }
+            if (verifyShadowHash && expected.preserveStockAcrossBoot) verifyStockShadow(expected)
+            val targetInode = inspectRootState { checkNotNull(inode(expected.stockPath)) }
+            check(sourceInode == targetInode) {
+                "Bind mount source does not match active payload"
+            }
         }
-        val sourceInode = inode(expected.patchedPath)
-        val targetInode = inode(expected.stockPath)
-        check(sourceInode != null && sourceInode == targetInode) { "Bind mount source does not match active payload" }
-        val packageState = packageStateReader.read(expected.packageName, expected.userId)
+        val packageState = inspectRootState {
+            val state = packageStateReader.read(expected.packageName, expected.userId)
+            // The root shell can see the package while Manager cannot read its metadata.
+            if (state.installed) {
+                check(state.versionCode != null && !state.signerSha256.isNullOrBlank()) {
+                    "PackageManager identity unavailable"
+                }
+            }
+            state
+        }
         check(packageState.baseSha256 == expected.patchedSha256) { "Mounted APK hash mismatch" }
         check(packageState.userId == expected.userId) { "PackageManager Android user changed during mount" }
         check(packageState.installed && packageState.versionCode == expected.versionCode) {
             "PackageManager version changed during mount"
         }
         check(packageState.versionName == expected.versionName) { "PackageManager version name changed during mount" }
-        check(packageState.signerSha256 == expected.signerSha256) { "PackageManager signer changed during mount" }
         check(packageState.basePath == expected.stockPath) { "PackageManager base path changed during mount" }
+        // Only a complete split identity can establish a change that warrants repair.
+        val splits = inspectRootState { packageState.verifiedSplits() }
         check(packageState.topology == expected.topology) { "Package topology changed during mount" }
-        check(packageState.matchesSplits(expected.stockSplits)) { "Installed split APKs changed during mount" }
+        check(splits == expected.stockSplits) { "Installed split APKs changed during mount" }
         check(packageState.enabled == expected.enabled) { "Package enabled state changed during mount" }
+        val identity = if (redirected) packageState else {
+            packageStateReader.resolveMountSigner(packageState, expected, mounted = true)
+        }
+        check(identity.signerSha256 == expected.signerSha256) { "PackageManager signer changed during mount" }
         return packageState
     }
 
     suspend fun verifyUnmounted(packageName: String, targets: Set<String>) {
         check(findUrvMounts(packageName, targets).isEmpty()) { "UPM mount is still active" }
+        check(!noMount.anyRule(targets)) { "NoMount redirect is still active" }
     }
 
-    private suspend fun inode(path: String): String? {
-        val result = shell.runIsolatedBounded(
-            "stat -c '%d:%i' ${shellQuote(path)} 2>/dev/null",
-            METADATA_TIMEOUT_SECONDS,
-            "root mount inode check"
-        )
-        return result.stdout.firstOrNull()?.trim()?.takeIf(String::isNotEmpty)
+    private suspend fun inode(path: String): String? = stat(path).inodeOrNull()
+
+    private suspend fun stat(path: String) = shell.runIsolatedBounded(
+        "stat -c '%d:%i' ${shellQuote(path)} 2>/dev/null",
+        METADATA_TIMEOUT_SECONDS,
+        "root mount inode check"
+    )
+
+    private fun RootCommandResult.inodeOrNull(): String? {
+        if (!isSuccess) return null
+        return stdout.singleOrNull()?.trim()?.takeIf { it.matches(INODE_PATTERN) }
     }
 
-    private suspend fun sha256(path: String): String? =
-        shell.runIsolatedBounded(
-            "sha256sum ${shellQuote(path)} 2>/dev/null | awk '{print ${'$'}1}'",
-            HASH_TIMEOUT_SECONDS,
-            "root mount hash verification"
-        ).stdout.firstOrNull()?.trim()?.takeIf { it.length == 64 }
+    private fun RootCommandResult.mayBeMissing() = status == 1 && stdout.isEmpty() && stderr.isEmpty()
 
-    private fun MountInfoEntry.referencesMountSource(path: String): Boolean {
-        val aliases = buildSet {
-            add(path)
-            if (path.startsWith("/data/")) add(path.removePrefix("/data"))
+    private suspend fun patchedPayloadMissing(expected: RootCommittedState, mounts: List<MountInfoEntry>): Boolean {
+        val path = RootPaths.moduleApk(expected.packageName)
+        if (expected.patchedPath != path || mounts.none { it.referencesMountSource(path, deletedOnly = true) }) {
+            return false
         }
-        return normalizedMountPath(root) in aliases || normalizedMountPath(source) in aliases
+        val shadow = RootPaths.moduleStockApk(expected.packageName)
+        val sibling = shadow.takeIf {
+            expected.preserveStockAcrossBoot && mounts.none { it.referencesMountSource(shadow, deletedOnly = true) }
+        }
+        return moduleApkMissing(expected.packageName, path, sibling)
+    }
+
+    private suspend fun verifyStockShadow(expected: RootCommittedState) {
+        val path = requireNotNull(expected.stockShadowPath)
+        val hash = inspectRootState {
+            val result = shell.runIsolatedBounded(
+                "sha256sum ${shellQuote(path)} 2>/dev/null",
+                HASH_TIMEOUT_SECONDS,
+                "root mount hash verification"
+            )
+            if (result.mayBeMissing() && path == RootPaths.moduleStockApk(expected.packageName) &&
+                moduleApkMissing(expected.packageName, path, RootPaths.moduleApk(expected.packageName))
+            ) return@inspectRootState null
+            result.requireSuccess("Hash stock shadow")
+            val line = result.stdout.single()
+            val digest = line.substringBefore(' ')
+            val source = line.substringAfter(' ').trimStart(' ').removePrefix("*")
+            check(result.stderr.isEmpty() && digest.matches(Regex("[0-9a-f]{64}")) &&
+                (line == digest || source == path)
+            ) { "Unreadable stock shadow hash" }
+            digest
+        }
+        checkNotNull(hash) { "Stock shadow is missing" }
+        check(hash == expected.stockShadowSha256) { "Stock shadow hash mismatch" }
+    }
+
+    private suspend fun moduleApkMissing(packageName: String, path: String, sibling: String?): Boolean {
+        // A failed lookup can mean access was denied. Require a complete scan with the
+        // surviving APK, or state.env when no APK should remain. Never trust an empty scan.
+        val module = shellQuote(RootPaths.module(packageName))
+        val missing = shellQuote(path)
+        val witness = sibling ?: "${RootPaths.module(packageName)}/state.env"
+        val filter = if (sibling == null) "\\( -name '*.apk' -o -name state.env \\)" else "-name '*.apk'"
+        val listing = shell.runIsolatedBounded(
+            "[ -d $module ] && [ ! -L $module ] && [ -r $module ] && [ -x $module ] && " +
+                "[ -f ${shellQuote(witness)} ] && [ ! -L ${shellQuote(witness)} ] && " +
+                "find $module -maxdepth 1 $filter -print && " +
+                "[ ! -e $missing ] && [ ! -L $missing ] && echo complete",
+            METADATA_TIMEOUT_SECONDS,
+            "module APK directory check"
+        )
+        return listing.isSuccess && listing.stderr.isEmpty() && listing.stdout == listOf(witness, "complete")
+    }
+
+    private fun MountInfoEntry.referencesMountSource(path: String, deletedOnly: Boolean = false): Boolean {
+        fun matches(value: String): Boolean {
+            val normalized = normalizedMountPath(value)
+            if (deletedOnly && normalized == value) return false
+            return normalized == path || (path.startsWith("/data/") && normalized == path.removePrefix("/data"))
+        }
+        return matches(root) || matches(source)
     }
 
     private companion object {

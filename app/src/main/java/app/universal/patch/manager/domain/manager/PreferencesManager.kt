@@ -151,6 +151,7 @@ class PreferencesManager(
     val dashboardBundlesFabCollapsed = booleanPreference("dashboard_bundles_fab_collapsed", false)
     val dashboardAppsFabCollapsed = booleanPreference("dashboard_apps_fab_collapsed", false)
     val dashboardLsposedFabCollapsed = booleanPreference("dashboard_lsposed_fab_collapsed", false)
+    val preferNoMount = booleanPreference("root_mount_prefer_nomount", true)
     val rootMountToolsCollapsed = booleanPreference("root_mount_tools_collapsed", false)
     private val dashboardProgressBannerCollapsed =
         booleanPreference("dashboard_progress_banner_collapsed", false)
@@ -753,6 +754,7 @@ class PreferencesManager(
         val enableSavedApps: Boolean? = null,
         val disableSavedAppOverwrite: Boolean? = null,
         val showSavedAppBundleUpdateBadges: Boolean? = null,
+        val preferNoMount: Boolean? = null,
         val rootMountToolsCollapsed: Boolean? = null,
         val patchedAppExportFormat: String? = null,
         val mergedApkExportFormat: String? = null,
@@ -1102,6 +1104,7 @@ class PreferencesManager(
             enableSavedApps = enableSavedApps.value,
             disableSavedAppOverwrite = disableSavedAppOverwrite.value,
             showSavedAppBundleUpdateBadges = showSavedAppBundleUpdateBadges.value,
+            preferNoMount = preferNoMount.value,
             rootMountToolsCollapsed = rootMountToolsCollapsed.value,
             patchedAppExportFormat = patchedAppExportFormat.value,
             mergedApkExportFormat = mergedApkExportFormat.value,
@@ -1359,6 +1362,7 @@ class PreferencesManager(
         snapshot.enableSavedApps?.let { enableSavedApps.value = it }
         snapshot.disableSavedAppOverwrite?.let { disableSavedAppOverwrite.value = it }
         snapshot.showSavedAppBundleUpdateBadges?.let { showSavedAppBundleUpdateBadges.value = it }
+        snapshot.preferNoMount?.let { preferNoMount.value = it }
         snapshot.rootMountToolsCollapsed?.let { rootMountToolsCollapsed.value = it }
         snapshot.patchedAppExportFormat?.let { patchedAppExportFormat.value = it }
         snapshot.mergedApkExportFormat?.let { mergedApkExportFormat.value = it }

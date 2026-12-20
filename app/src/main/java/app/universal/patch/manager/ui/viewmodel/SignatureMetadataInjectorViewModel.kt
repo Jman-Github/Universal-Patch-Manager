@@ -64,6 +64,7 @@ import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.installedPackageSnapshot
 import app.universal.patch.manager.util.simpleMessage
 import app.universal.patch.manager.util.toast
+import app.universal.patch.manager.service.RootMountTaskService
 import app.universal.patch.manager.util.withRepeatingInstallToast
 import java.io.BufferedWriter
 import java.io.File
@@ -794,6 +795,10 @@ class SignatureMetadataInjectorViewModel(
         }
 
         installJob = viewModelScope.launch {
+            val selectedToken = installerToken ?: installerManager.getPrimaryToken()
+            if (!targetIsSplit && installerManager.baseInstallerToken(selectedToken) == InstallerManager.Token.AutoSaved) {
+                RootMountTaskService.protect(app, coroutineContext)
+            }
             try {
                 restorePendingExternalMount()
                 CacheCleanupGuard.withCacheInUse {
@@ -860,6 +865,7 @@ class SignatureMetadataInjectorViewModel(
                             }
                         }
                         is InstallerManager.InstallPlan.Mount -> app.withRepeatingInstallToast(R.string.mounting_ellipsis) {
+                            RootMountTaskService.protect(app, coroutineContext)
                             val stockInfo = pm.getPackageInfo(stockApk)
                                 ?: error(app.getString(R.string.install_app_fail_missing_stock))
                             val mountResult = rootMountCoordinator.execute(

@@ -1,15 +1,91 @@
 package app.universal.patch.manager.domain.installer
 
 import app.universal.patch.manager.data.room.apps.installed.InstallType
+import app.universal.patch.manager.data.room.apps.installed.InstalledApp
+import app.universal.patch.manager.data.room.options.Option
+import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.domain.installer.root.RootMountPhase
+import app.universal.patch.manager.domain.installer.root.RootMountResult
+import app.universal.patch.manager.domain.installer.root.RootRecoveryState
+import app.universal.patch.manager.domain.installer.root.requireSuccess
+import app.universal.patch.manager.ui.screen.DashboardRemoval
+import app.universal.patch.manager.ui.screen.dashboardActionKey
+import app.universal.patch.manager.ui.screen.dashboardInstallKey
+import app.universal.patch.manager.ui.screen.dashboardRemoval
+import app.universal.patch.manager.ui.screen.matchesDashboardStore
+import app.universal.patch.manager.ui.viewmodel.DashboardMountIndicators
+import app.universal.patch.manager.ui.viewmodel.InstalledAppInfoViewModel
+import app.universal.patch.manager.ui.viewmodel.publishSavedMount
+import app.universal.patch.manager.ui.viewmodel.reportMountRecovery
+import app.universal.patch.manager.ui.viewmodel.savedMountActivated
+import app.universal.patch.manager.ui.viewmodel.withSavedMountRefreshOnFailure
 import app.universal.patch.manager.util.PLAY_STORE_INSTALLER_PACKAGE
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class MountInstallerRoutingContractTest {
+    @Test
+    fun `saved downgrade approval cannot publish a previous mount as the new install`() = runBlocking {
+        val stock = app.universal.patch.manager.domain.installer.root.RootPackageState("example.app", 0, true)
+        val approval = app.universal.patch.manager.domain.installer.root.SavedDowngradeApproval(
+            stock, "patch", "stock", emptyList()
+        )
+        val prompt = RootMountResult.RequiresDowngradeConfirmation("confirm", approval)
+        var prompted = false
+        assertFalse(savedMountActivated(
+            execute = { prompt },
+            probe = { error("The old mount is not proof of the new installation") },
+            onDowngrade = { prompted = it == approval }
+        ))
+        assertTrue(prompted)
+    }
+
+    @Test
+    fun `saved installer routes version changes through verified stock replacement`() {
+        val detail = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        val install = detail.substringAfter("is InstallerManager.InstallPlan.Mount -> {")
+            .substringBefore("is InstallerManager.InstallPlan.RootPlayStore -> {")
+        assertTrue(install.contains("withSavedInstallStock("), "Saved install only switches builds")
+        assertFalse(install.contains("if (!isInstalledOnDevice)"))
+        assertTrue(detail.contains("filesystem.findOriginalAppFiles("))
+        assertTrue(detail.contains("RootMountOperation.REPLACE_STOCK_AND_MOUNT"))
+        assertTrue(detail.contains("pendingSavedDowngrade"))
+    }
+
+    @Test
+    fun `authorized automatic root installs observe completion while the screen is stopped`() {
+        val patcher = source("ui/viewmodel/PatcherViewModel.kt")
+        assertTrue(patcher.contains("_patcherSucceeded.observeForever(autoMountObserver)"),
+            "Mount waits for the screen to resume")
+        assertTrue(patcher.contains("_patcherSucceeded.removeObserver(autoMountObserver)"))
+        assertTrue(patcher.contains("usingMountInstall && input.autoInstall"))
+        assertTrue(patcher.substringAfter("val autoMountObserver").substringBefore("\n    }")
+            .contains("maybeAutoInstall()"))
+    }
+
+    @Test
+    fun `root install jobs keep foreground priority without replaying transactions from intents`() {
+        val service = source("service/RootMountTaskService.kt")
+        assertTrue(service.contains("START_NOT_STICKY"))
+        assertTrue(service.contains("job.invokeOnCompletion"))
+        assertTrue(service.contains("if (jobs.isEmpty())"))
+        assertFalse(service.contains("rootMountCoordinator.execute("))
+        for (caller in listOf(
+            "ui/viewmodel/PatcherViewModel.kt", "ui/viewmodel/InstalledAppInfoViewModel.kt",
+            "ui/viewmodel/SignatureMetadataInjectorViewModel.kt", "domain/batch/BatchPatchCoordinator.kt"
+        )) assertTrue(source(caller).contains("RootMountTaskService.protect("), caller)
+    }
+
     @Test
     fun `installer tokens must match the patch mode`() {
         assertTrue(installerTokenMatchesPatchMode(InstallerManager.Token.AutoSaved, true))
@@ -335,6 +411,22 @@ class MountInstallerRoutingContractTest {
     }
 
     @Test
+    fun `soft reboot leaves same version stock verification to root when the app cannot see the base`() {
+        val patcher = source("ui/viewmodel/PatcherViewModel.kt")
+            .substringAfter("private suspend fun performRootMount(")
+            .substringAfter("val stockApks = when {")
+        val sameVersion = patcher.substringAfter("appMounted ->").substringBefore("to RootMountRequest(")
+        assertTrue(sameVersion.contains("listOfNotNull(installedStock)"))
+        assertFalse(sameVersion.contains("install_app_fail_missing_stock"))
+        assertTrue(patcher.substringBefore("appMounted ->").contains("installedSignerMatchesStockSource"))
+        val saved = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+            .substringAfter("private suspend fun stockApksForRootSwitch(")
+            .substringBefore("fun unmountSavedInstallation(")
+        assertTrue(saved.contains("listOfNotNull("))
+        assertFalse(saved.contains("install_app_fail_missing_stock"))
+    }
+
+    @Test
     fun `patcher does not treat a mounted payload as stock proof`() {
         val patcher = source("ui/viewmodel/PatcherViewModel.kt")
         val rootMount = patcher.substringAfter("private suspend fun performRootMount(")
@@ -400,11 +492,733 @@ class MountInstallerRoutingContractTest {
         assertTrue(fallbackLookup > committedMount)
         assertTrue(mountSavedPayload.contains("operation = RootMountOperation.MOUNT_ONLY"))
         assertTrue(mountSavedPayload.contains("patchedApk = fallbackPayload?.first"))
-        assertTrue(mountSavedPayload.contains("pm.getVersionCode(savedPackage) == installedVersionCode"))
+        assertTrue(mountSavedPayload.contains("repairStockVersionCode: Long? = null"))
+        assertTrue(mountSavedPayload.contains("(repairStockVersionCode ?: pm.getVersionCode(savedPackage)) == installedVersionCode"))
         assertFalse(mountSavedPayload.contains("retainedSourceMatchesInstalled"))
         assertFalse(mountSavedPayload.contains("filesystem.findOriginalAppFile("))
         assertFalse(mountSavedPayload.contains("expectedStockVersionCode"))
         assertTrue(mountSavedPayload.contains("stockApksForRootSwitch(packageName)"))
+    }
+
+    @Test
+    fun `signature confirmation pins the selected row and APK through the retry`() {
+        val pkg = "example.app"
+        val app = InstalledApp("${pkg}__bundle_1", pkg, "1", InstallType.SAVED, 0)
+        val selected = InstalledAppInfoViewModel.SignatureMismatchInstall(app, pkg, InstallerManager.Token.Internal, "first")
+        val reordered = app.copy(sortOrder = 9)
+        val replaced = app.copy(createdAt = app.createdAt + 1)
+        assertTrue(selected.matches(app, reordered, null, "first"))
+        assertTrue(selected.matches(reordered, app.copy(versionCode = 42), 42, "first"))
+        assertFalse(selected.matches(app, replaced, null, "first"))
+        assertFalse(selected.matches(replaced, app, null, "first"))
+        assertFalse(selected.matches(app, null, null, "first"))
+        assertFalse(selected.matches(app, app, null, "other"))
+        assertFalse(selected.matches(app, app, null, null))
+
+        val details = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        val confirm = details.substringAfter("fun confirmSignatureMismatchInstall()").substringBefore("companion object")
+        val verify = confirm.indexOf("pending.isCurrentLocked()")
+        val uninstall = confirm.indexOf("runAckpineUninstall(pending.packageName)")
+        val retry = confirm.indexOf("startSavedInstall(pending.token, pending)")
+        assertTrue(verify >= 0 && uninstall > verify && retry > uninstall)
+        val prepare = details.substringAfter("private fun startSavedInstall(").substringBefore("when (plan)")
+        val recheck = prepare.indexOf("retry.requireCurrent()")
+        val resolve = prepare.indexOf("installerManager.resolvePlanForToken(")
+        assertTrue(recheck >= 0 && resolve > recheck && prepare.indexOf("retry?.requireCurrent(resolvedPlan)") > resolve)
+    }
+
+    @Test
+    fun `a failed details probe reads the matching dashboard result without publishing it`() {
+        val pkg = "example.app"
+        val app = InstalledApp(pkg, pkg, "1", InstallType.MOUNT, 0)
+        val states = mutableMapOf<String, Boolean>()
+        val indicators = DashboardMountIndicators(states)
+        indicators.updateRows(listOf(app))
+        assertNull(indicators.lastKnownMount(app))
+        indicators.record(pkg, true)
+        val earlier = indicators.beginObservation()
+        assertEquals(true, indicators.lastKnownMount(app))
+        assertNull(indicators.lastKnownMount(app.copy(installType = InstallType.SAVED)))
+        assertNull(indicators.lastKnownMount(app.copy(originalPackageName = "other.app")))
+        assertFalse(indicators.record(pkg, false, earlier))
+        assertEquals(false, indicators.lastKnownMount(app))
+        indicators.record(pkg, true)
+        indicators.updateRows(emptyList())
+        assertNull(indicators.lastKnownMount(app))
+        indicators.forget(pkg)
+        indicators.updateRows(listOf(app))
+        assertNull(indicators.lastKnownMount(app))
+        assertTrue(states.isEmpty())
+
+        val refresh = source("ui/viewmodel/InstalledAppInfoViewModel.kt").substringAfter("val mountedNow = if")
+            .substringBefore("hasSavedCopy = savedFile != null")
+        assertTrue(refresh.contains("dashboardMounts?.lastKnownMount(app)?.let { mountIndicator = it }"))
+    }
+
+    @Test
+    fun `details and dashboard share only new results through the dashboard owner`() {
+        val route = source("MainActivity.kt").substringAfter("composable<InstalledApplicationInfo> {")
+            .substringBefore("composable<AppSelector>")
+        assertTrue(route.contains("navController.getBackStackEntry(Dashboard)"))
+        assertTrue(route.contains("koinViewModel<InstalledAppsViewModel>(viewModelStoreOwner = owner)"))
+        assertTrue(route.contains("dashboardMounts = dashboardApps?.mountIndicators"))
+        assertFalse(route.contains(".isMounted"))
+        val detail = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        assertTrue(detail.contains("private val mountObservations get() = dashboardMounts ?: quickMounts"))
+        assertTrue(detail.contains("indicators?.detailsResult(app, verifiedPackage, value)"))
+        assertTrue(detail.contains("recordMountProbe(devicePackageName, mountedNow, order)"))
+        val list = source("ui/viewmodel/InstalledAppsViewModel.kt").substringAfter("val mounted = if (activeMountEntry)")
+        val beforeRead = list.substringBefore("rootInstaller.isAppMounted(packageName)")
+        assertTrue(beforeRead.contains("val order = mountIndicators.beginObservation()"))
+        assertTrue(list.contains("mountIndicators.record(packageName, rootInstaller.isAppMounted(packageName), order)"))
+        for (action in listOf("fun unmountSavedInstallation(", "fun mountOrUnmount()")) {
+            val branch = detail.substringAfter(action).substringBefore("R.string.unmounted")
+            assertTrue(branch.contains("reportMountRecovery { recordMountState(it, pkgName) }.requireSuccess()"))
+            assertTrue(branch.contains("recordMountState(false, pkgName)"))
+        }
+    }
+
+    @Test
+    fun `details and dashboard keep verified stock and mount ahead of an older list probe`() {
+        val pkg = "example.stock"
+        val app = InstalledApp(pkg, pkg, "1", InstallType.MOUNT, 0)
+        val states = mutableMapOf(pkg to true, "other.app" to false)
+        val indicators = DashboardMountIndicators(states)
+        val old = indicators.beginObservation()
+        indicators.detailsResult(app, pkg, false)
+        assertFalse(indicators.record(pkg, true, old))
+        indicators.forget(pkg, old)
+        assertEquals(false, states[pkg])
+        indicators.detailsResult(app, "other.app", true)
+        assertEquals(mapOf(pkg to false, "other.app" to false), states)
+        val beforeRecovery = indicators.beginObservation()
+        RootMountResult.RecoveredToPreviousMount("tx", "id").reportMountRecovery {
+            indicators.detailsResult(app, pkg, it)
+        }
+        assertTrue(indicators.record(pkg, false, beforeRecovery))
+        assertFalse(indicators.record(pkg, false, indicators.beginObservation()))
+    }
+
+    @Test
+    fun `details and dashboard wait for the matching saved conversion but respect newer stock`() {
+        val pkg = "example.stock"
+        val saved = InstalledApp("${pkg}__bundle_1", pkg, "1", InstallType.SAVED, 0)
+        val states = mutableMapOf<String, Boolean>()
+        val indicators = DashboardMountIndicators(states)
+        val publish = checkNotNull(indicators.detailsResult(saved, pkg, true))
+        assertTrue(states.isEmpty())
+        assertFalse(publish("other.app"))
+        assertTrue(states.isEmpty())
+        indicators.record(pkg, false, indicators.beginObservation())
+        assertFalse(publish(pkg))
+        assertEquals(mapOf(pkg to false), states)
+        indicators.updateRows(listOf(saved))
+        indicators.detailsResult(saved, pkg, true)
+        assertEquals(false, states[pkg])
+        val beforeRemoval = indicators.beginObservation()
+        indicators.forget(pkg)
+        indicators.record(pkg, true, beforeRemoval)
+        assertTrue(states.isEmpty())
+        indicators.updateRows(listOf(saved, saved.copy(currentPackageName = pkg, installType = InstallType.MOUNT)))
+        indicators.detailsResult(saved, pkg, true)
+        assertEquals(mapOf(pkg to true), states)
+    }
+
+    @Test
+    fun `list refresh preserves the last mount indication on inspection failure`() {
+        val refresh = source("ui/viewmodel/InstalledAppsViewModel.kt").substringAfter("val mounted = if (activeMountEntry) {")
+            .substringBefore("mountIndicators.forget(packageName, order)")
+        assertFalse(refresh.contains("getOrDefault(false)"))
+        assertTrue(refresh.contains("mountedOnDeviceMap[packageName] ?: false"))
+        assertTrue(refresh.contains("throw cancelled"))
+    }
+
+    @Test
+    fun `installed stock alone does not enable the use stock action`() {
+        val screen = source("ui/screen/InstalledAppsScreen.kt")
+        val indicator = screen.substringAfter("val isMounted =").substringBefore("val bundleSummaries")
+        assertFalse(indicator.contains("installedOnDeviceMap"), "Stock package presence is not mount evidence")
+        assertFalse(indicator.contains("isInstalledOnDevice"))
+        assertTrue(indicator.contains("viewModel.mountedOnDeviceMap[packageName] == true"))
+        assertTrue(screen.contains("isMounted = isMounted,"))
+        val action = screen.substringAfter("val mountLabel = if (isMounted) {").substringBefore("val installLabel")
+        assertTrue(action.substringBefore("} else {").contains("R.string.root_mount_use_stock"))
+        assertTrue(action.substringAfter("} else {").contains("R.string.mount"))
+        val click = action.substringAfter("onClick = {").substringAfter("if (isMounted) {")
+        assertTrue(click.substringBefore("} else {").contains("InstalledAppAction.UNINSTALL"))
+        assertTrue(click.substringAfter("} else {").contains("InstalledAppAction.INSTALL_OR_UPDATE"))
+    }
+
+    @Test
+    fun `dashboard forwards only observed mount changes while attached`() {
+        val detail = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        val refresh = detail.substringAfter("val mountedNow = if (app.installType == InstallType.MOUNT)")
+            .substringBefore("hasSavedCopy = savedFile != null")
+        assertTrue(refresh.contains("throw cancelled"))
+        assertTrue(refresh.substringAfter("catch (_: Exception)").substringBefore("}").contains("null"))
+        assertTrue(refresh.contains("mountedNow?.let { isMounted = it }"))
+        assertTrue(detail.contains("quickMounts?.recordQuickState(app, value, confirmedMountPackage)"))
+        assertTrue(detail.contains("private set(value) = recordMountState(value)"))
+        val dashboard = source("ui/screen/DashboardScreen.kt")
+        assertFalse(dashboard.contains("quickActionViewModel?.isMounted,"))
+        val sync = dashboard.substringAfter("var observedQuickActions by remember(installedAppsViewModel)")
+            .substringBefore("var showBundleFilePicker")
+        assertTrue(sync.contains("quickActionViewModel?.let { add(it) }"))
+        assertTrue(sync.contains("observedQuickActions.filterTo(this) { it.isRootMountBusy }"))
+        assertTrue(sync.contains("DisposableEffect(activeQuickActions, installedAppsViewModel)"))
+        assertTrue(sync.contains("observedQuickActions = activeQuickActions"))
+        assertTrue(sync.substringBefore("onDispose").contains("activeQuickActions.forEach"))
+        assertTrue(sync.substringAfter("onDispose").contains("activeQuickActions.forEach"))
+        assertTrue(sync.contains("model.quickMounts = installedAppsViewModel.mountIndicators"))
+        assertFalse(sync.contains("mountedOnDeviceMap"))
+        assertTrue(sync.substringAfter("onDispose").contains("model.quickMounts = null"))
+    }
+
+    @Test
+    fun `a confirmed mount cannot toggle back to stock if the probe finishes while the dialog is open`() {
+        for (name in listOf("DashboardScreen", "InstalledAppInfoScreen")) {
+            val screen = source("ui/screen/$name.kt")
+            val confirm = screen.substringAfter("onMount = {").substringBefore("onChooseDifferentInstaller =")
+            assertFalse(confirm.contains("mountOrUnmount()"), name)
+            assertTrue(confirm.contains(".remountSavedInstallation()"), name)
+        }
+    }
+
+    @Test
+    fun `saved activation reaches the persisted package before refreshing without replacing newer observations`() {
+        val detail = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        val persist = detail.substringAfter("private suspend fun persistInstallMetadata(")
+            .substringAfter("installedApp = updatedApp").substringBefore("refreshAppState(updatedApp)")
+        assertTrue(persist.contains("sourceInstallType != InstallType.MOUNT && installType == InstallType.MOUNT"))
+        assertTrue(persist.contains("persistedApp?.installType == InstallType.MOUNT"))
+        val refresh = detail.substringAfter("val mountedNow = if (app.installType == InstallType.MOUNT)")
+            .substringBefore("mountedNow?.let")
+        assertTrue(refresh.contains("else if (isRootMountBusy)"))
+        assertTrue(persist.contains("persistedApp.currentPackageName == targetPackage"))
+        assertTrue(detail.contains("recordMountState(mounted, packageInfo.packageName)"))
+        assertTrue(persist.contains("onSavedMountPersisted?.invoke(targetPackage)"))
+        val dashboard = source("ui/screen/DashboardScreen.kt")
+            .substringAfter("DisposableEffect(activeQuickActions, installedAppsViewModel)")
+            .substringBefore("var showBundleFilePicker")
+        assertFalse(dashboard.contains("putIfAbsent"))
+        val record = detail.substringAfter("private fun recordMountState(").substringBefore("private fun recordMountProbe(")
+        assertTrue(record.contains("val indicators = mountObservations"))
+        assertTrue(record.contains("if (mountObservations === indicators) confirm(target)"))
+        assertTrue(record.contains("if (target == verifiedPackage) confirmedMountPackage = target"))
+        val probe = detail.substringAfter("private fun recordMountProbe(").substringBefore("indicators.record(")
+        assertTrue(probe.contains("confirmedMountPackage == pkg"))
+        assertFalse(probe.contains("dashboardMounts == null ||"))
+        val staleEntry = source("ui/viewmodel/InstalledAppsViewModel.kt")
+            .substringAfter("val mounted = if (activeMountEntry) {")
+            .substringBefore("mountIndicators.forget(packageName, order)")
+        assertTrue(staleEntry.contains("installedAppsRepository.get(packageName) == installedApp"))
+        assertFalse(staleEntry.contains("installedApp.installType != InstallType.SAVED ||"))
+    }
+
+    @Test
+    fun `quick actions distinguish a replacement mount from its saved model`() {
+        val saved = InstalledApp("example.app", "example.app", "1", InstallType.SAVED, 0)
+        val mount = saved.copy(installType = InstallType.MOUNT)
+        val reordered = mount.copy(sortOrder = 1)
+        assertEquals(mount.dashboardActionKey(), reordered.dashboardActionKey())
+        assertEquals(mount.dashboardActionKey(), dashboardInstallKey(mount, reordered, mount))
+        for (other in listOf(
+            saved,
+            mount.copy(version = "2"),
+            mount.copy(originalPackageName = "other.app"),
+            mount.copy(currentPackageName = "example.app__bundle_42")
+        )) {
+            assertNull(dashboardInstallKey(mount, mount, other))
+            assertNull(dashboardInstallKey(mount, other, mount))
+            assertNull(dashboardInstallKey(other, mount, mount))
+        }
+        assertNull(dashboardInstallKey(mount, null, mount))
+        val dashboard = source("ui/screen/DashboardScreen.kt")
+        assertTrue(dashboard.contains("viewModelStoreOwner = store"))
+        assertTrue(dashboard.contains("quickInstallKey = dashboardInstallKey("))
+        val direct = dashboard.substringAfter("InstalledAppAction.INSTALL_OR_UPDATE -> {")
+            .substringBefore("InstalledAppAction.REPAIR_ROOT_MOUNT -> {")
+        assertTrue(direct.contains("installedAppsViewModel.mountedOnDeviceMap[actionApp.currentPackageName]"))
+        assertFalse(direct.contains("actionViewModel.isMounted"))
+        assertTrue(direct.contains("actionViewModel.remountSavedInstallation()"))
+        assertFalse(direct.contains("mountOrUnmount()"))
+    }
+
+    @Test
+    fun `same version replacements invalidate the retained action and its prompt`() {
+        fun selection(option: String) = PatchProfilePayload(
+            listOf(
+                PatchProfilePayload.Bundle(
+                    bundleUid = 1,
+                    patches = listOf("patch"),
+                    options = mapOf("patch" to mapOf("option" to Option.SerializedValue.fromValue(option)))
+                )
+            )
+        )
+        val saved = InstalledApp(
+            "example.app", "example.app", "1", InstallType.SAVED, 0,
+            selectionPayload = selection("Aa"), createdAt = 1L, useMount = true, versionCode = 2L
+        )
+        val key = saved.dashboardActionKey()
+        for (replacement in listOf(
+            saved.copy(selectionPayload = selection("BB")),
+            saved.copy(useMount = false),
+            saved.copy(createdAt = 2L),
+            saved.copy(versionCode = 3L),
+            saved.copy(repatchSourcePath = "new.apk")
+        )) {
+            assertFalse(replacement.matchesDashboardStore(key, saved, loaded = true))
+            assertFalse(replacement.matchesDashboardStore(key, null, loaded = false))
+            assertNull(dashboardInstallKey(saved, replacement, saved))
+            assertNull(dashboardInstallKey(saved, saved, replacement))
+        }
+        val legacy = saved.copy(versionCode = null)
+        assertEquals(legacy.dashboardActionKey(), dashboardInstallKey(legacy, saved, legacy, 2L))
+        assertNull(dashboardInstallKey(legacy, saved, legacy, 3L))
+        assertEquals(key, dashboardInstallKey(saved, saved.copy(sortOrder = 1), saved))
+    }
+
+    @Test
+    fun `install and uninstall invalidate the two retained dashboard models`() {
+        val saved = InstalledApp("example.app", "example.app", "1", InstallType.SAVED, 0)
+        val installed = saved.copy(installType = InstallType.DEFAULT)
+        val savedKey = saved.dashboardActionKey()
+        val installedKey = installed.dashboardActionKey()
+        assertFalse(saved.matchesDashboardStore(savedKey, installed, loaded = true))
+        assertFalse(saved.matchesDashboardStore(savedKey, installed, loaded = false))
+        assertFalse(installed.matchesDashboardStore(installedKey, saved, loaded = true))
+        assertFalse(saved.matchesDashboardStore(savedKey, null, loaded = true))
+        assertTrue(saved.matchesDashboardStore(savedKey, null, loaded = false))
+        assertTrue(saved.matchesDashboardStore(savedKey, saved.copy(sortOrder = 1), loaded = true))
+        assertFalse(saved.copy(version = "2").matchesDashboardStore(savedKey, saved, loaded = true))
+        assertFalse(saved.copy(originalPackageName = "other.app").matchesDashboardStore(savedKey, saved, loaded = true))
+    }
+
+    @Test
+    fun `uninstall accepts a confirmed version code backfill but not a replacement`() {
+        val selected = InstalledApp("example.app", "example.app", "1", InstallType.DEFAULT, 0)
+        val refreshed = selected.copy(versionCode = 42L, sortOrder = 1)
+        assertEquals(DashboardRemoval.UNINSTALL, dashboardRemoval(selected, refreshed, selected, 42L))
+        assertEquals(DashboardRemoval.UNINSTALL, dashboardRemoval(selected, refreshed, refreshed))
+        assertNull(dashboardRemoval(selected, refreshed, selected))
+        assertNull(dashboardRemoval(selected, refreshed, selected, 43L))
+        assertNull(dashboardRemoval(refreshed, refreshed.copy(versionCode = 43L), refreshed, 43L))
+        val replaced = refreshed.copy(createdAt = refreshed.createdAt + 1)
+        assertNull(dashboardRemoval(selected, replaced, selected, 42L))
+        assertNull(dashboardRemoval(selected, refreshed, replaced, 42L))
+    }
+
+    @Test
+    fun `use stock follows the selected mount and never confirms a cached saved uninstall`() {
+        val saved = InstalledApp("example.app", "example.app", "1", InstallType.SAVED, 0)
+        val mount = saved.copy(installType = InstallType.MOUNT, version = "2")
+        assertEquals(DashboardRemoval.USE_STOCK, dashboardRemoval(mount, mount, saved))
+        assertEquals(DashboardRemoval.USE_STOCK, dashboardRemoval(mount, mount, mount))
+        assertEquals(DashboardRemoval.UNINSTALL, dashboardRemoval(saved, saved, saved))
+        assertNull(dashboardRemoval(saved, saved, mount))
+        assertNull(dashboardRemoval(saved, mount, saved))
+        assertNull(dashboardRemoval(mount, saved, saved))
+        assertNull(dashboardRemoval(mount, null, saved))
+        assertNull(dashboardRemoval(mount, mount, mount.copy(currentPackageName = "other.app")))
+    }
+
+    @Test
+    fun `quick saved activation and rollback supersede older reads but not a later removal`() {
+        val pkg = "example.app"
+        val mount = InstalledApp(pkg, pkg, "1", InstallType.MOUNT, 0)
+        val saved = mount.copy(currentPackageName = "${pkg}__bundle_42", installType = InstallType.SAVED)
+        val states = mutableMapOf(pkg to false)
+        val indicators = DashboardMountIndicators(states)
+        indicators.updateRows(listOf(mount, saved))
+        val beforeSwitch = indicators.beginObservation()
+        val publish = checkNotNull(indicators.detailsResult(saved, pkg, true))
+        assertTrue(indicators.record(pkg, false, beforeSwitch))
+        val beforeRecovery = indicators.beginObservation()
+        RootMountResult.RecoveredToStock("tx", "diag").reportMountRecovery {
+            indicators.detailsResult(saved, pkg, it)
+        }
+        assertFalse(indicators.record(pkg, true, beforeRecovery))
+        assertFalse(publish(pkg))
+        val next = checkNotNull(indicators.detailsResult(saved, pkg, true))
+        indicators.forget(pkg)
+        assertFalse(next(pkg))
+        assertTrue(states.isEmpty())
+    }
+
+    @Test
+    fun `quick state requires the confirmed package and clears only nonmount rows`() {
+        val pkg = "example.app"
+        val mount = InstalledApp(pkg, pkg, "1", InstallType.MOUNT, 0)
+        val saved = mount.copy(installType = InstallType.SAVED)
+        val states = mutableMapOf<String, Boolean>()
+        val indicators = DashboardMountIndicators(states)
+        indicators.updateRows(listOf(mount))
+        indicators.recordQuickState(mount, true, null)
+        indicators.recordQuickState(mount, true, "other.app")
+        assertTrue(states.isEmpty())
+        indicators.recordQuickState(mount, true, pkg)
+        indicators.recordQuickState(saved, false, pkg)
+        assertEquals(true, states[pkg])
+        val old = indicators.beginObservation()
+        indicators.updateRows(listOf(saved))
+        indicators.recordQuickState(saved, false, pkg)
+        indicators.record(pkg, true, old)
+        assertTrue(states.isEmpty())
+    }
+
+    @Test
+    fun `verified rollback reaches a cold mount row but not a saved or absent target`() {
+        val pkg = "example.app"
+        val mount = InstalledApp(pkg, pkg, "1", InstallType.MOUNT, 0)
+        val saved = mount.copy(currentPackageName = "${pkg}__bundle_42", installType = InstallType.SAVED)
+        val other = mount.copy(currentPackageName = "other.app", originalPackageName = "other.app")
+        val states = mutableMapOf(other.currentPackageName to false)
+        val rows = listOf(mount, saved, other)
+        val indicators = DashboardMountIndicators(states)
+        indicators.updateRows(listOf(saved, other))
+        indicators.detailsResult(saved, pkg, true)
+        indicators.updateRows(listOf(mount.copy(installType = InstallType.SAVED)))
+        indicators.detailsResult(saved, pkg, true)
+        indicators.updateRows(rows)
+        indicators.detailsResult(saved, other.currentPackageName, true)
+        indicators.recordQuickState(saved, true, null)
+        assertEquals(mapOf(other.currentPackageName to false), states.toMap())
+        val failure = RootMountResult.Failure(
+            RootMountPhase.MOUNTING, RootRecoveryState.PREVIOUS_MOUNT, "diag", "failed switch"
+        )
+        failure.reportMountRecovery { indicators.detailsResult(saved, pkg, it) }
+        indicators.recordQuickState(mount.copy(installType = InstallType.SAVED), false, null)
+        assertEquals(mapOf(pkg to true, other.currentPackageName to false), states.toMap())
+    }
+
+    @Test
+    fun `repair reports verified recovery without changing the failed operation`() {
+        val detail = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        val repair = detail.substringAfter("private fun repairRootMount(").substringBefore("} finally {")
+        assertTrue(repair.substringAfter("RootMountOperation.RECOVER").substringBefore("when (recovery)")
+            .contains("reportMountRecovery { recordMountState(it, packageName) }"))
+        assertTrue(repair.contains("restored?.result?.reportMountRecovery { recordMountState(it, packageName) }"))
+        assertTrue(repair.substringAfter("rootMountCoordinator.restoreCommittedPayload(")
+            .substringBefore("when (val result = restored").contains("prepareSavedMountRequest(packageName, app, stockVersionCode)"),
+            "Repair must offer the saved request to the coordinator before the installer fallback")
+        assertTrue(repair.contains("check(mountSavedPayloadLocked(packageName, app))"))
+        assertTrue(repair.contains("recordMountState(true, packageName)"))
+        val execute = detail.substringAfter("private suspend fun executeSavedMount(")
+            .substringBefore("fun remountSavedInstallation()")
+        assertTrue(execute.contains("rootMountCoordinator.execute(request, onPhase).reportMountRecovery"))
+        assertTrue(execute.contains("recordMountState(it, request.packageName)"))
+        val failure = RootMountResult.Failure(
+            RootMountPhase.MOUNTING, RootRecoveryState.STOCK, "diag", "mount failed"
+        )
+        for ((result, expected) in listOf(
+            failure to false,
+            failure.copy(recoveryState = RootRecoveryState.PREVIOUS_MOUNT) to true,
+            failure.copy(recoveryState = RootRecoveryState.NONE) to null,
+            RootMountResult.RecoveredToStock("tx", "diag") to false,
+            RootMountResult.RecoveredToPreviousMount("tx", "diag") to true,
+            RootMountResult.Success("cleanup") to null,
+            RootMountResult.Busy(null) to null,
+            RootMountResult.RequiresRepatch("changed") to null,
+            RootMountResult.RequiresDowngradeConfirmation("confirm") to null
+        )) {
+            val updates = mutableListOf<Boolean>()
+            val reported = result.reportMountRecovery { updates += it }
+            assertTrue(reported === result)
+            assertEquals(listOfNotNull(expected), updates.toList())
+            if (result is RootMountResult.Failure) {
+                val error = assertFailsWith<IllegalStateException> { reported.requireSuccess() }
+                assertTrue(error.message.orEmpty().contains("mount failed"))
+                assertTrue(error.message.orEmpty().contains("diag"))
+            }
+        }
+    }
+
+    @Test
+    fun `saved mount failures show the reason supplied by the root installer`() {
+        val failure = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+            .substringAfter("Failed to install saved app with root").substringBefore("} finally {")
+        assertTrue(failure.contains("R.string.install_app_fail"))
+        assertTrue(failure.contains("e.simpleMessage()"))
+    }
+
+    @Test
+    fun `saved Play Store attribution refreshes the indicator on failure`() {
+        val attribution = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+            .substringAfter("val sourceAttributionError = if (plan.installAsPlayStore) {")
+            .substringBefore("} else null")
+        assertTrue(attribution.contains("withSavedMountRefreshOnFailure("))
+        assertTrue(attribution.contains("rootInstaller.isAppMounted(packageInfo.packageName)"))
+        assertTrue(attribution.contains("recordMountState(it, packageInfo.packageName)"))
+        assertTrue(attribution.contains("reinstallMountedStockAsPlayStore("))
+    }
+
+    @Test
+    fun `failed stock restore refreshes only a known mount state and preserves the cause`() = runBlocking {
+        for (actual in listOf(false, true, null)) {
+            var mounted = true
+            var probes = 0
+            val failure = IllegalStateException("restore failed")
+            val thrown = assertFailsWith<IllegalStateException> {
+                withSavedMountRefreshOnFailure(
+                    probe = {
+                        probes++
+                        actual ?: error("unavailable")
+                    },
+                    update = { mounted = it }
+                ) { throw failure }
+            }
+            assertTrue(thrown === failure)
+            assertEquals(1, probes)
+            assertEquals(actual ?: true, mounted)
+        }
+    }
+
+    @Test
+    fun `cancelled attribution updates the indicator without replacing cancellation`() = runBlocking {
+        val cancelled = CancellationException("attribution cancelled")
+        var mounted = true
+        assertFailsWith<CancellationException> {
+            coroutineScope {
+                // Check identity before coroutine stack trace recovery can wrap the cancellation.
+                val thrown = assertFailsWith<CancellationException> {
+                    withSavedMountRefreshOnFailure(
+                        probe = {
+                            yield()
+                            false
+                        },
+                        update = { mounted = it }
+                    ) {
+                        cancel(cancelled)
+                        throw cancelled
+                    }
+                }
+                assertTrue(thrown === cancelled)
+            }
+        }
+        assertFalse(mounted)
+    }
+
+    @Test
+    fun `restored attribution warnings and success avoid another probe`() = runBlocking {
+        var probes = 0
+        for (warning in listOf(null, IllegalStateException("source not recorded"))) {
+            val result = withSavedMountRefreshOnFailure(
+                probe = {
+                    probes++
+                    true
+                },
+                update = { error("Unexpected update") }
+            ) { warning }
+            assertTrue(result === warning)
+        }
+        assertEquals(0, probes)
+    }
+
+    @Test
+    fun `only a committed mount publishes when cancellation loses the coordinator result`() = runBlocking {
+        for (phase in listOf(RootMountPhase.VERIFYING, RootMountPhase.COMPLETED)) {
+            var writes = 0
+            assertFailsWith<CancellationException> {
+                coroutineScope {
+                    savedMountActivated(
+                        execute = { progress ->
+                            progress(phase)
+                            cancel()
+                            yield()
+                            error("Cancelled coordinator returned normally")
+                        },
+                        probe = { error("A probe cannot identify the selected variant") },
+                        onCommittedCancellation = { yield(); writes++ }
+                    )
+                }
+            }
+            assertEquals(if (phase == RootMountPhase.COMPLETED) 1 else 0, writes)
+        }
+    }
+
+    @Test
+    fun `published mount finishes migration before propagating cancellation`() = runBlocking {
+        val events = mutableListOf<String>()
+        assertFailsWith<CancellationException> {
+            coroutineScope {
+                val owner = this
+                publishSavedMount {
+                    events += "copy"
+                    owner.cancel()
+                    yield()
+                    events += "row"
+                    yield()
+                    events += "migration"
+                }
+                events += "success"
+            }
+        }
+        assertEquals(listOf("copy", "row", "migration"), events)
+    }
+
+    @Test
+    fun `interrupted attribution publishes only a verified restoration`() = runBlocking {
+        for (restored in listOf(true, false, null)) {
+            var writes = 0
+            val failure = CancellationException("interrupted")
+            val caught = assertFailsWith<CancellationException> {
+                withSavedMountRefreshOnFailure(
+                    probe = { restored ?: error("Unavailable") },
+                    update = { assertEquals(restored, it) },
+                    onRestored = { yield(); writes++ }
+                ) { throw failure }
+            }
+            assertTrue(caught === failure || caught.cause === failure)
+            assertEquals(if (restored == true) 1 else 0, writes)
+        }
+    }
+
+    @Test
+    fun `a verified mount does not depend on a second indicator probe`() = runBlocking {
+        assertTrue(savedMountActivated(
+            execute = { progress ->
+                progress(RootMountPhase.VERIFYING)
+                progress(RootMountPhase.COMPLETED)
+                RootMountResult.Success("mounted")
+            },
+            probe = { error("The verified mount must survive an unavailable indicator") }
+        ))
+    }
+
+    @Test
+    fun `cleanup only saved mount success does not activate the indicator`() = runBlocking {
+        val cleanup = RootMountResult.Success("cleanup")
+        assertFalse(savedMountActivated(execute = { cleanup }, probe = { false }))
+        assertTrue(savedMountActivated(execute = { cleanup }, probe = { true }))
+        assertFailsWith<CancellationException> {
+            savedMountActivated(execute = { cleanup }, probe = { throw CancellationException() })
+        }
+        assertFailsWith<IllegalStateException> {
+            savedMountActivated(execute = { cleanup }, probe = { error("unknown status") })
+        }
+        assertFailsWith<IllegalStateException> {
+            savedMountActivated(execute = { RootMountResult.Busy(null) }, probe = { true })
+        }
+        Unit
+    }
+
+    @Test
+    fun `saved installs retain unavailable bundles in the payload but not in applied patch rows`() {
+        val detail = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        val persist = detail.substringAfter("private suspend fun persistInstallMetadata(", "")
+            .substringBefore("private suspend fun prepareReplacedInstalledVariant(")
+        assertTrue(persist.substringBefore("val keepSavedHistory").contains("patchSelection = selection,"))
+        assertTrue(persist.contains("val availableIds = patchBundleRepository.sources.first().map { it.uid }.toSet()"))
+        assertTrue(persist.contains("val persistableSelection = selection.filterKeys { it in availableIds }"))
+        val write = persist.substringAfter("val persistReplacement:", "").substringBefore("if (sourceInstallType")
+        assertTrue(write.contains("patchSelection = persistableSelection,"))
+        assertTrue(write.contains("selectionPayload = selectionPayload,"))
+    }
+
+    @Test
+    fun `a retained uninstall uses the saved payload without the old custom installer`() {
+        val uninstall = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+            .substringAfter("private suspend fun handleUninstallSuccess(", "")
+            .substringBefore("private suspend fun executeSavedMount(")
+        val update = uninstall.substringAfter("val updatedApp = withContext", "")
+            .substringAfter("installedAppRepository.addOrUpdate(", "").substringAfter("currentApp.copy(", "")
+            .substringBefore("installedApp = updatedApp")
+        assertTrue(update.contains("installType = InstallType.SAVED"))
+        assertTrue(update.contains("selectionPayload = payload"))
+        assertTrue(update.contains("customInstallerPackageName = null"))
+    }
+
+    @Test
+    fun `manual saved APK and history use the cancellation safe publication boundary`() {
+        val manual = source("ui/viewmodel/PatcherViewModel.kt")
+            .substringAfter("private suspend fun persistPatchedAppLocked(", "")
+            .substringAfter("installedAppRepository.patchedAppFilesMutex.withLock {", "")
+            .substringBefore("pendingHistoricalEntry?.discard()")
+        val prepare = manual.indexOf("PendingPatchedAppReplacement.prepare(")
+        val publish = manual.indexOf("PendingPatchedAppReplacement.commitPrepared(savedCopyReplacement) {")
+        assertTrue(prepare >= 0 && publish > prepare, "manual writer bypasses cancellation protection")
+        val body = manual.substring(publish).substringBefore("\n                }")
+        assertTrue(body.contains("pendingHistoricalEntry.commitWith("))
+        assertTrue(body.contains("persistReplacement()"))
+        assertFalse(manual.contains("savedCopyReplacement?.rollback("))
+    }
+
+    @Test
+    fun `migration cleans only the unreferenced source after the replacement commits`() {
+        val detail = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        val persist = detail.substringAfter("private suspend fun persistInstallMetadata(", "")
+            .substringBefore("private suspend fun prepareReplacedInstalledVariant(")
+        val commit = persist.indexOf("PendingPatchedAppReplacement.persistSavedInstall(")
+        val retain = persist.indexOf("sourceEntryKey != preservedSavedEntryKey")
+        val migrate = persist.indexOf("installedAppRepository.migrateAutoPatchTarget(")
+        assertTrue(commit >= 0 && retain > commit && migrate > retain)
+        assertTrue(persist.indexOf("installedAppRepository.deleteMigratedSavedEntry(app)") > migrate)
+        val repository = source("domain/repository/InstalledAppRepository.kt")
+        val cleanup = repository.substringAfter("internal suspend fun deleteMigratedSavedEntry(", "")
+            .substringBefore("fun getAll()")
+        val remove = cleanup.indexOf("delete(app)")
+        val lock = cleanup.indexOf("patchedAppFilesMutex.withLock")
+        val snapshot = cleanup.indexOf("getAll().first().any")
+        assertTrue(remove >= 0 && lock > remove && snapshot > lock)
+        assertTrue(cleanup.indexOf("if (!retained && source.isFile) source.delete()") > snapshot)
+        val restore = repository.substringAfter("internal suspend fun restoreArchivedApp(", "")
+            .substringBefore("suspend fun rememberVersionCode(")
+        val packageLock = restore.indexOf("withSavedAppMutation(record.currentPackageName)")
+        val fileLock = restore.indexOf("patchedAppFilesMutex.withLock")
+        assertTrue(packageLock >= 0 && fileLock > packageLock && restore.indexOf("dao.get(key)") > fileLock)
+    }
+
+    @Test
+    fun `direct mounting persists only the selected saved payload after activation`() {
+        val detail = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        val payload = detail.substringAfter("private suspend fun mountSavedPayload(")
+            .substringBefore("private suspend fun prepareSavedMountRequest(")
+        val activated = payload.indexOf("val mounted = executeSavedMount(request)")
+        val observed = payload.indexOf("recordMountState(mounted, request.packageName)")
+        val guard = payload.indexOf("if (mounted && app.installType == InstallType.SAVED)")
+        val persist = payload.indexOf(
+            "persistInstallMetadata(InstallType.MOUNT, request.expectedVersionName, request.packageName)"
+        )
+        assertTrue(activated >= 0 && observed > activated && guard > observed && persist > guard)
+        val prepare = detail.substringAfter("private suspend fun prepareSavedMountRequest(")
+            .substringBefore("filesystem.findPatchedAppFile(packageName)")
+        assertTrue(prepare.contains("check(app?.installType != InstallType.SAVED || saved != null)"))
+    }
+
+    @Test
+    fun `saved mount callers check activation before reporting success`() {
+        val saved = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        val remount = saved.substringAfter("fun remountSavedInstallation()")
+            .substringBefore("private suspend fun mountSavedPayload(")
+        assertFalse(remount.substringBefore("try {").contains("isMounted = false"))
+        val payload = saved.substringAfter("private suspend fun mountSavedPayload(")
+            .substringBefore("private suspend fun stockApksForRootSwitch(")
+        assertFalse(payload.contains("rootMountCoordinator.execute("))
+        assertTrue(payload.contains("executeSavedMount("))
+        val install = saved.substringAfter("is InstallerManager.InstallPlan.Mount -> {")
+            .substringBefore("is InstallerManager.InstallPlan.RootPlayStore -> {")
+        val activation = install.indexOf("executeSavedMount(prepared)")
+        val verified = install.indexOf("check(mounted)")
+        val persisted = install.indexOf("val persisted = tryPersistInstallMetadata(")
+        assertTrue(activation >= 0 && activation < verified && verified < persisted)
+        assertTrue(install.substringAfter("if (!persisted) return@withSavedAppMutation", "").contains("markInstallSuccess("))
+        for (path in listOf(install, payload)) {
+            val lock = path.indexOf("withSavedAppMutation(app.currentPackageName,")
+            val check = path.indexOf("isCurrentSavedEntry(app)")
+            assertTrue(lock >= 0 && lock < check && check < path.indexOf("executeSavedMount("))
+        }
+        val repair = saved.substringAfter("val restored = CacheCleanupGuard.withCacheInUse")
+            .substringBefore("} finally {")
+        assertTrue(repair.contains("mountSavedPayloadLocked(packageName, app)"))
+        val confirmation = repair.substringAfter("rootRestoreDowngradeTarget = requireNotNull(restored.downgradeTarget)", "")
+        assertTrue(confirmation.substringBefore("null ->").contains("return@withSavedAppMutation false"))
+        assertTrue(confirmation.contains("if (!repaired) return@launch"))
+        for (path in listOf(remount, saved.substringAfter("fun mountOrUnmount()").substringBefore("fun uninstall()"))) {
+            val beforeToast = path.substringBefore("context.toast(context.getString(R.string.mounted))")
+            assertTrue(beforeToast.contains("mountSavedPayload(pkgName, app)"))
+            assertTrue(beforeToast.contains("if (!mounted)"))
+            assertTrue(path.contains("throw cancelled"))
+        }
     }
 
     @Test
@@ -472,10 +1286,10 @@ class MountInstallerRoutingContractTest {
         val appInfoScreen = source("ui/screen/InstalledAppInfoScreen.kt")
         val dashboard = source("ui/screen/DashboardScreen.kt")
         val patcherSignerCheck = patcher
-            .substringAfter("private fun installedSignerMatchesStockSource(")
+            .substringAfter("private suspend fun installedSignerMatchesStockSource(")
             .substringBefore("private suspend fun canSelectRootMountForPatchedOutput(")
         val batchSignerCheck = batchCoordinator
-            .substringAfter("private fun installedSignerMatchesStockSource(")
+            .substringAfter("private suspend fun installedSignerMatchesStockSource(")
             .substringBefore("private suspend fun patchSelectionSupportsRootMountModeOverride(")
         val selectedInstall = patcher
             .substringAfter("fun installWithSelectedToken(")
@@ -516,7 +1330,7 @@ class MountInstallerRoutingContractTest {
         assertTrue(patcher.contains("fs.isManagedPatchedAppFile(candidate)"))
         assertTrue(patcher.contains("info.sharedUserId == null"))
         assertTrue(patcher.contains("packageInfoIsCompleteSingleApk(info)"))
-        assertTrue(patcher.contains("private fun installedSignerMatchesStockSource("))
+        assertTrue(patcher.contains("private suspend fun installedSignerMatchesStockSource("))
         assertTrue(patcher.contains("pm.getSignature(installedInfo.packageName).toByteArray()"))
         assertTrue(patcher.contains("val stockSource = stockCandidates.firstOrNull"))
         assertTrue(patcher.contains("installedSignerMatchesStockSource(installedInfo, it)"))
@@ -597,7 +1411,7 @@ class MountInstallerRoutingContractTest {
         assertTrue(batchCoordinator.contains("fs.isManagedPatchedAppFile(candidate)"))
         assertTrue(batchCoordinator.contains("info.sharedUserId == null"))
         assertTrue(batchCoordinator.contains("packageInfoIsCompleteSingleApk(info)"))
-        assertTrue(batchCoordinator.contains("private fun installedSignerMatchesStockSource("))
+        assertTrue(batchCoordinator.contains("private suspend fun installedSignerMatchesStockSource("))
         assertTrue(batchCoordinator.contains("pm.getSignature(installedInfo.packageName).toByteArray()"))
         assertTrue(batchCoordinator.contains("val stockSource = stockCandidates.firstOrNull"))
         assertTrue(batchCoordinator.contains("installedSignerMatchesStockSource(installedInfo, it)"))
@@ -654,6 +1468,13 @@ class MountInstallerRoutingContractTest {
         assertTrue(list.contains("if (clearSavedData(installedApp, deleteRecord = true))"))
         assertTrue(list.contains("toDelete.forEach { app ->"))
         assertTrue(list.contains("if (deleteAppEntry(app))"))
+        assertTrue(list.contains("withSavedAppMutation(app.currentPackageName) { deleteAppEntryLocked(app) }"))
+        assertTrue(detail.contains("withSavedAppMutation(app.currentPackageName) { clearSavedDataLocked(app, deleteRecord) }"))
+        val patcher = source("ui/viewmodel/PatcherViewModel.kt").substringAfter("private suspend fun performRootMount(")
+            .substringBefore("fun confirmRootDowngrade()")
+        val lock = patcher.indexOf("withSavedAppMutation(packageInfo.packageName)")
+        val activate = patcher.indexOf("rootMountCoordinator.execute(")
+        assertTrue(lock >= 0 && lock < activate && activate < patcher.indexOf("persistPatchedAppLocked("))
         val detailDelete = detail.substringAfter("private suspend fun clearSavedData(")
             .substringBefore("private suspend fun removeRootMountModule(")
         assertTrue(
@@ -665,6 +1486,18 @@ class MountInstallerRoutingContractTest {
         assertTrue(screen.contains("delete_root_mount_saved_app_description"))
         assertTrue(screen.contains("if (viewModel.isDeletingSavedRootApp)"))
         assertTrue(screen.contains("delete_root_mount_saved_app_progress"))
+    }
+
+    @Test
+    fun `bulk delete warns about root modules before confirming the displayed selection`() {
+        val dialog = source("ui/screen/DashboardScreen.kt")
+            .substringAfter("if (showDeleteSavedAppsDialog)")
+            .substringBefore("if (showDeleteConfirmationDialog)")
+        assertTrue(dialog.contains("selection.rootMountCount"), "Check the actual delete selection")
+        assertTrue(dialog.contains("if (rootMountCount > 0)"))
+        assertTrue(dialog.contains("R.plurals.selected_root_mount_delete_warning"))
+        assertTrue(dialog.contains("R.plurals.selected_apps_delete_dialog_description_quantity"))
+        assertTrue(dialog.substringAfter("onConfirm =").contains("deleteSelectedApps(selection)"))
     }
 
     private fun source(relativePath: String): String = sequenceOf(

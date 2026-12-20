@@ -101,6 +101,7 @@ import app.universal.patch.manager.domain.repository.resolveWorkerOptions
 import app.universal.patch.manager.domain.repository.PatchSelectionRepository
 import app.universal.patch.manager.domain.repository.InstalledAppRepository
 import app.universal.patch.manager.domain.repository.PendingHistoricalSavedEntry
+import app.universal.patch.manager.domain.repository.withSavedAppMutation
 import app.universal.patch.manager.domain.worker.UniqueWorkAlreadyRunningException
 import app.universal.patch.manager.domain.worker.WorkerRepository
 import app.universal.patch.manager.patcher.ProgressEvent
@@ -138,6 +139,7 @@ import app.universal.patch.manager.patcher.parsePatcherSessionInfo
 import app.universal.patch.manager.patcher.updatedFromLog
 import app.universal.patch.manager.ui.model.navigation.Patcher
 import app.universal.patch.manager.service.PatchingTaskMonitorService
+import app.universal.patch.manager.service.RootMountTaskService
 import app.universal.patch.manager.BuildConfig
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.PLAY_STORE_INSTALLER_PACKAGE
@@ -226,7 +228,53 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import androidx.core.content.pm.PackageInfoCompat
 
-private class PendingPatchedAppReplacement private constructor(
+internal suspend fun executePatchedMount(
+    execute: suspend ((RootMountPhase) -> Unit) -> RootMountResult,
+    onCommittedCancellation: suspend () -> Unit
+): RootMountResult {
+    // The IO dispatcher can drop a committed result on the way back to a cancelled caller.
+    var completed = false
+    val result = try {
+        execute { completed = it == RootMountPhase.COMPLETED }.also {
+            currentCoroutineContext().ensureActive()
+        }
+    } catch (cancelled: CancellationException) {
+        if (completed) publishSavedMount(cancelled, onCommittedCancellation)
+        throw cancelled
+    }
+    // Cleanup alone can succeed without activating the requested patched build.
+    check(result !is RootMountResult.Success || completed) { "The requested root mount was not activated" }
+    return result
+}
+
+internal suspend fun attributePatchedMount(
+    probe: suspend () -> Boolean,
+    onRestored: suspend () -> Unit,
+    reinstall: suspend () -> Exception?
+): Exception? {
+    val warning = withSavedMountRefreshOnFailure(probe, update = {}, onRestored = onRestored) {
+        try {
+            reinstall()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            // Handle a late error as an attribution warning only if the mount is still active.
+            failure
+        }
+    }
+    // A missing suspension or a superseded restoration can leave stock visible without throwing.
+    try {
+        if (!withContext(NonCancellable) { probe() }) {
+            throw warning ?: IllegalStateException("The patched mount was not restored")
+        }
+    } catch (failure: Exception) {
+        currentCoroutineContext().ensureActive()
+        throw failure
+    }
+    return warning
+}
+
+internal class PendingPatchedAppReplacement private constructor(
     private val target: File,
     private val staging: File,
     private val backup: File,
@@ -268,6 +316,27 @@ private class PendingPatchedAppReplacement private constructor(
     }
 
     companion object {
+        suspend fun persistSavedInstall(source: File, target: File, persist: suspend () -> Unit) {
+            currentCoroutineContext().ensureActive()
+            check(source.isFile) { "The saved APK is unavailable" }
+            val replacement = if (source == target) null else prepare(source, target)
+            commitPrepared(replacement, persist)
+        }
+
+        suspend fun commitPrepared(replacement: PendingPatchedAppReplacement?, persist: suspend () -> Unit) {
+            try {
+                currentCoroutineContext().ensureActive()
+                // Room can commit before reference pruning suspends. Finish both writes before
+                // observing cancellation so a committed row never points to the restored APK.
+                withContext(NonCancellable) { persist() }
+            } catch (error: Throwable) {
+                replacement?.rollback(error)
+                throw error
+            }
+            replacement?.commit()
+            currentCoroutineContext().ensureActive()
+        }
+
         fun prepare(source: File, target: File): PendingPatchedAppReplacement {
             check(source.isFile) { "The patched APK is unavailable" }
             val directory = requireNotNull(target.parentFile)
@@ -617,7 +686,7 @@ class PatcherViewModel(
         return hasVerifiedSource to null
     }
 
-    private fun installedSignerMatchesStockSource(
+    private suspend fun installedSignerMatchesStockSource(
         installedInfo: PackageInfo?,
         stockSource: File
     ): Boolean {
@@ -626,7 +695,7 @@ class PatcherViewModel(
         return installedSignerMatchesStockSource(installedInfo, stockArchive)
     }
 
-    private fun installedSignerMatchesStockSource(
+    private suspend fun installedSignerMatchesStockSource(
         installedInfo: PackageInfo?,
         stockArchive: PackageInfo
     ): Boolean {
@@ -636,7 +705,10 @@ class PatcherViewModel(
         val installedSigner = runCatching {
             pm.getSignature(installedInfo.packageName).toByteArray()
         }.getOrNull() ?: return false
-        return installedSigner.contentEquals(stockSigner)
+        return installedSigner.contentEquals(stockSigner) ||
+            (rootInstaller.peekRootAccess() == true && rootMountCoordinator.matchesCommittedStockSigner(
+                installedInfo.packageName, android.os.Process.myUid() / 100_000, stockSigner
+            ))
     }
 
     private fun installedPackageMatchesSourceVersion(
@@ -2395,6 +2467,11 @@ class PatcherViewModel(
     val patcherSucceeded: LiveData<Boolean?> get() = _patcherSucceeded
     private val _isPatchingActive = MediatorLiveData<Boolean>().apply { value = patcherWorkerId?.uuid != null }
     val isPatchingActive: LiveData<Boolean> get() = _isPatchingActive
+    // Keep the worker source active only for an opted-in profile mount. Both this
+    // observer and the screen use the same once-only gate, including after injection.
+    private val autoMountObserver = Observer<Boolean?> { success ->
+        if (success == true && !leavingScreen) maybeAutoInstall()
+    }
     private var currentWorkSource: LiveData<WorkInfo?>? = null
     private val handledFailureIds = mutableSetOf<UUID>()
     private var replayWorkerProgressSnapshots = false
@@ -2818,6 +2895,15 @@ class PatcherViewModel(
         installType: InstallType,
         forceSave: Boolean = false,
         customInstallerPackageName: String? = null
+    ): Boolean = withSavedAppMutation(currentPackageName ?: packageName) {
+        persistPatchedAppLocked(currentPackageName, installType, forceSave, customInstallerPackageName)
+    }
+
+    private suspend fun persistPatchedAppLocked(
+        currentPackageName: String?,
+        installType: InstallType,
+        forceSave: Boolean = false,
+        customInstallerPackageName: String? = null
     ): Boolean = persistPatchedAppMutex.withLock {
         val savedAppsEnabled = prefs.enableSavedApps.get()
         val disableSavedAppOverwrite =
@@ -2997,27 +3083,7 @@ class PatcherViewModel(
                 finalPackageName
             }
             val savedCopy = fs.getPatchedAppFile(savedCopyPackageName, finalVersion)
-            var savedCopyReplacement: PendingPatchedAppReplacement? = null
-            val savedCopyWritten = if (effectiveShouldSaveForLater) {
-                try {
-                    savedCopyReplacement = PendingPatchedAppReplacement.prepare(
-                        source = outputFile,
-                        target = savedCopy
-                    )
-                    true
-                } catch (error: Exception) {
-                    pendingHistoricalEntry?.discard()
-                    Log.e(
-                        TAG,
-                        "Failed to prepare saved APK copy for $savedCopyPackageName",
-                        error
-                    )
-                    return@withContext false
-                }
-            } else {
-                false
-            }
-
+            val savedCopyWritten = effectiveShouldSaveForLater
             val persistReplacement: suspend () -> Unit = {
                 when {
                     persistedInstallType != InstallType.SAVED ->
@@ -3074,19 +3140,38 @@ class PatcherViewModel(
                 }
             }
             try {
-                if (pendingHistoricalEntry != null) {
-                    pendingHistoricalEntry.commitWith(
-                        persistedPackageName,
-                        persistReplacement
-                    )
-                } else {
-                    persistReplacement()
+                installedAppRepository.patchedAppFilesMutex.withLock {
+                    var savedCopyReplacement: PendingPatchedAppReplacement? = null
+                    if (savedCopyWritten) {
+                        try {
+                            savedCopyReplacement = PendingPatchedAppReplacement.prepare(
+                                source = outputFile,
+                                target = savedCopy
+                            )
+                        } catch (error: Exception) {
+                            Log.e(
+                                TAG,
+                                "Failed to prepare saved APK copy for $savedCopyPackageName",
+                                error
+                            )
+                            return@withContext false
+                        }
+                    }
+
+                    PendingPatchedAppReplacement.commitPrepared(savedCopyReplacement) {
+                        if (pendingHistoricalEntry != null) {
+                            pendingHistoricalEntry.commitWith(
+                                persistedPackageName,
+                                persistReplacement
+                            )
+                        } else {
+                            persistReplacement()
+                        }
+                    }
                 }
-            } catch (error: Throwable) {
-                savedCopyReplacement?.rollback(error)
-                throw error
+            } finally {
+                pendingHistoricalEntry?.discard()
             }
-            savedCopyReplacement?.commit()
             if (pendingHistoricalEntry == null) {
                 installedAppRepository.pruneRepatchInputs()
             }
@@ -3319,6 +3404,7 @@ class PatcherViewModel(
 
     @OptIn(DelicateCoroutinesApi::class)
     override fun onCleared() {
+        _patcherSucceeded.removeObserver(autoMountObserver)
         super.onCleared()
         app.unregisterReceiver(packageChangeReceiver)
         dismissSignatureMismatchPrompt()
@@ -4116,7 +4202,7 @@ class PatcherViewModel(
         packageInfo: PackageInfo,
         downgradeFallbackConfirmed: Boolean,
         installAsPlayStore: Boolean
-    ) {
+    ): Unit = withSavedAppMutation(packageInfo.packageName) {
         check(packageInfo.packageName == packageName) {
             app.getString(R.string.root_mount_renamed_package_not_supported)
         }
@@ -4195,10 +4281,9 @@ class PatcherViewModel(
                         val installedStock = installedBaseInfo?.applicationInfo?.sourceDir
                             ?.let(::File)
                             ?.takeIf(File::isFile)
-                            ?: throw IllegalStateException(
-                                app.getString(R.string.install_app_fail_missing_stock)
-                            )
-                        listOf(installedStock)
+                        // If only root sees the base, the coordinator must prove the
+                        // committed stock identity after clearing the previous bind.
+                        listOfNotNull(installedStock)
                     }
                 }
                 (installedBaseInfo != null) to RootMountRequest(
@@ -4223,26 +4308,37 @@ class PatcherViewModel(
             throw failure
         }
         basePackageInstalled = installed
-        val result = try {
-            rootMountCoordinator.execute(
-                request
-            ) { phase -> rootMountPhase = phase }
-        } finally {
-            rootMountPhase = null
-            withContext(NonCancellable + Dispatchers.IO) { stockWorkspace?.deleteRecursively() }
-        }
+        val result = executePatchedMount(
+            execute = { observe ->
+                try {
+                    rootMountCoordinator.execute(request) { phase ->
+                        observe(phase)
+                        rootMountPhase = phase
+                    }
+                } finally {
+                    rootMountPhase = null
+                    withContext(NonCancellable + Dispatchers.IO) { stockWorkspace?.deleteRecursively() }
+                }
+            },
+            onCommittedCancellation = { persistMountedAppLocked(packageInfo.packageName) }
+        )
         when (result) {
             is RootMountResult.Success -> {
                 rootDowngradeConfirmationPending = false
                 rootDowngradePlayStoreSourcePending = false
                 val sourceAttributionError = if (installAsPlayStore) {
-                    reinstallMountedStockAsPlayStore(
-                        context = app,
-                        rootInstaller = rootInstaller,
-                        rootMountCoordinator = rootMountCoordinator,
-                        packageName = packageInfo.packageName,
-                        userId = android.os.Process.myUid() / 100_000
-                    )
+                    attributePatchedMount(
+                        probe = { rootInstaller.isAppMounted(packageInfo.packageName) },
+                        onRestored = { persistMountedAppLocked(packageInfo.packageName) }
+                    ) {
+                        reinstallMountedStockAsPlayStore(
+                            context = app,
+                            rootInstaller = rootInstaller,
+                            rootMountCoordinator = rootMountCoordinator,
+                            packageName = packageInfo.packageName,
+                            userId = android.os.Process.myUid() / 100_000
+                        )
+                    }
                 } else null
                 val displayInstallType = if (
                     installAsPlayStore && sourceAttributionError == null
@@ -4254,13 +4350,13 @@ class PatcherViewModel(
                 val persistedInstallerPackageName = PLAY_STORE_INSTALLER_PACKAGE.takeIf {
                     installAsPlayStore && sourceAttributionError == null
                 }
-                val persisted = persistPatchedApp(
-                    packageInfo.packageName,
-                    InstallType.MOUNT,
-                    customInstallerPackageName = persistedInstallerPackageName
-                )
-                if (!persisted) {
-                    Log.w(TAG, "Failed to persist mounted patched app metadata")
+                try {
+                    publishSavedMount {
+                        persistMountedAppLocked(packageInfo.packageName, persistedInstallerPackageName)
+                    }
+                } catch (failure: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    throw failure
                 }
                 installedPackageName = packageInfo.packageName
                 markInstallSuccess(packageInfo.packageName)
@@ -4318,11 +4414,18 @@ class PatcherViewModel(
         }
     }
 
+    private suspend fun persistMountedAppLocked(packageName: String, installer: String? = null) {
+        if (!persistPatchedAppLocked(packageName, InstallType.MOUNT, customInstallerPackageName = installer)) {
+            Log.w(TAG, "Failed to persist mounted patched app metadata")
+        }
+    }
+
     fun confirmRootDowngrade() {
         val installAsPlayStore = rootDowngradePlayStoreSourcePending
         rootDowngradeConfirmationPending = false
         rootDowngradePlayStoreSourcePending = false
         viewModelScope.launch {
+            RootMountTaskService.protect(app, coroutineContext)
             performInstall(
                 InstallType.MOUNT,
                 downgradeFallbackConfirmed = true,
@@ -5106,6 +5209,7 @@ class PatcherViewModel(
             return
         }
         viewModelScope.launch {
+            RootMountTaskService.protect(app, coroutineContext)
             supportsRootMountModeOverride = prepareInstallPlan {
                 withContext(Dispatchers.IO) {
                     try {
@@ -5152,6 +5256,7 @@ class PatcherViewModel(
             return
         }
         viewModelScope.launch {
+            if (requestedMount) RootMountTaskService.protect(app, coroutineContext)
             runCatching {
                 val (expectedPackage, plan, signatureMismatch) = prepareInstallPlan {
                     val expectedPackage = withContext(Dispatchers.IO) {
@@ -5855,6 +5960,9 @@ class PatcherViewModel(
             _isPatchingActive.removeSource(it)
         }
         currentWorkSource = source
+        if (usingMountInstall && input.autoInstall && hasProfileInstallerPreference && !autoInstallTriggered) {
+            _patcherSucceeded.observeForever(autoMountObserver)
+        }
         _patcherSucceeded.addSource(source) { workInfo ->
             when (workInfo?.state) {
                 WorkInfo.State.RUNNING,
@@ -6278,10 +6386,7 @@ class PatcherViewModel(
     }
 
     private suspend fun pruneUnreferencedPatchedAppFiles() {
-        val retainedFiles = installedAppRepository.getAll().first().map { installedApp ->
-            fs.getPatchedAppFile(installedApp.currentPackageName, installedApp.version)
-        }
-        val removed = fs.prunePatchedAppFiles(retainedFiles)
+        val removed = installedAppRepository.pruneUnreferencedPatchedAppFiles()
         if (removed > 0) {
             Log.d(TAG, "Removed $removed stale saved patched APK file(s)")
         }

@@ -3,6 +3,13 @@ package app.universal.patch.manager.domain.installer.root
 import kotlinx.serialization.Serializable
 import java.io.File
 
+data class SavedDowngradeApproval(
+    val installed: RootPackageState,
+    val patchedHash: String,
+    val stockHash: String,
+    val splitHashes: List<String>
+)
+
 data class RootMountRequest(
     val packageName: String,
     val userId: Int = 0,
@@ -15,7 +22,8 @@ data class RootMountRequest(
     val label: String = packageName,
     val downgradeFallbackConfirmed: Boolean = false,
     val removeModuleAfterUnmount: Boolean = false,
-    val downgradeFallbackStock: RootPackageState? = null
+    val downgradeFallbackStock: RootPackageState? = null,
+    val savedDowngrade: SavedDowngradeApproval? = null
 ) {
     init {
         require(PACKAGE_NAME.matches(packageName)) { "Invalid package name" }
@@ -90,7 +98,10 @@ sealed interface RootMountResult {
         val diagnosticId: String,
         val reason: String? = null
     ) : RootMountResult
-    data class RequiresDowngradeConfirmation(val reason: String) : RootMountResult
+    data class RequiresDowngradeConfirmation(
+        val reason: String,
+        val approval: SavedDowngradeApproval? = null
+    ) : RootMountResult
     data class RequiresRepatch(val reason: String, val diagnosticId: String? = null) : RootMountResult
     data class Busy(
         val phase: RootMountPhase?,
@@ -187,7 +198,9 @@ data class RootCommittedState(
     val active: Boolean = true,
     val status: String = "MOUNTED",
     val committedAtEpochMs: Long,
-    val stockSplits: Map<String, String> = emptyMap()
+    val preferNoMount: Boolean = true,
+    val stockSplits: Map<String, String> = emptyMap(),
+    val pendingStopBootId: String? = null
 )
 
 data class RootCommandResult(
@@ -251,6 +264,7 @@ interface PackageStateReader {
     suspend fun read(packageName: String, userId: Int): RootPackageState
     suspend fun installedUserIds(packageName: String): Set<Int>
     fun inspect(file: File): RootArtifactState
+    suspend fun inspectCommittedPatch(state: RootCommittedState): RootArtifactState = inspect(File(state.patchedPath))
     suspend fun waitForStable(expected: RootPackageState, consecutiveReads: Int = 3): RootPackageState
     suspend fun runningPids(packageName: String): List<Int>
     suspend fun waitUntilStopped(packageName: String, timeoutMs: Long = 10_000): Boolean

@@ -1,5 +1,31 @@
 package app.universal.patch.manager.domain.installer.root
 
+// A userspace restart can make PackageManager rescan the bound APK. Its signer
+// describes the patch, not a stock update. Resolve only this mount's identity;
+// never change the signer used for package replacement or trust a path alone.
+internal suspend fun PackageStateReader.resolveMountSigner(
+    current: RootPackageState,
+    committed: RootCommittedState?,
+    mounted: Boolean = false
+): RootPackageState {
+    if (committed == null || current.signerSha256 == committed.signerSha256 ||
+        current.signerSha256.isNullOrBlank() || committed.signerSha256.isNullOrBlank() ||
+        !current.installed || current.sharedUserId != null || current.packageName != committed.packageName ||
+        current.userId != committed.userId || current.basePath != committed.stockPath ||
+        current.versionName != committed.versionName || current.versionCode != committed.versionCode ||
+        current.enabled != committed.enabled || current.topology != committed.topology ||
+        !current.matchesSplits(committed.stockSplits) || committed.stockSha256 == committed.patchedSha256 ||
+        current.baseSha256 != (if (mounted) committed.patchedSha256 else committed.stockSha256) ||
+        committed.patchedPath != RootPaths.moduleApk(committed.packageName)
+    ) return current
+
+    val patch = inspectRootState { inspectCommittedPatch(committed) }
+    if (patch.sha256 != committed.patchedSha256 || patch.packageName != committed.packageName ||
+        patch.splitName != null || patch.signerSha256 != current.signerSha256
+    ) return current
+    return current.copy(signerSha256 = committed.signerSha256)
+}
+
 object RootMountPolicy {
     enum class StockTransition { NONE, INSTALL, UPGRADE, DOWNGRADE }
     enum class ReconcileDecision { REMOUNT, REPATCH_REQUIRED, REPAIR_REQUIRED, INACTIVE }
