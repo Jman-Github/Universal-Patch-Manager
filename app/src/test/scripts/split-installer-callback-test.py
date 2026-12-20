@@ -9,7 +9,7 @@ exec(fixture.read_text().split('(ROOT / "build").mkdir')[0], ns)
 manager = ns["ROOT"] / "app/src/main/java/app/universal/patch/manager"
 split = (manager / "ui/viewmodel/SplitApkInstallerViewModel.kt").read_text(encoding="utf-8")
 session = (manager / "domain/installer/SessionInstaller.kt").read_text(encoding="utf-8")
-callback = split.split("            confirmation.start { success ->", 1)[1].split("\n            }", 1)[0]
+callback = split.split("confirmation.start { success ->", 1)[1].split("// IntentSenderCompat", 1)[0].rstrip().removesuffix("}")
 outcome = split[split.index("internal data class InstallOutcome("):split.index("internal fun Intent.readConfirmationIntent()")]
 completion = session[session.index("internal fun <T> CompletableDeferred<T>.completeFromSessionFinished"):session.index("internal fun CompletableDeferred<InstallResult>.completeFromInstallStatus")]
 prompts = (manager / "domain/installer/PendingInstallConfirmations.kt").read_text(encoding="utf-8")
@@ -23,13 +23,59 @@ main = """
 import java.io.IOException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-object PackageInstaller { const val STATUS_SUCCESS = 0; const val STATUS_FAILURE = 1; const val STATUS_FAILURE_ABORTED = 3 }
+object PackageInstaller {
+    const val STATUS_SUCCESS = 0; const val STATUS_FAILURE = 1; const val STATUS_FAILURE_ABORTED = 3
+    abstract class SessionCallback {
+        abstract fun onFinished(id: Int, success: Boolean)
+        abstract fun onProgressChanged(id: Int, progress: Float)
+        abstract fun onActiveChanged(id: Int, active: Boolean)
+        abstract fun onCreated(id: Int)
+        abstract fun onBadgingChanged(id: Int)
+    }
+    lateinit var callback: SessionCallback
+    var unregisters = 0
+    fun registerSessionCallback(value: SessionCallback, handler: Handler) { callback = value }
+    fun unregisterSessionCallback(value: SessionCallback) { check(value === callback); unregisters++ }
+}
+class Application { val packageManager get() = this; val packageInstaller = PackageInstaller }
+object Looper { fun getMainLooper() = this }
+class Handler(looper: Looper) { fun postDelayed(action: () -> Unit, millis: Long) = action() }
 object R { object string { const val split_installer_failed = 1 } }
 object app { fun getString(id: Int) = "Generic install failure" }
 fun appendLog(message: String) {}
-""" + completion + outcome + registry + monitor + """
+""" + completion + outcome + registry + prompts[prompts.index("internal fun watchInstallConfirmation"):prompts.index("internal fun Intent.launchInstallConfirmation")] + monitor + """
 fun main() = runBlocking {
     val sessionId = 42
+    val failures = mutableListOf<String>()
+    for (signal in listOf("active", "progress")) {
+        val pending = PendingInstallConfirmations()
+        var opened = 0
+        var cancelled = false
+        var completed = false
+        val watcher = watchInstallConfirmation(Application(), pending, sessionId, "app") {}
+        watcher.start { completed = it }
+        val callback = PackageInstaller.callback
+        callback.onActiveChanged(sessionId, true)
+        callback.onProgressChanged(sessionId, .8f)
+        watcher.show({ opened++ }, { cancelled = true }, { throw it })
+        callback.onActiveChanged(sessionId, false)
+        callback.onProgressChanged(sessionId, .8f)
+        callback.onActiveChanged(99, true)
+        callback.onProgressChanged(99, .95f)
+        val lost = pending.pending.value.getValue(sessionId)
+        pending.reopen(lost)
+        check(opened == 2 && !cancelled)
+        if (signal == "active") callback.onActiveChanged(sessionId, true)
+        else callback.onProgressChanged(sessionId, .9f)
+        if (pending.pending.value.isNotEmpty()) failures += signal
+        else {
+            pending.cancel(lost); pending.reopen(lost)
+            check(!cancelled && opened == 2 && !completed)
+        }
+        callback.onFinished(sessionId, true)
+        check(completed)
+    }
+    check(failures.isEmpty()) { "Recovery remained available during installation: $failures" }
     val registry = PendingInstallConfirmations()
     lateinit var finish: (Boolean) -> Unit
     lateinit var grace: () -> Unit

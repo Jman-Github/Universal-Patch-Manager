@@ -360,61 +360,62 @@ class SplitApkInstallerViewModel(
         }
         appendLog("Created Package Installer session $sessionId")
         var completed = false
-        val session = packageInstaller.openSession(sessionId)
         try {
-            for ((index, file) in apkFiles.withIndex()) {
-                coroutineContext.ensureActive()
-                file.inputStream().use { input ->
-                    session.openWrite("$index.apk", 0, file.length()).use { output ->
-                        input.copyInstallPayloadTo(output)
-                        session.fsync(output)
-                    }
-                }
-            }
-
-            confirmation.start { success ->
-                appendLog("Package Installer session $sessionId finished without a status broadcast (success=$success)")
-                resultDeferred.completeFromSessionFinished(success, InstallOutcome(PackageInstaller.STATUS_SUCCESS, null),
-                    InstallOutcome(PackageInstaller.STATUS_FAILURE, null), this)
-            }
-            // IntentSenderCompat runs on a Binder thread. Serialize status, prompt clicks and
-            // session callbacks on main so a late pending intent cannot revive a finished attempt.
-            val main = Handler(Looper.getMainLooper())
-            val intentSender = IntentSenderCompat.create { resultIntent ->
-                main.post {
-                    if (resultDeferred.isCompleted) return@post
-                    val status = resultIntent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
-                    if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-                        val prompt = resultIntent.readConfirmationIntent()
-                        if (prompt == null) {
-                            confirmation.close()
-                            resultDeferred.complete(InstallOutcome(PackageInstaller.STATUS_FAILURE,
-                                app.getString(R.string.split_installer_failed)))
-                        } else {
-                            confirmation.show(
-                                open = { prompt.launchInstallConfirmation(app) },
-                                onCancel = { resultDeferred.cancel(CancellationException("Split install cancelled by user")) },
-                                onError = { error -> resultDeferred.complete(InstallOutcome(PackageInstaller.STATUS_FAILURE,
-                                    error.message ?: app.getString(R.string.split_installer_failed))) },
-                                onShown = {
-                                    val message = app.getString(R.string.split_installer_pending_user_action)
-                                    stateFlow.update { it.copy(statusMessage = message) }
-                                    appendLog(message)
-                                }
-                            )
+            packageInstaller.openSession(sessionId).use { session ->
+                for ((index, file) in apkFiles.withIndex()) {
+                    coroutineContext.ensureActive()
+                    file.inputStream().use { input ->
+                        session.openWrite("$index.apk", 0, file.length()).use { output ->
+                            input.copyInstallPayloadTo(output)
+                            session.fsync(output)
                         }
-                    } else {
-                        confirmation.close()
-                        val message = resultIntent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
-                        appendLog("Package Installer result status=$status" + (message?.let { ", message=$it" } ?: ""))
-                        resultDeferred.complete(InstallOutcome(status, message))
                     }
                 }
-            }
 
-            appendLog("Committing Package Installer session $sessionId")
-            coroutineContext.ensureActive()
-            session.commit(intentSender)
+                confirmation.start { success ->
+                    appendLog("Package Installer session $sessionId finished without a status broadcast (success=$success)")
+                    resultDeferred.completeFromSessionFinished(success, InstallOutcome(PackageInstaller.STATUS_SUCCESS, null),
+                        InstallOutcome(PackageInstaller.STATUS_FAILURE, null), this)
+                }
+                // IntentSenderCompat runs on a Binder thread. Serialize status, prompt clicks and
+                // session callbacks on main so a late pending intent cannot revive a finished attempt.
+                val main = Handler(Looper.getMainLooper())
+                val intentSender = IntentSenderCompat.create { resultIntent ->
+                    main.post {
+                        if (resultDeferred.isCompleted) return@post
+                        val status = resultIntent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                            val prompt = resultIntent.readConfirmationIntent()
+                            if (prompt == null) {
+                                confirmation.close()
+                                resultDeferred.complete(InstallOutcome(PackageInstaller.STATUS_FAILURE,
+                                    app.getString(R.string.split_installer_failed)))
+                            } else {
+                                confirmation.show(
+                                    open = { prompt.launchInstallConfirmation(app) },
+                                    onCancel = { resultDeferred.cancel(CancellationException("Split install cancelled by user")) },
+                                    onError = { error -> resultDeferred.complete(InstallOutcome(PackageInstaller.STATUS_FAILURE,
+                                        error.message ?: app.getString(R.string.split_installer_failed))) },
+                                    onShown = {
+                                        val message = app.getString(R.string.split_installer_pending_user_action)
+                                        stateFlow.update { it.copy(statusMessage = message) }
+                                        appendLog(message)
+                                    }
+                                )
+                            }
+                        } else {
+                            confirmation.close()
+                            val message = resultIntent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+                            appendLog("Package Installer result status=$status" + (message?.let { ", message=$it" } ?: ""))
+                            resultDeferred.complete(InstallOutcome(status, message))
+                        }
+                    }
+                }
+
+                appendLog("Committing Package Installer session $sessionId")
+                coroutineContext.ensureActive()
+                session.commit(intentSender)
+            }
 
             val outcome = withTimeoutOrNull(INSTALL_STATUS_TIMEOUT_MS) { resultDeferred.await() } ?: run {
                 resultDeferred.cancel()
@@ -439,7 +440,6 @@ class SplitApkInstallerViewModel(
         } finally {
             resultDeferred.cancel()
             confirmation.close()
-            runCatching { session.close() }
             if (!completed) {
                 runCatching { packageInstaller.abandonSession(sessionId) }
             }
