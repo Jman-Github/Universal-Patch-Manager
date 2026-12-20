@@ -3,6 +3,13 @@ package app.universal.patch.manager.domain.installer.root
 import kotlinx.serialization.Serializable
 import java.io.File
 
+data class SavedDowngradeApproval(
+    val installed: RootPackageState,
+    val patchedHash: String,
+    val stockHash: String,
+    val splitHashes: List<String>
+)
+
 data class RootMountRequest(
     val packageName: String,
     val userId: Int = 0,
@@ -15,7 +22,8 @@ data class RootMountRequest(
     val label: String = packageName,
     val downgradeFallbackConfirmed: Boolean = false,
     val removeModuleAfterUnmount: Boolean = false,
-    val downgradeFallbackStock: RootPackageState? = null
+    val downgradeFallbackStock: RootPackageState? = null,
+    val savedDowngrade: SavedDowngradeApproval? = null
 ) {
     init {
         require(PACKAGE_NAME.matches(packageName)) { "Invalid package name" }
@@ -90,7 +98,10 @@ sealed interface RootMountResult {
         val diagnosticId: String,
         val reason: String? = null
     ) : RootMountResult
-    data class RequiresDowngradeConfirmation(val reason: String) : RootMountResult
+    data class RequiresDowngradeConfirmation(
+        val reason: String,
+        val approval: SavedDowngradeApproval? = null
+    ) : RootMountResult
     data class RequiresRepatch(val reason: String, val diagnosticId: String? = null) : RootMountResult
     data class Busy(
         val phase: RootMountPhase?,

@@ -33,6 +33,7 @@ import app.universal.patch.manager.domain.installer.installerTokenSelectableForP
 import app.universal.patch.manager.domain.installer.packageInfoIsCompleteSingleApk
 import app.universal.patch.manager.domain.installer.patchedOutputSupportsRootMount
 import app.universal.patch.manager.domain.installer.rootMountStockIdentityUsable
+import app.universal.patch.manager.service.RootMountTaskService
 import app.universal.patch.manager.domain.installer.rootMountStockReplacementRequired
 import app.universal.patch.manager.domain.installer.shouldUseConfiguredInstallerWithoutPrompt
 import app.universal.patch.manager.domain.installer.RootInstaller
@@ -1778,7 +1779,7 @@ class BatchPatchCoordinator(
         return hasVerifiedSource to null
     }
 
-    private fun installedSignerMatchesStockSource(
+    private suspend fun installedSignerMatchesStockSource(
         installedInfo: android.content.pm.PackageInfo?,
         stockSource: File
     ): Boolean {
@@ -1787,7 +1788,7 @@ class BatchPatchCoordinator(
         return installedSignerMatchesStockSource(installedInfo, stockArchive)
     }
 
-    private fun installedSignerMatchesStockSource(
+    private suspend fun installedSignerMatchesStockSource(
         installedInfo: android.content.pm.PackageInfo?,
         stockArchive: android.content.pm.PackageInfo
     ): Boolean {
@@ -1797,7 +1798,10 @@ class BatchPatchCoordinator(
         val installedSigner = runCatching {
             pm.getSignature(installedInfo.packageName).toByteArray()
         }.getOrNull() ?: return false
-        return installedSigner.contentEquals(stockSigner)
+        return installedSigner.contentEquals(stockSigner) ||
+            (rootInstaller.peekRootAccess() == true && rootMountCoordinator.matchesCommittedStockSigner(
+                installedInfo.packageName, android.os.Process.myUid() / 100_000, stockSigner
+            ))
     }
 
     private fun installedPackageMatchesSourceVersion(
@@ -2395,6 +2399,7 @@ class BatchPatchCoordinator(
             return BatchInstallAttempt(app.getString(R.string.installer_status_requires_root))
         }
 
+        RootMountTaskService.protect(app, currentCoroutineContext())
         val patchedInfo = pm.getPackageInfo(patchedFile)
             ?: return BatchInstallAttempt(app.getString(R.string.installer_hint_invalid))
         val patchedVersionCode = pm.getVersionCode(patchedInfo)

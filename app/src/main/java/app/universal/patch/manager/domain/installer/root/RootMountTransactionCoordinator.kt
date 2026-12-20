@@ -105,6 +105,42 @@ class RootMountTransactionCoordinator(
     private val reconciliationScheduler: RootReconciliationScheduling,
     private val preferNoMountSetting: suspend () -> Boolean = { true }
 ) {
+    // Candidate files can be stale or malformed. The transaction re-inspects the
+    // selected set under the package lock before changing the installed app.
+    internal suspend fun matchesSavedStock(request: RootMountRequest, files: List<File>, signer: String?): Boolean =
+        runCatchingPreservingCancellation {
+            val stock = verifiedStockSet(files.map(packageStateReader::inspect)).single()
+            stock.packageName == request.packageName && stock.versionName == request.expectedVersionName &&
+                stock.versionCode == request.expectedStockVersionCode && !stock.signerSha256.isNullOrBlank() &&
+                (signer == null || stock.signerSha256 == signer) &&
+                (stock.topology == "SINGLE" || stock.splitHashes.isNotEmpty()) &&
+                stock.sha256 != packageStateReader.inspect(requireNotNull(request.patchedApk)).sha256
+        }.getOrDefault(false)
+
+    internal suspend fun matchesCommittedStockSigner(packageName: String, userId: Int, signer: ByteArray): Boolean =
+        runCatchingPreservingCancellation {
+            val hash = java.security.MessageDigest.getInstance("SHA-256").digest(signer)
+                .joinToString("") { "%02x".format(it) }
+            stockSignerForInstall(packageName, userId) == hash
+        }.getOrDefault(false)
+
+    internal suspend fun stockSignerForInstall(packageName: String, userId: Int): String =
+        withContext(Dispatchers.IO) {
+            mutexFor(packageName).withLock {
+                transactionStore.initialize()
+                val observed = packageStateReader.read(packageName, userId)
+                val committed = transactionStore.readCommitted(packageName)?.takeIf {
+                    isValidCommittedState(packageName, it) && it.userId == userId
+                }
+                val resolved = packageStateReader.resolveMountSigner(
+                    observed, committed, mounted = committed != null && observed.baseSha256 == committed.patchedSha256
+                )
+                requireNotNull(resolved.signerSha256?.takeIf { resolved.installed && it.isNotBlank() }) {
+                    "Installed stock signer unavailable"
+                }
+            }
+        }
+
     suspend fun hasActiveMountState(packageName: String): Boolean =
         withContext(Dispatchers.IO) {
             mutexFor(packageName).withLock {
@@ -524,7 +560,11 @@ class RootMountTransactionCoordinator(
             val observed = packageStateReader.read(request.packageName, request.userId)
             if (request.operation == RootMountOperation.UNMOUNT && request.removeModuleAfterUnmount) {
                 observed
-            } else packageStateReader.resolveMountSigner(observed, previousCommitted)
+            } else packageStateReader.resolveMountSigner(
+                observed, previousCommitted,
+                mounted = request.operation == RootMountOperation.REPLACE_STOCK_AND_MOUNT &&
+                    previousCommitted?.active == true && observed.baseSha256 == previousCommitted.patchedSha256
+            )
         }
         if (request.operation in MOUNTING_OPERATIONS) {
             requireExclusivePackageUser(request.packageName, request.userId, allowMissing = !initialMountedState.installed)
@@ -595,6 +635,14 @@ class RootMountTransactionCoordinator(
             previousCommitted,
             preparation.legacyMigration
         )
+        request.savedDowngrade?.let { approved ->
+            val stock = stockArtifacts.singleOrNull()
+            check(request.operation == RootMountOperation.REPLACE_STOCK_AND_MOUNT &&
+                request.downgradeFallbackStock == approved.installed &&
+                patchedArtifact?.sha256 == approved.patchedHash && stock?.sha256 == approved.stockHash &&
+                stock.splitHashes == approved.splitHashes
+            ) { "The selected APKs changed after downgrade confirmation. Start installation again." }
+        }
         if (request.operation in MOUNTING_OPERATIONS && reusableModuleState == null) {
             val rollbackPaths = if (initialMountedState.installed) {
                 listOfNotNull(initialMountedState.basePath) + initialMountedState.splitPaths
@@ -1612,7 +1660,11 @@ class RootMountTransactionCoordinator(
                         )
                         if (recovery is RootMountResult.Failure) return recovery
                         return RootMountResult.RequiresDowngradeConfirmation(
-                            "Android rejected the in-place downgrade. Confirm keep-data uninstall/reinstall to continue."
+                            "Android rejected the in-place downgrade. Confirm keep-data uninstall/reinstall to continue.",
+                            SavedDowngradeApproval(
+                                initial.downgradeIdentity(), requireNotNull(effectivePatchedArtifact).sha256,
+                                requiredStock.sha256, requiredStock.splitHashes
+                            )
                         )
                     }
                     persist { it.copy(registrationGap = true) }

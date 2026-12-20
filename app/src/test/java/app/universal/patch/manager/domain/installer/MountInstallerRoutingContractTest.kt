@@ -35,6 +35,58 @@ import kotlin.test.assertTrue
 
 class MountInstallerRoutingContractTest {
     @Test
+    fun `saved downgrade approval cannot publish a previous mount as the new install`() = runBlocking {
+        val stock = app.universal.patch.manager.domain.installer.root.RootPackageState("example.app", 0, true)
+        val approval = app.universal.patch.manager.domain.installer.root.SavedDowngradeApproval(
+            stock, "patch", "stock", emptyList()
+        )
+        val prompt = RootMountResult.RequiresDowngradeConfirmation("confirm", approval)
+        var prompted = false
+        assertFalse(savedMountActivated(
+            execute = { prompt },
+            probe = { error("The old mount is not proof of the new installation") },
+            onDowngrade = { prompted = it == approval }
+        ))
+        assertTrue(prompted)
+    }
+
+    @Test
+    fun `saved installer routes version changes through verified stock replacement`() {
+        val detail = source("ui/viewmodel/InstalledAppInfoViewModel.kt")
+        val install = detail.substringAfter("is InstallerManager.InstallPlan.Mount -> {")
+            .substringBefore("is InstallerManager.InstallPlan.RootPlayStore -> {")
+        assertTrue(install.contains("withSavedInstallStock("), "Saved install only switches builds")
+        assertFalse(install.contains("if (!isInstalledOnDevice)"))
+        assertTrue(detail.contains("filesystem.findOriginalAppFiles("))
+        assertTrue(detail.contains("RootMountOperation.REPLACE_STOCK_AND_MOUNT"))
+        assertTrue(detail.contains("pendingSavedDowngrade"))
+    }
+
+    @Test
+    fun `authorized automatic root installs observe completion while the screen is stopped`() {
+        val patcher = source("ui/viewmodel/PatcherViewModel.kt")
+        assertTrue(patcher.contains("_patcherSucceeded.observeForever(autoMountObserver)"),
+            "Mount waits for the screen to resume")
+        assertTrue(patcher.contains("_patcherSucceeded.removeObserver(autoMountObserver)"))
+        assertTrue(patcher.contains("usingMountInstall && input.autoInstall"))
+        assertTrue(patcher.substringAfter("val autoMountObserver").substringBefore("\n    }")
+            .contains("maybeAutoInstall()"))
+    }
+
+    @Test
+    fun `root install jobs keep foreground priority without replaying transactions from intents`() {
+        val service = source("service/RootMountTaskService.kt")
+        assertTrue(service.contains("START_NOT_STICKY"))
+        assertTrue(service.contains("job.invokeOnCompletion"))
+        assertTrue(service.contains("if (jobs.isEmpty())"))
+        assertFalse(service.contains("rootMountCoordinator.execute("))
+        for (caller in listOf(
+            "ui/viewmodel/PatcherViewModel.kt", "ui/viewmodel/InstalledAppInfoViewModel.kt",
+            "ui/viewmodel/SignatureMetadataInjectorViewModel.kt", "domain/batch/BatchPatchCoordinator.kt"
+        )) assertTrue(source(caller).contains("RootMountTaskService.protect("), caller)
+    }
+
+    @Test
     fun `installer tokens must match the patch mode`() {
         assertTrue(installerTokenMatchesPatchMode(InstallerManager.Token.AutoSaved, true))
         assertTrue(installerTokenMatchesPatchMode(InstallerManager.Token.RootPlayStore, true))
@@ -1145,7 +1197,7 @@ class MountInstallerRoutingContractTest {
         assertTrue(payload.contains("executeSavedMount("))
         val install = saved.substringAfter("is InstallerManager.InstallPlan.Mount -> {")
             .substringBefore("is InstallerManager.InstallPlan.RootPlayStore -> {")
-        val activation = install.indexOf("val mounted = executeSavedMount(")
+        val activation = install.indexOf("executeSavedMount(prepared)")
         val verified = install.indexOf("check(mounted)")
         val persisted = install.indexOf("val persisted = tryPersistInstallMetadata(")
         assertTrue(activation >= 0 && activation < verified && verified < persisted)
@@ -1234,10 +1286,10 @@ class MountInstallerRoutingContractTest {
         val appInfoScreen = source("ui/screen/InstalledAppInfoScreen.kt")
         val dashboard = source("ui/screen/DashboardScreen.kt")
         val patcherSignerCheck = patcher
-            .substringAfter("private fun installedSignerMatchesStockSource(")
+            .substringAfter("private suspend fun installedSignerMatchesStockSource(")
             .substringBefore("private suspend fun canSelectRootMountForPatchedOutput(")
         val batchSignerCheck = batchCoordinator
-            .substringAfter("private fun installedSignerMatchesStockSource(")
+            .substringAfter("private suspend fun installedSignerMatchesStockSource(")
             .substringBefore("private suspend fun patchSelectionSupportsRootMountModeOverride(")
         val selectedInstall = patcher
             .substringAfter("fun installWithSelectedToken(")
@@ -1278,7 +1330,7 @@ class MountInstallerRoutingContractTest {
         assertTrue(patcher.contains("fs.isManagedPatchedAppFile(candidate)"))
         assertTrue(patcher.contains("info.sharedUserId == null"))
         assertTrue(patcher.contains("packageInfoIsCompleteSingleApk(info)"))
-        assertTrue(patcher.contains("private fun installedSignerMatchesStockSource("))
+        assertTrue(patcher.contains("private suspend fun installedSignerMatchesStockSource("))
         assertTrue(patcher.contains("pm.getSignature(installedInfo.packageName).toByteArray()"))
         assertTrue(patcher.contains("val stockSource = stockCandidates.firstOrNull"))
         assertTrue(patcher.contains("installedSignerMatchesStockSource(installedInfo, it)"))
@@ -1359,7 +1411,7 @@ class MountInstallerRoutingContractTest {
         assertTrue(batchCoordinator.contains("fs.isManagedPatchedAppFile(candidate)"))
         assertTrue(batchCoordinator.contains("info.sharedUserId == null"))
         assertTrue(batchCoordinator.contains("packageInfoIsCompleteSingleApk(info)"))
-        assertTrue(batchCoordinator.contains("private fun installedSignerMatchesStockSource("))
+        assertTrue(batchCoordinator.contains("private suspend fun installedSignerMatchesStockSource("))
         assertTrue(batchCoordinator.contains("pm.getSignature(installedInfo.packageName).toByteArray()"))
         assertTrue(batchCoordinator.contains("val stockSource = stockCandidates.firstOrNull"))
         assertTrue(batchCoordinator.contains("installedSignerMatchesStockSource(installedInfo, it)"))

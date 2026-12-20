@@ -196,6 +196,15 @@
         </service>
 
         <service
+            android:name="app.universal.patch.manager.service.RootMountTaskService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-requested root APK installation, mount verification and rollback" />
+        </service>
+
+        <service
             android:name="app.universal.patch.manager.service.PatchingTaskMonitorService"
             android:exported="false" />
 

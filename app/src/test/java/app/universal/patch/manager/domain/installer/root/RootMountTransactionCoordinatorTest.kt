@@ -2591,6 +2591,80 @@ class RootMountTransactionCoordinatorTest {
     }
 
     @Test
+    fun `saved stock selection rejects the wrong build signer incomplete splits and patched bytes`() = runBlocking {
+        val fixture = Fixture()
+        val (file, stock) = fixture.artifact("saved-stock.apk", 3, "stock-3")
+        val (patch, payload) = fixture.artifact("saved-patch.apk", 3, "patch-3")
+        val request = fixture.request(RootMountOperation.REPLACE_STOCK_AND_MOUNT, patch, file)
+            .copy(expectedVersionName = "3", expectedStockVersionCode = 3)
+        val signer = fixture.coordinator.stockSignerForInstall(PACKAGE, fixture.initial.userId)
+        for (invalid in listOf(
+            stock.copy(packageName = "other.app"), stock.copy(versionCode = 4), stock.copy(versionName = "4"),
+            stock.copy(signerSha256 = testSha256("foreign")), stock.copy(topology = "SPLIT"),
+            stock.copy(sha256 = payload.sha256)
+        )) {
+            fixture.reader.artifacts[file.path] = invalid
+            assertFalse(fixture.coordinator.matchesSavedStock(request, listOf(file), signer))
+        }
+        val (split, config) = fixture.artifact("config.apk", 3, "config")
+        fixture.reader.artifacts[split.path] = config.copy(splitName = "config.en")
+        fixture.reader.artifacts[file.path] = stock.copy(topology = "SPLIT")
+        assertTrue(fixture.coordinator.matchesSavedStock(request, listOf(file, split), signer))
+        fixture.reader.artifacts[file.path] = stock
+        assertTrue(fixture.coordinator.matchesSavedStock(request, listOf(file), signer))
+        fixture.installer.onReplace = { _, _ -> fixture.reader.state = fixture.rawState(3, "stock-3") }
+        assertIs<RootMountResult.Success>(fixture.coordinator.execute(request))
+        assertEquals(listOf(false), fixture.installer.replaceCalls)
+        assertEquals(0, fixture.installer.uninstallCalls)
+    }
+
+    @Test
+    fun `replacement source matches only a proven committed stock signer after soft reboot`() = runBlocking {
+        val fixture = Fixture()
+        val state = committed(fixture.initial)
+        fixture.store.committed = state
+        val signer = testSha256("patch signer")
+        val module = File(state.patchedPath).absolutePath
+        val patch = RootArtifactState(
+            state.patchedPath, PACKAGE, state.versionName, state.versionCode, signer, state.patchedSha256
+        )
+        fixture.reader.artifacts[module] = patch
+        for (hash in listOf(state.stockSha256, state.patchedSha256)) {
+            fixture.reader.state = fixture.initial.copy(signerSha256 = signer, baseSha256 = hash)
+            assertTrue(fixture.coordinator.matchesCommittedStockSigner(PACKAGE, 0, "signer".toByteArray()))
+            assertFalse(fixture.coordinator.matchesCommittedStockSigner(PACKAGE, 0, "foreign".toByteArray()))
+        }
+        fixture.reader.artifacts[module] = patch.copy(sha256 = testSha256("different"))
+        assertFalse(fixture.coordinator.matchesCommittedStockSigner(PACKAGE, 0, "signer".toByteArray()))
+        assertTrue(fixture.installer.replaceCalls.isEmpty())
+    }
+
+    @Test
+    fun `saved downgrade cannot reuse consent after changing either APK`() = runBlocking {
+        for (changeStock in listOf(true, false)) {
+            val fixture = Fixture()
+            val stock = fixture.artifact("stock.apk", 1, "stock-1")
+            val patch = fixture.artifact("patch.apk", 1, "patch-1")
+            val request = fixture.request(RootMountOperation.REPLACE_STOCK_AND_MOUNT, patch.first, stock.first)
+            fixture.installer.replaceResults.add(
+                RootPackageReplaceResult.DowngradeRejected(IllegalStateException("downgrade rejected"))
+            )
+            val prompt = assertIs<RootMountResult.RequiresDowngradeConfirmation>(fixture.coordinator.execute(request))
+            val approval = requireNotNull(prompt.approval)
+            assertEquals(stock.second.sha256, approval.stockHash)
+            assertEquals(patch.second.sha256, approval.patchedHash)
+            val changed = if (changeStock) stock else patch
+            fixture.reader.artifacts[changed.first.path] = changed.second.copy(sha256 = testSha256("changed"))
+            val result = fixture.coordinator.execute(request.copy(
+                downgradeFallbackConfirmed = true, downgradeFallbackStock = approval.installed, savedDowngrade = approval
+            ))
+            assertFalse(result is RootMountResult.Success)
+            assertEquals(listOf(true), fixture.installer.replaceCalls)
+            assertEquals(0, fixture.installer.uninstallCalls)
+        }
+    }
+
+    @Test
     fun `upgrade uses replace and never uninstall`() = runBlocking {
         val fixture = Fixture()
         val stock = fixture.artifact("stock-v3.apk", 3, "stock-3")

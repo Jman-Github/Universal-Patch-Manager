@@ -24,6 +24,9 @@ import androidx.lifecycle.viewModelScope
 import app.universal.patch.manager.BuildConfig
 import app.universal.patch.manager.R
 import app.universal.patch.manager.data.platform.Filesystem
+import app.universal.patch.manager.data.platform.SharedApkFiles
+import app.universal.patch.manager.domain.installer.root.SavedDowngradeApproval
+import app.universal.patch.manager.service.RootMountTaskService
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import app.universal.patch.manager.data.room.apps.installed.InstalledApp
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
@@ -123,12 +126,18 @@ import ru.solrudev.ackpine.uninstaller.createSession
 internal suspend fun savedMountActivated(
     execute: suspend ((RootMountPhase) -> Unit) -> RootMountResult,
     probe: suspend () -> Boolean,
+    onDowngrade: ((SavedDowngradeApproval) -> Unit)? = null,
     onCommittedCancellation: suspend () -> Unit = {}
 ): Boolean {
     // Corrupt-state cleanup can succeed without mounting. Only a verified mount reaches COMPLETED.
     var completed = false
     try {
-        execute { completed = it == RootMountPhase.COMPLETED }.requireSuccess()
+        val result = execute { completed = it == RootMountPhase.COMPLETED }
+        if (result is RootMountResult.RequiresDowngradeConfirmation && onDowngrade != null) {
+            onDowngrade(requireNotNull(result.approval))
+            return false
+        }
+        result.requireSuccess()
         currentCoroutineContext().ensureActive()
     } catch (cancelled: CancellationException) {
         // The IO dispatcher can discard the successful result after the durable commit.
@@ -934,10 +943,17 @@ class InstalledAppInfoViewModel(request: Request) : ViewModel(), KoinComponent {
 
     private fun startSavedInstall(
         token: InstallerManager.Token?,
-        retry: SignatureMismatchInstall?
+        retry: SignatureMismatchInstall?,
+        downgrade: SavedMountRetry? = null
     ) = viewModelScope.launch {
-        if (isInstalling || installPreparationJob != null || pendingSignatureMismatch != null) return@launch
-        val app = retry?.app ?: installedApp ?: return@launch
+        if (isRootMountBusy || rootRestoreNeedsDowngradeConfirmation ||
+            installPreparationJob != null || pendingSignatureMismatch != null
+        ) return@launch
+        val app = downgrade?.app ?: retry?.app ?: installedApp ?: return@launch
+        val selectedToken = token ?: installerManager.getPrimaryToken()
+        if (installerManager.baseInstallerToken(selectedToken) == InstallerManager.Token.AutoSaved) {
+            RootMountTaskService.protect(context, coroutineContext)
+        }
 
         val apk = savedApkFile(app)
         if (apk == null) {
@@ -968,6 +984,9 @@ class InstalledAppInfoViewModel(request: Request) : ViewModel(), KoinComponent {
                 retry.requireCurrent()
             }
             val allowMount = app.supportsRootMount(targetPackage)
+            if (token != null && installerManager.baseInstallerToken(token) == InstallerManager.Token.AutoSaved) {
+                check(allowMount) { context.getString(R.string.root_mount_renamed_package_not_supported) }
+            }
             val resolvedPlan = if (token != null) {
                 installerManager.resolvePlanForToken(
                     token = token,
@@ -1085,10 +1104,9 @@ class InstalledAppInfoViewModel(request: Request) : ViewModel(), KoinComponent {
                 try {
                     withSavedAppMutation(app.currentPackageName, targetPackage) {
                         check(isCurrentSavedEntry(app)) { context.getString(R.string.saved_app_install_missing) }
-                        if (!isInstalledOnDevice) {
-                            stopInstallProgressToasts()
-                            mountVersionMismatchMessage = context.getString(R.string.install_app_fail_missing_stock)
-                            return@withSavedAppMutation
+                        RootMountTaskService.protect(context, currentCoroutineContext())
+                        check(app.supportsRootMount(targetPackage)) {
+                            context.getString(R.string.root_mount_renamed_package_not_supported)
                         }
                         val packageInfo = pm.getPackageInfo(apk)
                             ?: throw Exception("Failed to load application info")
@@ -1101,18 +1119,26 @@ class InstalledAppInfoViewModel(request: Request) : ViewModel(), KoinComponent {
                             ?: appLabel
                             ?: packageInfo.packageName
 
-                        val mounted = executeSavedMount(
-                            RootMountRequest(
-                                packageName = packageInfo.packageName,
-                                userId = android.os.Process.myUid() / 100_000,
-                                operation = RootMountOperation.SWITCH_PATCHED_BUILD,
-                                patchedApk = apk,
-                                stockApks = stockApksForRootSwitch(packageInfo.packageName),
-                                expectedVersionName = versionName,
-                                expectedVersionCode = pm.getVersionCode(packageInfo),
-                                label = label
-                            )
+                        check(packageInfo.packageName == targetPackage)
+                        val request = RootMountRequest(
+                            packageName = targetPackage,
+                            userId = android.os.Process.myUid() / 100_000,
+                            operation = RootMountOperation.SWITCH_PATCHED_BUILD,
+                            patchedApk = apk,
+                            expectedVersionName = versionName,
+                            expectedVersionCode = pm.getVersionCode(packageInfo),
+                            label = label
                         )
+                        var confirmation: SavedMountRetry? = null
+                        val mounted = withSavedInstallStock(app, request, downgrade?.approval) { prepared ->
+                            executeSavedMount(prepared) { approval ->
+                                confirmation = SavedMountRetry(app, plan.installAsPlayStore, approval)
+                            }
+                        }
+                        if (confirmation != null) {
+                            pendingSavedDowngrade = confirmation
+                            return@withSavedAppMutation
+                        }
                         recordMountState(mounted, packageInfo.packageName)
                         check(mounted) { context.getString(R.string.install_app_fail_missing_stock) }
                         val refreshedVersion = packageInfo.versionName ?: app.version
@@ -1774,12 +1800,84 @@ class InstalledAppInfoViewModel(request: Request) : ViewModel(), KoinComponent {
         refreshAppState(updatedApp)
     }
 
-    private suspend fun executeSavedMount(request: RootMountRequest): Boolean = savedMountActivated(
+    private data class SavedMountRetry(
+        val app: InstalledApp,
+        val asPlayStore: Boolean,
+        val approval: SavedDowngradeApproval
+    )
+
+    private var pendingSavedDowngrade by mutableStateOf<SavedMountRetry?>(null)
+
+    // Only an explicit install may replace stock. Repair and automatic remount
+    // must never select another build from the retained originals directory.
+    private suspend fun withSavedInstallStock(
+        app: InstalledApp,
+        request: RootMountRequest,
+        approval: SavedDowngradeApproval?,
+        install: suspend (RootMountRequest) -> Boolean
+    ): Boolean = CacheCleanupGuard.withCacheInUse {
+        var workspace: File? = null
+        try {
+            val prepared = withContext(Dispatchers.IO) {
+                val pkg = request.packageName
+                val version = requireNotNull(request.expectedVersionName).also { require(it.isNotBlank()) }
+                val code = requireNotNull(request.expectedVersionCode)
+                val installed = pm.getPackageInfo(pkg)
+                if (installed != null && installed.versionName == version && pm.getVersionCode(installed) == code) {
+                    check(approval == null) { context.getString(R.string.saved_app_install_failed) }
+                    return@withContext request.copy(stockApks = stockApksForRootSwitch(pkg))
+                }
+                val replacement = request.copy(
+                    operation = RootMountOperation.REPLACE_STOCK_AND_MOUNT,
+                    expectedStockVersionCode = code,
+                    downgradeFallbackConfirmed = approval != null,
+                    downgradeFallbackStock = approval?.installed,
+                    savedDowngrade = approval
+                )
+                val signer = if (installed == null) null else rootMountCoordinator.stockSignerForInstall(pkg, request.userId)
+                val originals = filesystem.findOriginalAppFiles(pkg, version, code)
+                // Without an installed signer to compare, do not trust an arbitrary
+                // source path from a restored row as a new stock installation.
+                val source = app.repatchSourcePath?.takeIf { signer != null }
+                    ?.let { SharedApkFiles.resolve(File(it)) }
+                for (file in (originals + listOfNotNull(source)).distinct()) {
+                    if (!file.isFile || filesystem.isManagedPatchedAppFile(file)) continue
+                    val files = try {
+                        if (SplitApkPreparer.isSplitArchive(file)) {
+                            val dir = Files.createTempDirectory(context.cacheDir.toPath(), "root-stock-").toFile()
+                            workspace = dir
+                            SplitApkPreparer.extractEntriesForProcessing(file, dir).map { it.file }
+                        } else listOf(file)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    if (files.isNotEmpty() && rootMountCoordinator.matchesSavedStock(replacement, files, signer)) {
+                        return@withContext replacement.copy(stockApks = files)
+                    }
+                    workspace?.deleteRecursively()
+                    workspace = null
+                }
+                error(context.getString(R.string.install_app_fail_missing_stock))
+            }
+            check(isCurrentSavedEntry(app)) { context.getString(R.string.saved_app_install_missing) }
+            install(prepared)
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) { workspace?.deleteRecursively() }
+        }
+    }
+
+    private suspend fun executeSavedMount(
+        request: RootMountRequest,
+        onDowngrade: ((SavedDowngradeApproval) -> Unit)? = null
+    ): Boolean = savedMountActivated(
         execute = { onPhase ->
             rootMountCoordinator.execute(request, onPhase).reportMountRecovery {
                 recordMountState(it, request.packageName)
             }
         },
+        onDowngrade = onDowngrade,
         probe = { rootInstaller.isAppMounted(request.packageName) },
         onCommittedCancellation = {
             recordMountState(true, request.packageName)
@@ -1792,6 +1890,11 @@ class InstalledAppInfoViewModel(request: Request) : ViewModel(), KoinComponent {
     fun remountSavedInstallation() = viewModelScope.launch {
         if (isRootMountBusy) return@launch
         val app = installedApp ?: return@launch
+        RootMountTaskService.protect(context, coroutineContext)
+        if (app.installType == InstallType.SAVED) {
+            installSavedApp(InstallerManager.Token.AutoSaved).join()
+            return@launch
+        }
         val pkgName = resolveDevicePackageName(app)
         // The coordinator removes any old mount and activates the saved payload as one transaction.
         mountOperation = MountOperation.MOUNTING
@@ -1971,13 +2074,21 @@ class InstalledAppInfoViewModel(request: Request) : ViewModel(), KoinComponent {
     }
 
     private var rootRestoreDowngradeTarget by mutableStateOf<RootRestoreDowngradeTarget?>(null)
-    val rootRestoreNeedsDowngradeConfirmation: Boolean get() = rootRestoreDowngradeTarget != null
+    val rootRestoreNeedsDowngradeConfirmation: Boolean
+        get() = rootRestoreDowngradeTarget != null || pendingSavedDowngrade != null
 
     fun dismissRootRestoreDowngrade() {
         rootRestoreDowngradeTarget = null
+        pendingSavedDowngrade = null
     }
 
     fun confirmRootRestoreDowngrade() {
+        pendingSavedDowngrade?.let { retry ->
+            dismissRootRestoreDowngrade()
+            val token = if (retry.asPlayStore) InstallerManager.Token.RootPlayStore else InstallerManager.Token.AutoSaved
+            startSavedInstall(token, null, retry)
+            return
+        }
         val target = rootRestoreDowngradeTarget ?: return
         dismissRootRestoreDowngrade()
         repairRootMount(confirmation = target)
@@ -2147,6 +2258,11 @@ class InstalledAppInfoViewModel(request: Request) : ViewModel(), KoinComponent {
     fun mountOrUnmount() = viewModelScope.launch {
         if (isRootMountBusy) return@launch
         val app = installedApp ?: return@launch
+        if (!isMounted && app.installType == InstallType.SAVED) {
+            installSavedApp(InstallerManager.Token.AutoSaved).join()
+            return@launch
+        }
+        if (!isMounted) RootMountTaskService.protect(context, coroutineContext)
         val pkgName = resolveDevicePackageName(app)
         try {
             if (isMounted) {

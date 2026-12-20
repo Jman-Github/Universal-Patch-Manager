@@ -139,6 +139,7 @@ import app.universal.patch.manager.patcher.parsePatcherSessionInfo
 import app.universal.patch.manager.patcher.updatedFromLog
 import app.universal.patch.manager.ui.model.navigation.Patcher
 import app.universal.patch.manager.service.PatchingTaskMonitorService
+import app.universal.patch.manager.service.RootMountTaskService
 import app.universal.patch.manager.BuildConfig
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.PLAY_STORE_INSTALLER_PACKAGE
@@ -685,7 +686,7 @@ class PatcherViewModel(
         return hasVerifiedSource to null
     }
 
-    private fun installedSignerMatchesStockSource(
+    private suspend fun installedSignerMatchesStockSource(
         installedInfo: PackageInfo?,
         stockSource: File
     ): Boolean {
@@ -694,7 +695,7 @@ class PatcherViewModel(
         return installedSignerMatchesStockSource(installedInfo, stockArchive)
     }
 
-    private fun installedSignerMatchesStockSource(
+    private suspend fun installedSignerMatchesStockSource(
         installedInfo: PackageInfo?,
         stockArchive: PackageInfo
     ): Boolean {
@@ -704,7 +705,10 @@ class PatcherViewModel(
         val installedSigner = runCatching {
             pm.getSignature(installedInfo.packageName).toByteArray()
         }.getOrNull() ?: return false
-        return installedSigner.contentEquals(stockSigner)
+        return installedSigner.contentEquals(stockSigner) ||
+            (rootInstaller.peekRootAccess() == true && rootMountCoordinator.matchesCommittedStockSigner(
+                installedInfo.packageName, android.os.Process.myUid() / 100_000, stockSigner
+            ))
     }
 
     private fun installedPackageMatchesSourceVersion(
@@ -2463,6 +2467,11 @@ class PatcherViewModel(
     val patcherSucceeded: LiveData<Boolean?> get() = _patcherSucceeded
     private val _isPatchingActive = MediatorLiveData<Boolean>().apply { value = patcherWorkerId?.uuid != null }
     val isPatchingActive: LiveData<Boolean> get() = _isPatchingActive
+    // Keep the worker source active only for an opted-in profile mount. Both this
+    // observer and the screen use the same once-only gate, including after injection.
+    private val autoMountObserver = Observer<Boolean?> { success ->
+        if (success == true && !leavingScreen) maybeAutoInstall()
+    }
     private var currentWorkSource: LiveData<WorkInfo?>? = null
     private val handledFailureIds = mutableSetOf<UUID>()
     private var replayWorkerProgressSnapshots = false
@@ -3395,6 +3404,7 @@ class PatcherViewModel(
 
     @OptIn(DelicateCoroutinesApi::class)
     override fun onCleared() {
+        _patcherSucceeded.removeObserver(autoMountObserver)
         super.onCleared()
         app.unregisterReceiver(packageChangeReceiver)
         dismissSignatureMismatchPrompt()
@@ -4415,6 +4425,7 @@ class PatcherViewModel(
         rootDowngradeConfirmationPending = false
         rootDowngradePlayStoreSourcePending = false
         viewModelScope.launch {
+            RootMountTaskService.protect(app, coroutineContext)
             performInstall(
                 InstallType.MOUNT,
                 downgradeFallbackConfirmed = true,
@@ -5198,6 +5209,7 @@ class PatcherViewModel(
             return
         }
         viewModelScope.launch {
+            RootMountTaskService.protect(app, coroutineContext)
             supportsRootMountModeOverride = prepareInstallPlan {
                 withContext(Dispatchers.IO) {
                     try {
@@ -5244,6 +5256,7 @@ class PatcherViewModel(
             return
         }
         viewModelScope.launch {
+            if (requestedMount) RootMountTaskService.protect(app, coroutineContext)
             runCatching {
                 val (expectedPackage, plan, signatureMismatch) = prepareInstallPlan {
                     val expectedPackage = withContext(Dispatchers.IO) {
@@ -5947,6 +5960,9 @@ class PatcherViewModel(
             _isPatchingActive.removeSource(it)
         }
         currentWorkSource = source
+        if (usingMountInstall && input.autoInstall && hasProfileInstallerPreference && !autoInstallTriggered) {
+            _patcherSucceeded.observeForever(autoMountObserver)
+        }
         _patcherSucceeded.addSource(source) { workInfo ->
             when (workInfo?.state) {
                 WorkInfo.State.RUNNING,
