@@ -13,7 +13,7 @@ import app.universal.patch.manager.receiver.BundleUpdateNotificationDismissRecei
 internal const val MANUAL_BUNDLE_UPDATE_NOTIFICATION_ID = 9101
 internal const val EXTRA_MANUAL_BUNDLE_UIDS = "manual_bundle_uids"
 
-private const val EXTRA_MANUAL_BUNDLE_GENERATIONS = "manual_bundle_generations"
+internal const val EXTRA_MANUAL_BUNDLE_GENERATIONS = "manual_bundle_generations"
 
 // Match the order of the inbox lines. Only the random generation ID is stored, never the token.
 internal fun Bundle.putManualBundleRows(rows: Map<Int, String?>) {

@@ -6,7 +6,6 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.Url
 import io.ktor.http.takeFrom
-import io.ktor.util.AttributeKey
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -14,21 +13,25 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.io.IOException
 import java.net.URI
 
-internal class BundleRequestGuard(val check: suspend () -> Unit) {
-    companion object {
-        val Download = AttributeKey<BundleRequestGuard>("BundleDownloadGuard")
-        val Credential = AttributeKey<BundleRequestGuard>("BundleCredentialGuard")
-    }
-}
+private val githubMetadataPath = Regex(
+    "/(?:repos/[^/]+/[^/]+|repositories/[0-9]+)/(?:releases(?:/.*)?|pulls/[0-9]+|actions/runs(?:/[0-9]+/artifacts)?)"
+)
 
 /** Both automatic redirect handlers are disabled. Network policy can suspend, so follow
  * redirects in the caller's coroutine rather than blocking an OkHttp dispatcher thread. */
 internal val GitLabBundleRedirects = createClientPlugin("GitLabBundleRedirects") {
     on(Send) { request ->
         val origin = request.url.buildString().toHttpUrl()
+        // A registry query has a fixed endpoint. Never replay its POST body at a redirect target.
+        if (request.method == HttpMethod.Post) {
+            require(origin.isHttps && request.headers[HttpHeaders.Authorization] == null)
+            currentCoroutineContext().ensureActive()
+            return@on proceed(request)
+        }
         require(request.method in setOf(HttpMethod.Get, HttpMethod.Head) && origin.isHttps)
         val download = request.attributes.getOrNull(BundleRequestGuard.Download)
         val credential = request.attributes.getOrNull(BundleRequestGuard.Credential)
+        val github = credential == null && origin.host == "api.github.com"
         var current = origin
         repeat(10) { hop ->
             if (hop > 0) download?.check?.invoke()
@@ -48,7 +51,10 @@ internal val GitLabBundleRedirects = createClientPlugin("GitLabBundleRedirects")
             current = target
             request.url.takeFrom(Url(target.toString()))
             // Once removed, never reattach the credential later in the redirect chain.
-            if (!origin.sameOrigin(target) || !target.encodedPath.startsWith("/api/v4/projects/")) {
+            val allowedPath = if (github) githubMetadataPath.matches(origin.encodedPath) &&
+                githubMetadataPath.matches(target.encodedPath)
+                else target.encodedPath.startsWith("/api/v4/projects/")
+            if (!origin.sameOrigin(target) || !allowedPath) {
                 request.headers.remove(HttpHeaders.Authorization)
             }
         }

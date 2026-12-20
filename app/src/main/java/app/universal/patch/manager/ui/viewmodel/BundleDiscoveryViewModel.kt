@@ -97,32 +97,35 @@ class BundleDiscoveryViewModel(
         private set
     private val requestedAppNames = mutableSetOf<String>()
     private val appMetadataCheckedAt = mutableMapOf<String, Long>()
-    private var sourcesLoadedAt = 0L
+    private var refreshSources = false
     private var sourcesJob: Job? = null
     private var versionJob: Job? = null
     private var versionsSource = ""
+    private var refreshVersions = false
     private var pageJob: Job? = null
 
     fun configure(next: CatalogFilters, appsTab: Boolean) {
         if (next == filters && appsTab == isAppsTab && currentQueryKey.isNotEmpty()) return
+        val opening = currentQueryKey.isEmpty() && refreshJob == null
         filters = next
         isAppsTab = appsTab
-        refreshDebounced()
+        if (opening) refresh() else refreshDebounced()
     }
 
     fun loadSources(force: Boolean = false) {
         if (sourcesJob?.isActive == true) return
-        if (!force && sourcesLoadedAt > 0 &&
-            System.currentTimeMillis() - sourcesLoadedAt in 0 until CACHE_TTL_MS) return
         isSourcesLoading = true
         sourcesError = null
         sourcesJob = viewModelScope.launch {
             try {
-                sourceOptions = api.getSources(force).getOrThrow()
-                sourcesLoadedAt = System.currentTimeMillis()
+                val refresh = force || refreshSources
+                refreshSources = false
+                sourceOptions = api.getSources(refresh).getOrThrow()
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
+                refreshSources = true
+                api.savedSourceOptions()?.let { sourceOptions = it }
                 sourcesError = app.getString(R.string.catalog_sources_error)
             } finally {
                 isSourcesLoading = false
@@ -160,15 +163,22 @@ class BundleDiscoveryViewModel(
     }
 
     fun loadVersions(sourceUrl: String) {
-        if (versionsSource == sourceUrl && (versions.isNotEmpty() || versionJob?.isActive == true)) return
-        versionJob?.cancel()
+        // The API owns the complete, generation-checked history. Keep the last good
+        // choices for this source while it checks the index or retries offline.
+        if (versionsSource == sourceUrl && versionJob?.isActive == true) return
+        if (versionsSource != sourceUrl) clearVersions()
         versionsSource = sourceUrl
-        versions = emptyList()
         if (sourceUrl.isBlank()) return
         versionJob = viewModelScope.launch {
-            versions = api.getBundleHistory("", "", limit = 1000, sourceUrl = sourceUrl,
-                includeReleaseNotes = false)
-                .getOrNull().orEmpty().map { it.version }.distinct()
+            val history = api.getBundleHistory("", "", limit = 1000, sourceUrl = sourceUrl,
+                includeReleaseNotes = false, forceRefresh = refreshVersions).getOrNull()
+            // A failed forced refresh must not hide the last complete list on a cold open.
+            // Keep the refresh pending so the next opening can retry online.
+            val choices = history ?: api.savedBundles(CatalogFilters(sourceUrl = sourceUrl, release = "all"))
+                ?: return@launch
+            if (versionsSource != sourceUrl) return@launch
+            versions = choices.take(1000).map { it.version }.distinct()
+            if (history != null) refreshVersions = false
         }
     }
 
@@ -182,9 +192,16 @@ class BundleDiscoveryViewModel(
     private var currentQueryKey: String = ""
     private var currentApiHost: String? = null
     private var nextOffset: Int = 0
-    private var refreshToken: Int = 0
+    var refreshToken by mutableStateOf(0)
+        private set
     private var bundleDatasetGeneration: Int = 0
-    private var isFirstPageRefreshInProgress: Boolean = false
+    var isFirstPageRefreshInProgress by mutableStateOf(false)
+        private set
+    var isPreview by mutableStateOf(false)
+        private set
+    var retrySeconds by mutableStateOf<Int?>(null)
+        private set
+    private var loadMoreAfterRefresh = false
     private var importProgressSnapshot by mutableStateOf<Map<String, PatchBundleRepository.DiscoveryImportProgress>>(emptyMap())
     private var queuedImportSnapshot by mutableStateOf<Set<String>>(emptySet())
     private val localQueuedKeys = mutableStateMapOf<String, Boolean>()
@@ -209,14 +226,7 @@ class BundleDiscoveryViewModel(
     }
 
     private fun refreshDebounced() {
-        refreshJob?.cancel()
-        pageJob?.cancel()
-        refreshToken++
-        isFirstPageRefreshInProgress = false
-        isLoadingMore = false
-        // Hide the previous filter's results while the user's input settles.
-        bundles = null
-        apps = null
+        cancelRefresh()
         isLoading = true
         refreshJob = viewModelScope.launch {
             delay(450)
@@ -225,48 +235,110 @@ class BundleDiscoveryViewModel(
         }
     }
 
-    fun refresh(force: Boolean = false) {
+    fun cancelRefresh() {
+        refreshToken++
         refreshJob?.cancel()
+        refreshJob = null
         pageJob?.cancel()
+        pageJob = null
+        currentQueryKey = ""
         isFirstPageRefreshInProgress = false
+        loadMoreAfterRefresh = false
+        isLoadingMore = false
+        isLoading = false
+        canLoadMore = false
+        retrySeconds = null
+        isPreview = false
+        errorMessage = null
+        bundles = null
+        apps = null
+    }
+
+    private suspend fun showRetry(token: Int, seconds: Int) {
+        withContext(Dispatchers.Main.immediate) {
+            if (token == refreshToken) retrySeconds = seconds
+        }
+    }
+
+    fun refresh(force: Boolean = false) {
+        if (force) {
+            if (versionsSource == filters.sourceUrl) versionJob?.cancel() else clearVersions()
+            refreshVersions = true
+            refreshSources = true
+        }
+        cancelRefresh()
         val requestedFilters = filters
         val appsTab = isAppsTab
         val key = "$appsTab|${json.encodeToString(requestedFilters)}"
         currentQueryKey = key
-        val token = ++refreshToken
-        val cached = bundleCache[key] ?: withDiskCache(key)
-        bundles = cached?.bundles
-        apps = cached?.apps
-        nextOffset = cached?.nextOffset ?: 0
-        canLoadMore = cached?.canLoadMore ?: true
+        val token = refreshToken
         currentApiHost = ExternalBundlesEndpoints.REGISTRY_HOST
-        errorMessage = null
-        isLoadingMore = false
-        if (!force && cached != null && System.currentTimeMillis() - cached.loadedAt in 0 until CACHE_TTL_MS) {
-            isLoading = false
-            return
-        }
         isFirstPageRefreshInProgress = true
-        isLoading = cached == null
+        isLoading = true
         pageJob = viewModelScope.launch {
-            try {
-                val pageBundles = if (!appsTab) api.getBundles(filters = requestedFilters,
-                    limit = PAGE_SIZE, forceRefresh = force).getOrThrow().bundles else null
-                val pageApps = if (appsTab) api.getApps(requestedFilters,
-                    forceRefresh = force).getOrThrow() else null
-                if (token != refreshToken) return@launch
-                if (pageBundles == null && pageApps == null) {
-                    errorMessage = app.getString(R.string.patch_bundle_discovery_error)
-                    canLoadMore = cached?.canLoadMore ?: false
+            val cached = bundleCache[key] ?: withContext(Dispatchers.IO) { loadDiskCache(key) }
+            if (token != refreshToken) return@launch
+            if (cached != null) {
+                bundleCache[key] = cached
+                bundles = cached.bundles
+                apps = cached.apps
+                nextOffset = cached.nextOffset
+                canLoadMore = cached.canLoadMore
+                isLoading = false
+                // Bundle filters share an index. Check its generation even for a fresh page.
+                if (appsTab && !force && System.currentTimeMillis() - cached.loadedAt in 0 until CACHE_TTL_MS) {
+                    isFirstPageRefreshInProgress = false
                     return@launch
                 }
+            }
+            try {
+                // A saved index can outlive the exact page. Never page or persist a preview.
+                if (!appsTab && cached == null) {
+                    val saved = api.savedBundles(requestedFilters)
+                    if (token != refreshToken) return@launch
+                    if (saved != null) {
+                        bundles = saved
+                        canLoadMore = false
+                        isLoading = false
+                    }
+                }
+                val page = if (!appsTab) api.getBundles(
+                    filters = requestedFilters, limit = PAGE_SIZE, forceRefresh = force,
+                    onPreview = { preview ->
+                        withContext(Dispatchers.Main.immediate) {
+                            if (token == refreshToken && bundles == null && preview.bundles.isNotEmpty()) {
+                                bundles = preview.bundles
+                                isPreview = true
+                                canLoadMore = false
+                                isLoading = false
+                            }
+                        }
+                    },
+                    onRetry = { showRetry(token, it) }
+                ).getOrThrow() else null
+                val pageBundles = page?.bundles
+                val appsPage = if (appsTab) api.getAppsPage(requestedFilters,
+                    forceRefresh = force).getOrThrow() else null
+                val pageApps = appsPage?.apps
+                if (token != refreshToken) return@launch
+                isPreview = false
+                retrySeconds = null
+                // The selected source's non-Latest filters already fetched the full picker index.
+                if (page != null && requestedFilters.sourceUrl.isNotBlank() && requestedFilters.release != "latest") {
+                    refreshVersions = false
+                }
+                if (!force && page?.catalogGeneration != null && cached != null &&
+                    cached.catalogGeneration == page.catalogGeneration &&
+                    cached.bundles.take(PAGE_SIZE) == pageBundles &&
+                    System.currentTimeMillis() - cached.loadedAt in 0 until CACHE_TTL_MS) return@launch
                 invalidatePatchState()
                 val size = pageBundles?.size ?: pageApps.orEmpty().size
                 val entry = BundleCacheEntry(
                     bundles = pageBundles.orEmpty(), apps = pageApps.orEmpty(),
                     loadedAt = System.currentTimeMillis(), nextOffset = size,
                     canLoadMore = size >= PAGE_SIZE, forceNextPages = force,
-                    schemaVersion = BUNDLE_CACHE_SCHEMA_VERSION
+                    schemaVersion = BUNDLE_CACHE_SCHEMA_VERSION,
+                    catalogGeneration = page?.catalogGeneration ?: appsPage?.catalogGeneration
                 )
                 bundleCache[key] = entry
                 bundles = entry.bundles
@@ -277,25 +349,63 @@ class BundleDiscoveryViewModel(
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                if (token == refreshToken) {
-                    errorMessage = app.getString(R.string.patch_bundle_discovery_error) +
-                        (app.networkWarningMessage(error) ?: error.message?.let { app.catalogErrorMessage(it) })
-                            ?.let { "\n$it" }.orEmpty()
-                    canLoadMore = cached?.canLoadMore ?: false
+                if (token != refreshToken) return@launch
+                retrySeconds = null
+                // Prefer the authoritative scoped index, not an older page for this sort.
+                // The separate global fallback can only extend an exact page of the same generation.
+                val scoped = if (!appsTab && cached != null) api.savedScopedPage(requestedFilters) else null
+                val saved = when {
+                    appsTab -> null
+                    scoped != null -> scoped.bundles
+                    cached == null -> api.savedBundles(requestedFilters) ?: bundles.takeUnless { isPreview }
+                    cached.canLoadMore && cached.catalogGeneration != null ->
+                        api.savedBundles(requestedFilters, cached.catalogGeneration)
+                            ?.takeIf { it.take(cached.bundles.size) == cached.bundles }
+                    else -> null
+                }
+                if (token != refreshToken) return@launch
+                val reason = app.networkWarningMessage(error) ?: error.message?.let { app.catalogErrorMessage(it) }
+                    ?: app.getString(R.string.patch_bundle_discovery_error)
+                if (saved != null) {
+                    isPreview = false
+                    if (saved != bundles) invalidatePatchState()
+                    bundles = saved
+                }
+                errorMessage = if (saved != null || cached != null) {
+                    app.getString(R.string.discovery_saved_catalog, reason)
+                } else reason
+                // A later network page cannot be spliced into this older result set.
+                canLoadMore = false
+                if (cached != null && scoped != null && cached.catalogGeneration != scoped.catalogGeneration) {
+                    // Replace the stale page on disk too, but never mark an offline read as fresh.
+                    val replacement = cached.copy(bundles = scoped.bundles.take(PAGE_SIZE), loadedAt = 0,
+                        nextOffset = minOf(PAGE_SIZE, scoped.bundles.size), canLoadMore = scoped.bundles.size > PAGE_SIZE,
+                        catalogGeneration = scoped.catalogGeneration, forceNextPages = false,
+                        schemaVersion = BUNDLE_CACHE_SCHEMA_VERSION)
+                    bundleCache[key] = replacement
+                    withContext(Dispatchers.IO) { persistDiskCache(key, replacement) }
                 }
             } finally {
                 if (token == refreshToken) {
                     isLoading = false
                     isFirstPageRefreshInProgress = false
+                    retrySeconds = null
+                    if (loadMoreAfterRefresh) {
+                        loadMoreAfterRefresh = false
+                        loadMore()
+                    }
                 }
             }
         }
     }
 
-    private fun withDiskCache(key: String) = loadDiskCache(key)?.also { bundleCache[key] = it }
-
     fun loadMore() {
-        if (isLoading || isFirstPageRefreshInProgress || !canLoadMore || isLoadingMore) return
+        if (isLoading || !canLoadMore || isLoadingMore) return
+        if (isFirstPageRefreshInProgress) {
+            // A matching cached page won't change the visible rows or trigger another scroll event.
+            loadMoreAfterRefresh = true
+            return
+        }
         pageJob = viewModelScope.launch { loadNextPageInternal() }
     }
 
@@ -625,13 +735,38 @@ class BundleDiscoveryViewModel(
         val force = bundleCache[key]?.forceNextPages == true
         isLoadingMore = true
         return try {
-            val pageBundles = if (!appsTab) api.getBundles(filters = requestedFilters,
-                limit = PAGE_SIZE, offset = offset, forceRefresh = force).getOrNull()?.bundles else null
-            val pageApps = if (appsTab) api.getApps(requestedFilters, offset,
+            val page = if (!appsTab) api.getBundles(filters = requestedFilters,
+                limit = PAGE_SIZE, offset = offset, forceRefresh = force,
+                onRetry = { showRetry(token, it) }).getOrNull() else null
+            val pageBundles = page?.bundles
+            val appsPage = if (appsTab) api.getAppsPage(requestedFilters, offset,
                 forceRefresh = force).getOrNull() else null
+            val pageApps = appsPage?.apps
             if (token != refreshToken || key != currentQueryKey) return false
+            if (page != null && page.catalogGeneration != bundleCache[key]?.catalogGeneration) {
+                refresh()
+                return false
+            }
+            if (appsPage != null) {
+                val known = bundleCache[key]?.catalogGeneration
+                if (known != null && appsPage.catalogGeneration != null &&
+                    appsPage.catalogGeneration != known) {
+                    bundleCache[key]?.let { bundleCache[key] = it.copy(loadedAt = 0) }
+                    refresh(force = true)
+                    return false
+                }
+            }
             if (pageBundles == null && pageApps == null) {
-                errorMessage = app.getString(R.string.patch_bundle_discovery_error)
+                val generation = bundleCache[key]?.catalogGeneration
+                val saved = if (!appsTab && generation != null) api.savedBundles(requestedFilters, generation) else null
+                if (token != refreshToken || key != currentQueryKey) return false
+                val reason = app.getString(R.string.patch_bundle_discovery_error)
+                val shown = bundles.orEmpty()
+                if (saved != null && saved.size > shown.size && saved.take(shown.size) == shown) {
+                    bundles = saved
+                    nextOffset = saved.size
+                    errorMessage = app.getString(R.string.discovery_saved_catalog, reason)
+                } else errorMessage = reason
                 canLoadMore = false
                 return false
             }
@@ -641,7 +776,9 @@ class BundleDiscoveryViewModel(
                 apps = (apps.orEmpty() + pageApps.orEmpty()).distinctBy { it.name },
                 loadedAt = bundleCache[key]?.loadedAt ?: System.currentTimeMillis(),
                 nextOffset = offset + size, canLoadMore = size >= PAGE_SIZE,
-                forceNextPages = force, schemaVersion = BUNDLE_CACHE_SCHEMA_VERSION
+                forceNextPages = force, schemaVersion = BUNDLE_CACHE_SCHEMA_VERSION,
+                catalogGeneration = page?.catalogGeneration ?: appsPage?.catalogGeneration
+                    ?: bundleCache[key]?.catalogGeneration
             )
             bundleCache[key] = entry
             bundles = entry.bundles
@@ -651,7 +788,10 @@ class BundleDiscoveryViewModel(
             withContext(Dispatchers.IO) { persistDiskCache(key, entry) }
             size > 0
         } finally {
-            if (token == refreshToken) isLoadingMore = false
+            if (token == refreshToken) {
+                isLoadingMore = false
+                retrySeconds = null
+            }
         }
     }
 
@@ -675,12 +815,9 @@ class BundleDiscoveryViewModel(
         patchesError.clear()
     }
 
-    suspend fun fetchLatestBundle(
-        bundle: ExternalBundleSnapshot,
-        prerelease: Boolean
-    ): ExternalBundleSnapshot? = withContext(Dispatchers.IO) {
-        api.getLatestBundleForSource(bundleSourceUrl(bundle), prerelease).getOrNull()
-    }
+    suspend fun fetchLatestBundle(bundle: ExternalBundleSnapshot): ExternalBundleSnapshot? =
+        api.getLatestBundleForSource(bundleSourceUrl(bundle), prerelease = null, forceRefresh = true)
+            .getOrNull()?.takeIf { !it.downloadUrl.isNullOrBlank() && it.version.isNotBlank() }
 
     @Serializable
     private data class BundleCacheEntry(
@@ -690,6 +827,7 @@ class BundleDiscoveryViewModel(
         val nextOffset: Int = 0,
         val canLoadMore: Boolean = true,
         val forceNextPages: Boolean = false,
+        val catalogGeneration: String? = null,
         val schemaVersion: Int = 0
     )
 
@@ -720,8 +858,14 @@ class BundleDiscoveryViewModel(
         if (!file.exists()) return null
         return runCatching {
             json.decodeFromString<BundleCacheEntry>(file.readText())
-        }.getOrNull()?.takeIf { entry ->
-            entry.schemaVersion == BUNDLE_CACHE_SCHEMA_VERSION
+        }.getOrNull()?.let { entry ->
+            when (entry.schemaVersion) {
+                BUNDLE_CACHE_SCHEMA_VERSION -> entry
+                // Pre-index offsets cannot be continued against a different catalog generation.
+                5 -> entry.copy(loadedAt = 0, canLoadMore = false, forceNextPages = false, catalogGeneration = null,
+                    schemaVersion = BUNDLE_CACHE_SCHEMA_VERSION)
+                else -> null
+            }
         }
     }
 
@@ -738,7 +882,8 @@ class BundleDiscoveryViewModel(
 
     private companion object {
         const val PAGE_SIZE = 30
-        const val BUNDLE_CACHE_SCHEMA_VERSION = 5
+        // Latest offsets count sources, not individual channel rows.
+        const val BUNDLE_CACHE_SCHEMA_VERSION = 6
         const val CACHE_TTL_MS = 15 * 60 * 1000L
         val ANY_CHANNEL_QUERY = Regex("(?:[?&])channel=any(?:&|$)", RegexOption.IGNORE_CASE)
         val SHA256_HEX = Regex("^[0-9a-fA-F]{64}$")

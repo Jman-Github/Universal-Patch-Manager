@@ -2694,6 +2694,11 @@ Details: %2$s</string>
     <string name="runtime_signer_unreadable">Failed to read signer for %1$s</string>
     <string name="catalog_request_timeout">Catalog request timed out</string>
     <string name="catalog_unavailable">Catalog unavailable. Try again later.</string>
+    <string name="discovery_saved_catalog">Showing saved results. %1$s</string>
+    <string name="discovery_refreshing_saved">Showing saved results while checking for updates.</string>
+    <string name="discovery_preview">Partial results may be outdated. Loading the full catalog…</string>
+    <string name="discovery_preview_failed">Could not load the full catalog. These partial results may be outdated.</string>
+    <string name="discovery_retry_delay">Retrying in %1$d s.</string>
     <string name="catalog_search_budget_exceeded">Catalog search exceeded its request budget</string>
     <string name="catalog_response_missing_data">GraphQL response missing data</string>
     <string name="catalog_request_failed">Catalog request failed</string>

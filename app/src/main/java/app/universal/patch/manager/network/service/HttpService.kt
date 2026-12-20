@@ -19,6 +19,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.isSuccess
+import io.ktor.util.AttributeKey
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
@@ -39,6 +40,20 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+// A background update's restrictions must not affect concurrent user-initiated reads.
+internal class CatalogRequestPolicy(val blockReason: suspend () -> String?) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<CatalogRequestPolicy>
+}
+
+internal class BundleRequestGuard(val check: suspend () -> Unit) {
+    companion object {
+        val Download = AttributeKey<BundleRequestGuard>("BundleDownloadGuard")
+        val Credential = AttributeKey<BundleRequestGuard>("BundleCredentialGuard")
+    }
+}
 
 /**
  * @author Aliucord Authors, DiamondMiner88
@@ -50,16 +65,45 @@ class HttpService(
     private val downloadWarning: (String, Throwable) -> Unit = { message, error ->
         Log.w("HttpService", message, error)
     },
+    private val guardedClient: HttpClient? = null,
+    private val retryWarning: (String) -> Unit = { Log.w("HttpService", it) },
 ) {
+    // This client disables both automatic redirect handlers. Its Send plugin rechecks each hop.
+    @PublishedApi
+    internal val guarded: HttpService by lazy {
+        HttpService(json, checkNotNull(guardedClient), isOnline, downloadWarning, retryWarning = retryWarning)
+    }
+
+    @PublishedApi
+    internal fun HttpRequestBuilder.guardRedirects(check: suspend () -> Unit) {
+        attributes.put(BundleRequestGuard.Download, BundleRequestGuard(check))
+    }
+
+    @PublishedApi
+    internal suspend fun requestGuard(explicit: (suspend () -> Unit)?): (suspend () -> Unit)? {
+        val policy = kotlinx.coroutines.currentCoroutineContext()[CatalogRequestPolicy] ?: return explicit
+        return {
+            explicit?.invoke()
+            policy.blockReason()?.let { throw IOException(it) }
+            Unit
+        }
+    }
+
     suspend inline fun <reified T> request(
         sensitive: Boolean = false,
+        noinline beforeRequest: (suspend () -> Unit)? = null,
         crossinline builder: HttpRequestBuilder.() -> Unit = {}
     ): APIResponse<T> {
+        val guard = requestGuard(beforeRequest)
         var body: String? = null
         return try {
             runWith429Retry("request") {
+                // The network can change during Retry-After. Recheck outside transport error handling.
+                guard?.invoke()
                 try {
-                    val response = http.request {
+                    val transport = if (guard == null) http else guarded.http
+                    val response = transport.request {
+                        if (guard != null) guardRedirects(guard)
                         builder()
                     }
 
@@ -211,8 +255,17 @@ class HttpService(
         saveLocation: File,
         threads: Int = DEFAULT_DOWNLOAD_THREADS,
         builder: suspend HttpRequestBuilder.() -> Unit,
+        beforeRequest: (suspend () -> Unit)? = null,
         onProgress: ((bytesRead: Long, contentLength: Long?) -> Unit)? = null
     ) {
+        if (beforeRequest != null) {
+            // Rebuild the policy for every probe, range and retry, including redirect hops.
+            return guarded.downloadToFile(saveLocation, threads, builder = {
+                beforeRequest()
+                guardRedirects(beforeRequest)
+                builder()
+            }, onProgress = onProgress)
+        }
         withContext(Dispatchers.IO) {
             val destination = saveLocation.absoluteFile
             destination.parentFile?.mkdirs()
@@ -275,7 +328,7 @@ class HttpService(
             } catch (t: TooManyRequestsException) {
                 if (attempt >= MAX_RETRY_ATTEMPTS) throw t
                 val wait = (t.retryAfterMillis ?: delayMs).coerceAtMost(MAX_RETRY_DELAY_MS)
-                Log.w(tag, "$operationName hit HTTP 429 (attempt $attempt/$MAX_RETRY_ATTEMPTS), retrying in ${wait}ms")
+                retryWarning("$operationName hit HTTP 429 (attempt $attempt/$MAX_RETRY_ATTEMPTS), retrying in ${wait}ms")
                 delay(wait)
                 delayMs = (delayMs * 2).coerceAtMost(MAX_RETRY_DELAY_MS)
             }

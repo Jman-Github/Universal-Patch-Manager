@@ -24,7 +24,7 @@ data class GitLabReleaseLinks(val self: String? = null)
 
 @Serializable
 data class GitLabReleaseAssets(
-    val links: List<GitLabReleaseLink> = emptyList()
+    val links: List<GitLabReleaseLink>? = null
 )
 
 @Serializable

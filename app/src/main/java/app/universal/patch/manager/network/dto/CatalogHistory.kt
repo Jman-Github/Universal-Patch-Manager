@@ -24,7 +24,7 @@ data class HistoricalRelease(
 data class HistoricalReleasePage(
     val generation: String,
     @SerialName("next_cursor") val nextCursor: String? = null,
-    val data: List<HistoricalRelease> = emptyList(),
+    val data: List<HistoricalRelease>,
 )
 
 @Serializable
@@ -41,7 +41,7 @@ data class HistoricalReleaseData(
 @Serializable
 data class HistoricalBundlesData(
     @SerialName("catalog_generation") val generation: String,
-    @SerialName("historical_bundles") val bundles: List<BundleNode> = emptyList(),
+    @SerialName("historical_bundles") val bundles: List<BundleNode>,
 )
 
 @Serializable

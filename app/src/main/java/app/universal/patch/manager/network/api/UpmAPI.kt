@@ -68,10 +68,12 @@ class UpmAPI(
         }
     }
 
-    private suspend inline fun <reified T> githubRequest(config: RepoConfig, path: String): APIResponse<T> {
+    private suspend inline fun <reified T> githubRequest(
+        config: RepoConfig, path: String, noinline beforeRequest: (suspend () -> Unit)? = null
+    ): APIResponse<T> {
         val normalizedPath = path.trimStart('/')
         val pat = prefs.gitHubPat.get()
-        return client.request {
+        return client.request(sensitive = pat.isNotBlank(), beforeRequest = beforeRequest) {
             pat.takeIf { it.isNotBlank() }?.let { header("Authorization", "Bearer $it") }
             url("${config.apiBase}/$normalizedPath")
         }
@@ -205,11 +207,12 @@ class UpmAPI(
         repoUrl: String,
         prerelease: Boolean? = null,
         limit: Int = 20,
-        tagPrefix: String? = null
+        tagPrefix: String? = null,
+        beforeRequest: (suspend () -> Unit)? = null
     ): APIResponse<List<GitHubRelease>> {
         val target = limit.coerceAtLeast(1)
         val history = mutableListOf<GitHubRelease>()
-        return findInRepositoryReleases(repoUrl, prerelease, target.coerceIn(20, 100), tagPrefix) { page ->
+        return findInRepositoryReleases(repoUrl, prerelease, target.coerceIn(20, 100), tagPrefix, beforeRequest) { page ->
             history += page.take(target - history.size)
             Unit.takeIf { history.size == target }
         }.transform { history.toList() }
@@ -217,22 +220,28 @@ class UpmAPI(
 
     internal suspend fun <T : Any> findInRepositoryReleases(
         repoUrl: String, prerelease: Boolean?, pageSize: Int, tagPrefix: String? = null,
+        beforeRequest: (suspend () -> Unit)? = null,
         select: suspend (List<GitHubRelease>) -> T?,
     ): APIResponse<T?> {
         val config = runCatching { parseRepoUrl(repoUrl) }
             .getOrElse { return APIResponse.Failure(APIFailure(it, null)) }
         return scanRepositoryReleasePages(pageSize, prerelease, tagPrefix, fetch = { page ->
-            githubRequest(config, "releases?per_page=$pageSize&page=$page")
+            githubRequest(config, "releases?per_page=$pageSize&page=$page", beforeRequest)
         }, select = select)
     }
+
+    // GitHub's latest download link follows the designated release, not list order.
+    internal suspend fun getLatestRepositoryRelease(repoUrl: String): APIResponse<GitHubRelease> =
+        githubRequest(parseRepoUrl(repoUrl), "releases/latest")
 
     suspend fun getRepositoryReleaseByTag(
         repoUrl: String,
         tag: String,
+        beforeRequest: (suspend () -> Unit)? = null,
     ): APIResponse<GitHubRelease> {
         val config = runCatching { parseRepoUrl(repoUrl) }
             .getOrElse { return APIResponse.Failure(APIFailure(it, null)) }
-        return githubRequest(config, "releases/tags/${Uri.encode(tag)}")
+        return githubRequest(config, "releases/tags/${Uri.encode(tag)}", beforeRequest)
     }
 
     suspend fun getContributors(): APIResponse<List<ReVancedGitRepository>> {

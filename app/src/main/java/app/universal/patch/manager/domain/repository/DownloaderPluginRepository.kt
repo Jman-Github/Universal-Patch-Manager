@@ -26,11 +26,14 @@ import app.universal.patch.manager.data.platform.NetworkInfo
 import app.universal.patch.manager.data.room.AppDatabase
 import app.universal.patch.manager.data.room.plugins.TrustedDownloaderPlugin
 import app.universal.patch.manager.domain.manager.PreferencesManager
+import app.universal.patch.manager.domain.manager.migrateManagerPluginSources
+import app.universal.patch.manager.domain.manager.migrateManagerRepositoryUrl
 import app.universal.patch.manager.network.api.UpmAPI
 import app.universal.patch.manager.network.api.successOrThrow
 import app.universal.patch.manager.network.downloader.ApkDownloadHelperContract
 import app.universal.patch.manager.network.downloader.DownloaderPluginSourceEntry
 import app.universal.patch.manager.network.downloader.DownloaderPluginSourceState
+import app.universal.patch.manager.network.downloader.PendingDownloaderRestore
 import app.universal.patch.manager.network.downloader.DownloaderPluginState
 import app.universal.patch.manager.network.downloader.LoadedDownloaderPlugin
 import app.universal.patch.manager.network.downloader.ParceledDownloaderData
@@ -225,12 +228,8 @@ class DownloaderPluginRepository(
                 }
             }
         val managedHelperPackages = managedSources.values.mapNotNullTo(mutableSetOf()) { source ->
-            when (val state = source.state) {
-                is DownloaderPluginSourceState.State.HelperApp -> state.packageName
-                is DownloaderPluginSourceState.State.Untrusted ->
-                    state.packageName.takeIf { state.helperApp }
-                else -> null
-            }
+            // An unapproved archive does not control an independently approved installed helper.
+            (source.state as? DownloaderPluginSourceState.State.HelperApp)?.packageName
         }
         val trustedStandaloneHelpers = withContext(Dispatchers.IO) { readTrustedApkDownloadHelpers() }
         val trustedHelpers = apkDownloadHelpers.filter { helper ->
@@ -324,9 +323,12 @@ class DownloaderPluginRepository(
     ): Int = updateCheckMutex.withLock {
         withContext(Dispatchers.IO) {
             val importRequest = parseImportUrl(rawUrl)
-            val importedEntries = importSourceEntries(importRequest, onProgress)
-            reload()
-            importedEntries.size
+            try {
+                importSourceEntries(importRequest, onProgress).size
+            } finally {
+                // A later asset can fail after an earlier one was committed.
+                withContext(NonCancellable) { reload() }
+            }
         }
     }
 
@@ -335,14 +337,27 @@ class DownloaderPluginRepository(
         onProgress: ((RuntimeDownloadProgress) -> Unit)? = null
     ) = updateCheckMutex.withLock {
         withContext(Dispatchers.IO) {
-            val entries = readSourceEntries().toMutableList()
-            val index = entries.indexOfFirst { it.id == id }
-            if (index == -1) return@withContext
+            val entry = readSourceEntries().singleOrNull { it.id == id } ?: return@withContext
+            updateEntry(entry, onProgress = onProgress, allowFrozenChoice = false)
+            withContext(NonCancellable) { reload() }
+        }
+    }
 
-            val updatedEntry = updateEntry(entries[index], force = true, onProgress = onProgress)
-            entries[index] = updatedEntry
-            writeSourceEntries(entries)
-            reload()
+    /** Catalog repair must not advance a frozen source like an explicit Settings update. */
+    suspend fun repairSource(
+        id: String,
+        onProgress: ((RuntimeDownloadProgress) -> Unit)? = null
+    ) = updateCheckMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val entry = readSourceEntries().singleOrNull { it.id == id } ?: return@withContext
+            val state = sourceStates.value[id]?.state
+            if (sourceFile(entry).isFile && state !is DownloaderPluginSourceState.State.Failed) return@withContext
+            require(entry.repoUrl.matches(downloaderRepository) && entry.versionKey?.startsWith("local:") != true)
+            val pin = entry.restorePin()
+            val release = if (pin != null) releaseForTag(entry.repoUrl, pin.substringBefore(':'))
+                else latestReleaseFor(entry.repoUrl, if (entry.latest) null else entry.prerelease)
+            updateEntry(entry, selectedRelease = release, pin = pin, onProgress = onProgress)
+            withContext(NonCancellable) { reload() }
         }
     }
 
@@ -410,7 +425,19 @@ class DownloaderPluginRepository(
             val signatureHex = archiveSignatureHex(packageInfo)
             entries[index] = entry.copy(
                 trustedSignatureHex = signatureHex,
-                trustedAsHelperApp = ApkDownloadHelperContract.isHelperArchive(file, packageInfo)
+                trustedAsHelperApp = ApkDownloadHelperContract.isHelperArchive(file, packageInfo),
+                // Approval satisfies the verification pin; keep only the local sibling link
+                // so a B-only backup cannot drop the working local row on reimport.
+                pendingRestore = entry.pendingRestore?.takeIf { it.retainedSiblingId != null }?.copy(
+                    expectedSignatureHex = null,
+                    expectHelper = false,
+                    approvedFilename = null,
+                    approvedVersionKey = null,
+                    requestedVersionKey = null,
+                    requestedAutoUpdate = null,
+                    requestedLatest = null,
+                    requestedPrerelease = null
+                )
             )
             writeSourceEntries(entries)
             reload()
@@ -424,11 +451,21 @@ class DownloaderPluginRepository(
             if (index == -1) return@withContext
 
             val entry = entries[index]
-            if (entry.trustedSignatureHex == null) return@withContext
+            if (entry.trustedSignatureHex == null && entry.pendingRestore == null) return@withContext
 
             entries[index] = entry.copy(
                 trustedSignatureHex = null,
-                trustedAsHelperApp = false
+                trustedAsHelperApp = false,
+                pendingRestore = entry.pendingRestore?.takeIf { it.retainedSiblingId != null }?.copy(
+                    expectedSignatureHex = null,
+                    expectHelper = false,
+                    approvedFilename = null,
+                    approvedVersionKey = null,
+                    requestedVersionKey = null,
+                    requestedAutoUpdate = null,
+                    requestedLatest = null,
+                    requestedPrerelease = null
+                )
             )
             writeSourceEntries(entries)
             reload()
@@ -438,7 +475,12 @@ class DownloaderPluginRepository(
     suspend fun setSourceAutoUpdate(id: String, enabled: Boolean) = updateCheckMutex.withLock {
         withContext(Dispatchers.IO) {
             val entries = readSourceEntries().map { entry ->
-                if (entry.id == id) entry.copy(autoUpdate = enabled) else entry
+                if (entry.id == id) entry.copy(
+                    autoUpdate = enabled,
+                    pendingRestore = entry.pendingRestore?.let { pending ->
+                        if (pending.requestedVersionKey != null) pending.copy(requestedAutoUpdate = enabled) else pending
+                    }
+                ) else entry
             }
             writeSourceEntries(entries)
             reload()
@@ -450,7 +492,10 @@ class DownloaderPluginRepository(
             val entries = readSourceEntries().map { entry ->
                 if (entry.id == id) {
                     entry.copy(
-                        latest = enabled
+                        latest = enabled,
+                        pendingRestore = entry.pendingRestore?.let { pending ->
+                            if (pending.requestedVersionKey != null) pending.copy(requestedLatest = enabled) else pending
+                        }
                     )
                 } else {
                     entry
@@ -464,7 +509,12 @@ class DownloaderPluginRepository(
     suspend fun setSourcePrerelease(id: String, enabled: Boolean) = updateCheckMutex.withLock {
         withContext(Dispatchers.IO) {
             val entries = readSourceEntries().map { entry ->
-                if (entry.id == id) entry.copy(prerelease = enabled) else entry
+                if (entry.id == id) entry.copy(
+                    prerelease = enabled,
+                    pendingRestore = entry.pendingRestore?.let { pending ->
+                        if (pending.requestedVersionKey != null) pending.copy(requestedPrerelease = enabled) else pending
+                    }
+                ) else entry
             }
             writeSourceEntries(entries)
             reload()
@@ -472,10 +522,322 @@ class DownloaderPluginRepository(
     }
 
     private val updateCheckMutex = Mutex()
+
+    /** Backups contain source metadata, not the managed APKs. Restore is not an automatic update. */
+    suspend fun importSettingsWithDownloaderRestore(
+        settings: PreferencesManager.SettingsSnapshot,
+        applySettings: suspend (PreferencesManager.SettingsSnapshot) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        // Standalone helper approvals belong to this device, even for a settings-only import.
+        val localTrust = settings.copy(trustedApkDownloadHelpersJson = null)
+        val raw = settings.downloaderPluginSourcesJson ?: return@withContext applySettings(localTrust)
+        updateCheckMutex.withLock {
+            val imported = if (raw.isBlank()) emptyList() else
+                json.decodeFromString<List<DownloaderPluginSourceEntry>>(migrateManagerPluginSources(raw)).map { row ->
+                    // Re-exported restores describe the requested APK, not the displaced local approval.
+                    val pending = row.pendingRestore
+                    val requested = pending?.takeIf { it.requestedVersionKey != null }
+                    row.copy(
+                        versionKey = pending?.requestedVersionKey ?: row.versionKey,
+                        trustedSignatureHex = pending?.expectedSignatureHex ?: row.trustedSignatureHex,
+                        autoUpdate = requested?.requestedAutoUpdate ?: row.autoUpdate,
+                        latest = requested?.requestedLatest ?: row.latest,
+                        prerelease = requested?.requestedPrerelease ?: row.prerelease
+                    )
+                }
+            val local = readSourceEntries().map { it.copy(repoUrl = migrateManagerRepositoryUrl(it.repoUrl)) }
+            // Match exact repository spellings first, as in importSourceEntries. An alias
+            // can reuse a local APK and its trust only when both sides are unambiguous.
+            fun identity(source: DownloaderPluginSourceEntry, aliases: Boolean): Pair<String, String> {
+                if (source.repoUrl.isBlank()) return "" to source.assetSelector
+                val repo = if (aliases) downloaderRepositoryKey(source.repoUrl) else source.repoUrl
+                return repo to canonicalAssetSelector(source.assetSelector)
+            }
+            val exact = local.groupBy { identity(it, false) }
+            val aliases = local.groupBy { identity(it, true) }
+            val incoming = imported.groupingBy { identity(it, true) }.eachCount()
+            val incomingExact = imported.groupingBy { identity(it, false) }.eachCount()
+            val incomingAssets = imported.groupingBy { identity(it, true) to it.versionKey }.eachCount()
+            val incomingFiles = imported.groupingBy { identity(it, true) to it.versionKey?.substringAfter(':') }.eachCount()
+            val localIds = local.mapTo(mutableSetOf()) { it.id }
+            val entries = imported.map { desired ->
+                // A backup ID is not evidence that the APK in that directory belongs to this source.
+                val file = sourceFile(desired)
+                val key = identity(desired, true)
+                val spelling = identity(desired, false)
+                val candidates = exact[spelling].orEmpty()
+                // Exact keys take priority over filename matches, independent of backup order.
+                val filename = desired.versionKey?.substringAfter(':')
+                fun canReuse(source: DownloaderPluginSourceEntry): Boolean {
+                    val old = source.versionKey ?: return true
+                    if (old != desired.versionKey && (key to old) in incomingAssets) return false
+                    if (old.substringAfter(':') != filename && (key to old.substringAfter(':')) in incomingFiles) return false
+                    val requested = desired.versionKey ?: return true
+                    if (old == requested || old.substringAfter(':') == filename) return true
+                    if (aliases[key]?.size != 1 || incoming[key] != 1) return false
+                    // Losing the APK does not make two different files on one tag the same source.
+                    return old.substringBefore(':') != requested.substringBefore(':')
+                }
+                val existing = candidates.singleOrNull { desired.versionKey != null && it.versionKey == desired.versionKey }
+                    ?: desired.versionKey?.takeIf { incomingAssets[key to it] == 1 }?.let { version ->
+                        aliases[key]?.singleOrNull { it.versionKey == version }
+                    }
+                    ?: filename?.takeIf { incomingFiles[key to it] == 1 }?.let { name ->
+                        aliases[key]?.singleOrNull { it.versionKey?.substringAfter(':') == name && canReuse(it) }
+                    }
+                    ?: candidates.singleOrNull()?.takeIf { incomingExact[spelling] == 1 && canReuse(it) }
+                    ?: aliases[key]?.singleOrNull()?.takeIf { incoming[key] == 1 && canReuse(it) }
+                val remote = desired.repoUrl.matches(downloaderRepository) && desired.versionKey?.startsWith("local:") != true
+                val present = existing != null && sourceFile(existing).isFile
+                // Resolve damaged archives before the settings transaction. A failed reload or
+                // a later write must not lose the requested key or the helper requirement.
+                val needsRestore = remote && (existing == null || !present ||
+                    loadManagedSource(existing, emptyMap(), emptyMap()).state is DownloaderPluginSourceState.State.Failed)
+                // A different file can be a sibling even when the installed signer cannot authorize an upgrade.
+                val checkSibling = remote && !needsRestore && filename != null && existing?.versionKey != null &&
+                    existing.versionKey.substringAfter(':') != filename &&
+                    (desired.restorePin() == null || existing.trustedSignatureHex == null ||
+                        existing.trustedSignatureHex != desired.trustedSignatureHex)
+                val retainedSiblingId = existing?.pendingRestore?.retainedSiblingId
+                val pending = when {
+                    checkSibling -> PendingDownloaderRestore(
+                        expectedSignatureHex = desired.trustedSignatureHex,
+                        expectHelper = desired.trustedAsHelperApp || desired.pendingRestore?.expectHelper == true,
+                        requestedVersionKey = desired.versionKey,
+                        retainedSiblingId = retainedSiblingId,
+                        requestedAutoUpdate = desired.autoUpdate,
+                        requestedLatest = desired.latest,
+                        requestedPrerelease = desired.prerelease
+                    )
+                    !needsRestore -> existing?.pendingRestore?.takeIf { remote &&
+                        (it.requestedVersionKey == null || it.requestedVersionKey == desired.versionKey)
+                    }?.let { pending ->
+                        if (pending.requestedVersionKey == null) {
+                            val trusted = existing?.trustedSignatureHex != null
+                            pending.copy(
+                                expectedSignatureHex = if (trusted) pending.expectedSignatureHex
+                                    else desired.trustedSignatureHex
+                                        ?: desired.pendingRestore?.expectedSignatureHex ?: pending.expectedSignatureHex,
+                                expectHelper = if (trusted) pending.expectHelper
+                                    else desired.trustedAsHelperApp || desired.pendingRestore?.expectHelper == true,
+                                approvedFilename = if (trusted) pending.approvedFilename
+                                    else desired.pendingRestore?.approvedFilename,
+                                approvedVersionKey = if (trusted) pending.approvedVersionKey
+                                    else desired.pendingRestore?.approvedVersionKey,
+                                requestedAutoUpdate = null, requestedLatest = null, requestedPrerelease = null
+                            )
+                        }
+                        else pending.copy(
+                            expectedSignatureHex = desired.trustedSignatureHex
+                                ?: desired.pendingRestore?.expectedSignatureHex ?: pending.expectedSignatureHex,
+                            expectHelper = desired.trustedAsHelperApp ||
+                                desired.pendingRestore?.expectHelper == true,
+                            requestedAutoUpdate = desired.autoUpdate,
+                            requestedLatest = desired.latest,
+                            requestedPrerelease = desired.prerelease
+                        )
+                    }
+                    existing?.trustedSignatureHex != null -> existing.repairConstraints(desired)?.let { retained ->
+                        if (retainedSiblingId != null) retained.copy(retainedSiblingId = retainedSiblingId) else retained
+                    } ?: retainedSiblingId?.let { PendingDownloaderRestore(retainedSiblingId = it) }
+                    else -> PendingDownloaderRestore(
+                        desired.trustedSignatureHex ?: existing?.pendingRestore?.expectedSignatureHex,
+                        desired.trustedAsHelperApp || desired.pendingRestore?.expectHelper == true,
+                        requestedAutoUpdate = desired.pendingRestore?.requestedAutoUpdate,
+                        requestedLatest = desired.pendingRestore?.requestedLatest,
+                        requestedPrerelease = desired.pendingRestore?.requestedPrerelease,
+                        retainedSiblingId = retainedSiblingId
+                    )
+                }
+                when {
+                    existing != null -> desired.copy(
+                        id = existing.id,
+                        repoUrl = existing.repoUrl,
+                        versionKey = if (!needsRestore && present) existing.versionKey else desired.versionKey,
+                        // A backup cannot undo a local revocation or change the pinned signer.
+                        trustedSignatureHex = existing.trustedSignatureHex,
+                        trustedAsHelperApp = existing.trustedAsHelperApp,
+                        // A requested sibling keeps the working row's own policy until verification.
+                        autoUpdate = if (checkSibling) existing.autoUpdate else desired.autoUpdate,
+                        latest = if (checkSibling) existing.latest else desired.latest,
+                        prerelease = if (checkSibling) existing.prerelease else desired.prerelease,
+                        pendingRestore = pending
+                    )
+                    // A backup can identify the expected signer, not grant permission to run code.
+                    else -> desired.copy(
+                        id = if (file.exists() || desired.id in localIds) UUID.randomUUID().toString() else desired.id,
+                        trustedSignatureHex = null,
+                        trustedAsHelperApp = false,
+                        pendingRestore = pending
+                    )
+                }
+            }
+            require(entries.distinctBy { it.id }.size == entries.size) { "Duplicate downloader source identity" }
+            // A repeated restore must keep the local sibling saved alongside the verified pin.
+            // Only a local pending record can supply this link, never the incoming backup.
+            val retained = entries.mapNotNull { entry ->
+                entry.pendingRestore?.retainedSiblingId?.let { id -> aliases[identity(entry, true)]?.singleOrNull { it.id == id } }
+            }.distinctBy { it.id }.filterNot { sibling -> entries.any { it.id == sibling.id } }
+            applySettings(localTrust.copy(downloaderPluginSourcesJson = json.encodeToString(entries + retained)))
+            reload()
+
+            // A repository can publish several plugins in the same release.
+            val releases = mutableMapOf<Pair<String, String>, GitHubRelease>()
+            var changed = false
+            for ((index, entry) in entries.withIndex()) {
+                val source = sourceStates.value[entry.id] ?: continue
+                val desired = imported[index]
+                if (!desired.repoUrl.matches(downloaderRepository) ||
+                    desired.versionKey?.startsWith("local:") == true) continue
+                val pin = desired.restorePin()
+                val pendingChoice = source.entry.pendingRestore?.requestedVersionKey
+                if (pendingChoice == null) {
+                    if (source.state is DownloaderPluginSourceState.State.Untrusted) continue
+                    if (source.state !is DownloaderPluginSourceState.State.Failed &&
+                        sourceFile(source.entry).isFile && source.entry.trustedSignatureHex != desired.trustedSignatureHex) continue
+                    if (source.state !is DownloaderPluginSourceState.State.Missing &&
+                        source.state !is DownloaderPluginSourceState.State.Failed &&
+                        (pin == null || pin == source.entry.versionKey)) continue
+                }
+
+                try {
+                    currentCoroutineContext().ensureActive()
+                    if (!restoreNetworkAllowed()) {
+                        // A frozen sibling for an already approved signer still records the exact
+                        // requested choice so an offline restart can offer it in the catalog.
+                        val offlinePrior = source.entry
+                        val priorPending = offlinePrior.pendingRestore
+                        val retainedOnly = priorPending != null &&
+                            priorPending.requestedVersionKey == null && priorPending.retainedSiblingId != null
+                        if (pendingChoice == null && pin != null && desired.versionKey != null &&
+                            desired.versionKey != offlinePrior.versionKey &&
+                            (priorPending == null || retainedOnly) &&
+                            desired.versionKey.substringAfter(':') != offlinePrior.versionKey?.substringAfter(':') &&
+                            offlinePrior.trustedSignatureHex != null &&
+                            offlinePrior.trustedSignatureHex == desired.trustedSignatureHex) {
+                            val requested = PendingDownloaderRestore(
+                                expectedSignatureHex = desired.trustedSignatureHex,
+                                expectHelper = desired.trustedAsHelperApp || desired.pendingRestore?.expectHelper == true,
+                                requestedVersionKey = desired.versionKey,
+                                retainedSiblingId = priorPending?.retainedSiblingId,
+                                requestedAutoUpdate = desired.autoUpdate,
+                                requestedLatest = desired.latest,
+                                requestedPrerelease = desired.prerelease
+                            )
+                            writeSourceEntries(readSourceEntries().map {
+                                if (it.id == offlinePrior.id) it.copy(pendingRestore = requested) else it
+                            })
+                            changed = true
+                        }
+                        continue
+                    }
+                    val tag = pin?.substringBefore(':')
+                    val pendingChoiceSettings = entry.pendingRestore?.takeIf { it.requestedVersionKey != null }
+                    val requestedLatest = pendingChoiceSettings?.requestedLatest ?: entry.latest
+                    val requestedPrerelease = pendingChoiceSettings?.requestedPrerelease ?: entry.prerelease
+                    val channel = if (requestedLatest) null else requestedPrerelease
+                    val key = downloaderRepositoryKey(entry.repoUrl) to (tag?.let { "tag:$it" } ?: "channel:$channel")
+                    val release = releases.getOrPut(key) {
+                        if (tag != null) releaseForTag(entry.repoUrl, tag, ::requireRestoreNetwork)
+                        else latestReleaseFor(entry.repoUrl, channel, ::requireRestoreNetwork)
+                    }
+                    val prior = source.entry
+                    if (pendingChoice != null) {
+                        if (!release.hasSelectedSibling(prior)) {
+                            // A unique upgrade is not a reason to replace a working APK on restore.
+                            if (release.selectorAssets(prior).singleOrNull()?.let { releaseVersionKey(release, it) } == pendingChoice) {
+                                writeSourceEntries(readSourceEntries().map { if (it == prior) it.copy(pendingRestore = null) else it })
+                                changed = true
+                            }
+                            continue
+                        }
+                    }
+                    updateEntry(prior, selectedRelease = release, desired = desired, pin = pin, checkNetwork = true)
+                    changed = true
+                } catch (cancelled: CancellationException) {
+                    // Earlier files are already committed. Publish them before propagating cancellation.
+                    if (changed) withContext(NonCancellable) { reload() }
+                    throw cancelled
+                } catch (error: Exception) {
+                    // Keep the other sources usable. Provider exceptions may contain signed URLs.
+                    Log.w(tag, "Failed to restore downloader APK (${error.javaClass.simpleName})")
+                }
+            }
+            if (changed) withContext(NonCancellable) { reload() }
+        }
+    }
+
+    // A locally approved signer is still required. A backup can narrow the expected
+    // archive type during repair, but it cannot authorize that type on this device.
+    private fun DownloaderPluginSourceEntry.repairConstraints(desired: DownloaderPluginSourceEntry): PendingDownloaderRestore? {
+        val existing = pendingRestore
+        val helper = !trustedAsHelperApp &&
+            (desired.trustedAsHelperApp || desired.pendingRestore?.expectHelper == true)
+        val approved = if (existing?.approvedFilename != null) existing.approvedVersionKey else versionKey
+        val name = existing?.approvedFilename ?: approved?.substringAfter(':')
+        if (name == null || name == desired.versionKey?.substringAfter(':')) {
+            return if (helper) PendingDownloaderRestore(trustedSignatureHex, expectHelper = true) else null
+        }
+        return PendingDownloaderRestore(
+            expectedSignatureHex = desired.trustedSignatureHex ?: existing?.expectedSignatureHex ?: trustedSignatureHex,
+            expectHelper = helper, approvedFilename = name, approvedVersionKey = approved
+        )
+    }
+
+    private fun DownloaderPluginSourceEntry.restorePin() = versionKey?.takeUnless { autoUpdate || latest }
+
+    private suspend fun restoreNetworkAllowed() = networkInfo.isConnected() &&
+        (prefs.allowMeteredUpdates.get() || networkInfo.isUnmetered())
+
+    private suspend fun requireRestoreNetwork() {
+        check(restoreNetworkAllowed()) { "Downloader restore network unavailable" }
+    }
+
+    // Validate the installed path while rollback is possible. Only local approval permits loading code.
+    private suspend fun validateManagedReplacement(entry: DownloaderPluginSourceEntry): DownloaderPluginSourceEntry {
+        if (entry.trustedSignatureHex == null) return entry
+        val state = loadManagedSource(entry, emptyMap(), emptyMap()).state
+        check(state is DownloaderPluginSourceState.State.Loaded ||
+            state is DownloaderPluginSourceState.State.HelperApp) { "Restored downloader failed to load" }
+        // A replacement is not a legacy helper. Clear ordinary approval before reload can migrate it.
+        if (state is DownloaderPluginSourceState.State.HelperApp && !entry.trustedAsHelperApp) {
+            return entry.copy(
+                trustedSignatureHex = null,
+                pendingRestore = if (entry.autoUpdate || entry.repoUrl.isBlank()) null
+                    else PendingDownloaderRestore(entry.trustedSignatureHex, expectHelper = true)
+            )
+        }
+        return entry
+    }
+
+    private fun downloaderRepositoryKey(url: String) = url.trimEnd('/').removeSuffix(".git")
+        .replaceFirst("https://api.github.com/repos/", "https://github.com/").lowercase()
+
+    private val downloaderRepository = Regex(
+        "https://(?:github[.]com|api[.]github[.]com/repos)/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/?"
+    )
+
     suspend fun updateCheck() = updateCheckMutex.withLock {
-        if (!networkInfo.isConnected()) return@withLock
-        if (!prefs.allowMeteredUpdates.get() && !networkInfo.isUnmetered()) return@withLock
-        val entries = withContext(Dispatchers.IO) { readSourceEntries() }
+        if (!restoreNetworkAllowed()) return@withLock
+        withContext(Dispatchers.IO) {
+            try {
+                checkDownloaderUpdates()
+            } finally {
+                // A later request can be cancelled after a sibling committed its APK.
+                withContext(NonCancellable) { reload() }
+            }
+        }
+    }
+
+    private suspend fun checkDownloaderUpdates() {
+        var entries = readSourceEntries()
+        // The scheduled worker can run before the first load. File existence alone
+        // cannot distinguish a working plugin from an archive without plugin metadata.
+        if (entries.any { it.autoUpdate && (it.trustedSignatureHex != null || it.pendingRestore != null) &&
+                sourceStates.value[it.id]?.entry != it }) {
+            reload()
+            entries = readSourceEntries()
+        }
         val storage = app.getSharedPreferences("downloader-update-notifications", Context.MODE_PRIVATE)
         val pending = runCatching {
             json.decodeFromString<List<PendingDownloaderUpdate>>(
@@ -486,42 +848,50 @@ class DownloaderPluginRepository(
         for (entry in entries) {
             if (!entry.repoUrl.startsWith("https://")) continue
             try {
-                val release = latestReleaseFor(entry.repoUrl, if (entry.latest) null else entry.prerelease)
-                val asset = release.assets.filter(::isSupportedDownloaderAsset).firstOrNull {
-                    canonicalAssetSelector(normalizeAssetSelector(it.name)) == canonicalAssetSelector(entry.assetSelector)
-                }
+                currentCoroutineContext().ensureActive()
+                if (!restoreNetworkAllowed()) break
+                val pendingChoiceSettings = entry.pendingRestore?.takeIf { it.requestedVersionKey != null }
+                val requestedLatest = pendingChoiceSettings?.requestedLatest ?: entry.latest
+                val requestedPrerelease = pendingChoiceSettings?.requestedPrerelease ?: entry.prerelease
+                val release = latestReleaseFor(entry.repoUrl, if (requestedLatest) null else requestedPrerelease,
+                    ::requireRestoreNetwork)
+                val asset = release.matchingAsset(entry, sources = entries)
                 if (asset == null) {
                     pending.remove(entry.id)
                     continue
                 }
                 val key = releaseVersionKey(release, asset)
-                if (key == entry.versionKey && sourceFile(entry).exists()) {
+                val siblingChoice = release.hasSelectedSibling(entry)
+                val automatic = if (siblingChoice) entry.pendingRestore?.takeIf { it.requestedVersionKey != null }
+                    ?.requestedAutoUpdate ?: entry.autoUpdate else entry.autoUpdate
+                val mode = when {
+                    automatic && siblingChoice -> SourceUpdateMode.FORCE
+                    siblingChoice && !automatic -> SourceUpdateMode.SKIP
+                    else -> shouldAutoUpdate(entry, sourceStates.value[entry.id]?.state)
+                }
+                if (key == entry.versionKey && mode != SourceUpdateMode.FORCE && sourceFile(entry).isFile) {
                     pending.remove(entry.id)
                     continue
                 }
                 val notice = PendingDownloaderUpdate(
                     entry.id, entry.versionKey, if (entry.latest) null else entry.prerelease,
                     sourceStates.value[entry.id]?.name ?: entry.assetSelector, release.tagName)
-                val mode = shouldAutoUpdate(entry, sourceStates.value[entry.id]?.state)
                 if (mode != SourceUpdateMode.SKIP) {
-                    val updated = updateEntry(entry, force = mode == SourceUpdateMode.FORCE, selectedRelease = release)
-                    withContext(Dispatchers.IO) {
-                        writeSourceEntries(readSourceEntries().map { if (it == entry) updated else it })
-                    }
+                    val updated = updateEntry(entry, selectedRelease = release, checkNetwork = true)
                     pending.remove(entry.id)
-                    completed.add(notice)
-                } else if (!entry.autoUpdate) pending[entry.id] = notice
+                    if (updated.trustedSignatureHex != null) completed.add(notice)
+                } else if (!automatic) pending[entry.id] = notice
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                Log.e(tag, "Failed to check downloader source " + entry.repoUrl, error)
+                Log.w(tag, "Failed to check downloader source (${error.javaClass.simpleName})")
             }
         }
         storage.edit().putString("pending", json.encodeToString(pending.values.toList())).apply()
         DownloaderUpdateNotifications.showAvailable(app, pending.values.toList())
         DownloaderUpdateNotifications.showCompleted(app, completed)
-        reload()
     }
+
     suspend fun importSourceFile(uri: Uri) = updateCheckMutex.withLock {
         withContext(Dispatchers.IO) {
             val file = File.createTempFile("downloader-import-", ".apk", app.cacheDir)
@@ -539,39 +909,52 @@ class DownloaderPluginRepository(
                     assetSelector = info.packageName, autoUpdate = false)
                 val target = sourceFile(entry)
                 check(target.parentFile?.let { it.mkdirs() || it.isDirectory } == true)
-                currentCoroutineContext().ensureActive()
-                val backup = File.createTempFile("downloader-backup-", ".apk", app.cacheDir)
-                val existed = target.isFile
-                var replaced = false
-                var retainBackup = false
-                withContext(NonCancellable) {
-                    try {
-                        if (existed) target.copyTo(backup, overwrite = true)
-                        java.nio.file.Files.move(file.toPath(), target.toPath(),
-                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                        replaced = true
-                        writeSourceEntries(if (existing == null) entries + entry else entries)
-                    } catch (failure: Throwable) {
-                        if (replaced) {
-                            runCatching {
-                                if (existed) java.nio.file.Files.move(backup.toPath(), target.toPath(),
-                                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                                else check(target.delete() || !target.exists())
-                            }.onFailure {
-                                retainBackup = existed
-                                failure.addSuppressed(it)
-                            }
-                        }
-                        throw failure
-                    } finally {
-                        if (!retainBackup) backup.delete()
+                reloadMutex.withLock {
+                    replaceManagedApk(file, target) {
+                        val validated = validateManagedReplacement(entry)
+                        writeSourceEntries(if (existing == null) entries + validated else entries.map {
+                            if (it == existing) validated else it
+                        })
                     }
                 }
-                reload()
+                withContext(NonCancellable) { reload() }
             } finally {
                 file.delete()
+            }
+        }
+    }
+
+    private suspend fun replaceManagedApk(file: File, target: File, save: suspend () -> Unit) {
+        currentCoroutineContext().ensureActive()
+        withContext(NonCancellable) {
+            val backup = if (target.isFile) {
+                File.createTempFile("downloader-backup-", ".apk", target.parentFile)
+            } else null
+            var retainBackup = false
+            try {
+                if (backup != null) {
+                    target.copyTo(backup, overwrite = true)
+                    if (!target.canWrite()) check(backup.setReadOnly())
+                }
+                java.nio.file.Files.move(file.toPath(), target.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                try {
+                    save()
+                } catch (failure: Throwable) {
+                    runCatching {
+                        if (backup != null) java.nio.file.Files.move(backup.toPath(), target.toPath(),
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        else check(target.delete() || !target.exists())
+                    }.onFailure {
+                        retainBackup = true
+                        failure.addSuppressed(it)
+                    }
+                    throw failure
+                }
+            } finally {
+                if (!retainBackup) backup?.delete()
             }
         }
     }
@@ -580,22 +963,41 @@ class DownloaderPluginRepository(
         onProviderFailure: ((String) -> Unit)? = null
     ): List<DownloaderCatalogItem> = withContext(Dispatchers.IO) {
         var failure: Exception? = null
+        var providerLoaded = false
         val assets = listOf("https://github.com/brosssh/revanced-manager-downloaders",
             "https://github.com/rushiranpise/helper-for-morphe").flatMap { repo ->
             try {
                 val release = latestImportReleaseFor(repo)
-                release.assets.filter(::isSupportedDownloaderAsset).map {
-                    val selector = canonicalAssetSelector(normalizeAssetSelector(it.name))
-                    DownloaderCatalogItem(
-                        id = "$repo|$selector",
-                        name = selector.toReadableSourceName().toDownloaderMainName(),
-                        version = release.tagName,
-                        repoUrl = repo,
-                        assetSelector = selector,
-                        downloadUrl = it.downloadUrl,
-                        versionKey = releaseVersionKey(release, it),
-                        size = it.size
-                    )
+                val groups = release.assets.filter(::isSupportedDownloaderAsset).groupBy {
+                    canonicalAssetSelector(normalizeAssetSelector(it.name))
+                }
+                val saved = if (groups.values.none { it.size > 1 }) emptyMap() else readSourceEntries()
+                    .filter { downloaderRepositoryKey(it.repoUrl) == downloaderRepositoryKey(repo) }
+                    .groupingBy { canonicalAssetSelector(it.assetSelector) to (it.pendingRestore?.requestedVersionKey ?: it.versionKey) }
+                    .eachCount()
+                providerLoaded = true
+                groups.flatMap { (selector, choices) ->
+                    // Never guess a sibling. An exact saved asset can still be repaired.
+                    val visible = if (choices.size == 1) choices else {
+                        val counts = choices.groupingBy { it.name }.eachCount()
+                        choices.filter { asset ->
+                            counts[asset.name] == 1 && saved[selector to releaseVersionKey(release, asset)] == 1
+                        }
+                    }
+                    visible.map { asset ->
+                        val key = releaseVersionKey(release, asset)
+                        DownloaderCatalogItem(
+                            id = "$repo|$selector|${asset.name}",
+                            name = if (visible.size > 1) asset.name else selector.toReadableSourceName().toDownloaderMainName(),
+                            version = release.tagName,
+                            repoUrl = repo,
+                            assetSelector = selector,
+                            downloadUrl = asset.downloadUrl,
+                            versionKey = key,
+                            size = asset.size,
+                            hasSelectorSiblings = choices.size > 1
+                        )
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -606,16 +1008,24 @@ class DownloaderPluginRepository(
                 emptyList()
             }
         }
-        if (assets.isEmpty()) failure?.let { throw it }
+        if (!providerLoaded) failure?.let { throw it }
         assets
     }
 
     fun catalogSource(
         item: DownloaderCatalogItem,
         sources: Map<String, DownloaderPluginSourceState> = sourceStates.value
-    ): DownloaderPluginSourceState? = sources.values.firstOrNull {
-        it.repoUrl == item.repoUrl &&
-            canonicalAssetSelector(it.entry.assetSelector) == item.assetSelector
+    ): DownloaderPluginSourceState? {
+        val candidates = sources.values.filter {
+            canonicalAssetSelector(it.entry.assetSelector) == item.assetSelector &&
+                downloaderRepositoryKey(it.repoUrl) == downloaderRepositoryKey(item.repoUrl)
+        }
+        return candidates.singleOrNull { it.entry.versionKey == item.versionKey }
+            ?: candidates.singleOrNull { it.entry.versionKey?.substringAfter(':') == item.versionKey.substringAfter(':') }
+            ?: candidates.singleOrNull()?.takeUnless {
+                it.entry.pendingRestore?.requestedVersionKey == item.versionKey ||
+                    it.entry.versionKey?.substringBefore(':') == item.versionKey.substringBefore(':')
+            }
     }
 
     fun unwrapParceledData(data: ParceledDownloaderData): Pair<LoadedDownloaderPlugin, Parcelable> {
@@ -981,18 +1391,16 @@ class DownloaderPluginRepository(
         }
 
         val selectedAssets = when (importRequest) {
-            is ImportRequest.Asset -> {
-                apkAssets.filter {
-                    canonicalAssetSelector(normalizeAssetSelector(it.name)) ==
-                        canonicalAssetSelector(importRequest.assetSelector)
-                }
-            }
-
+            is ImportRequest.Asset -> listOf(apkAssets.singleOrNull { it.name == importRequest.assetName }
+                ?: error("No unique matching downloader APK asset found for ${importRequest.repoUrl}"))
             is ImportRequest.Release,
-            is ImportRequest.Repository -> apkAssets
-        }
-        if (selectedAssets.isEmpty()) {
-            error("No matching downloader APK asset found for ${importRequest.repoUrl}")
+            is ImportRequest.Repository -> {
+                // Two assets with the same selector would overwrite the same managed APK.
+                require(apkAssets.distinctBy { canonicalAssetSelector(normalizeAssetSelector(it.name)) }.size == apkAssets.size) {
+                    "Multiple downloader APKs match the same source. Import an exact release asset URL."
+                }
+                apkAssets
+            }
         }
 
         val entries = readSourceEntries().toMutableList()
@@ -1000,70 +1408,218 @@ class DownloaderPluginRepository(
         selectedAssets.forEach { asset ->
             val selector = canonicalAssetSelector(normalizeAssetSelector(asset.name))
             val versionKey = releaseVersionKey(release, asset)
-            val existingIndex = entries.indexOfFirst {
-                it.repoUrl == importRequest.repoUrl &&
-                    canonicalAssetSelector(it.assetSelector) == selector
+            val candidates = entries.indices.filter {
+                canonicalAssetSelector(entries[it].assetSelector) == selector &&
+                    downloaderRepositoryKey(entries[it].repoUrl) == downloaderRepositoryKey(importRequest.repoUrl)
             }
+            // A selector is not an asset identity when a release contains sibling APKs.
+            // Prefer the exact key, then an unchanged filename across tags. Only a
+            // unique release and source can fall back to a normalized filename.
+            val matching = candidates.filter { entries[it].versionKey == versionKey }.ifEmpty {
+                candidates.filter { entries[it].pendingRestore?.requestedVersionKey == versionKey }
+            }.ifEmpty {
+                candidates.filter { (entries[it].pendingRestore?.requestedVersionKey ?: entries[it].versionKey)
+                    ?.substringAfter(':') == asset.name }
+            }
+            val existingIndex = matching.singleOrNull { entries[it].repoUrl == importRequest.repoUrl }
+                ?: matching.singleOrNull()
+                ?: candidates.singleOrNull()?.takeIf { index ->
+                    val oldKey = entries[index].versionKey
+                    (oldKey == null || oldKey.substringBefore(':') != release.tagName) &&
+                        apkAssets.count { canonicalAssetSelector(normalizeAssetSelector(it.name)) == selector } == 1
+                } ?: -1
             val existing = entries.getOrNull(existingIndex)
-            val entry = (existing ?: DownloaderPluginSourceEntry(
-                id = UUID.randomUUID().toString(),
-                repoUrl = importRequest.repoUrl,
-                assetSelector = selector
-            )).copy(
-                repoUrl = importRequest.repoUrl,
-                assetSelector = selector,
-                prerelease = release.prerelease,
-                versionKey = versionKey
-            )
-            downloadAssetToEntry(entry, asset, onProgress)
-
-            if (existingIndex >= 0) {
-                entries[existingIndex] = entry
-            } else {
-                entries += entry
+            val sourceEntry = when {
+                existing == null -> DownloaderPluginSourceEntry(
+                    id = UUID.randomUUID().toString(),
+                    repoUrl = importRequest.repoUrl,
+                    assetSelector = selector,
+                    prerelease = release.prerelease
+                )
+                // An exact pending import completes the existing restore, including its channel choices.
+                existing.pendingRestore != null &&
+                    (existing.pendingRestore.requestedVersionKey ?: existing.versionKey) == versionKey -> existing
+                else -> existing.copy(repoUrl = importRequest.repoUrl, assetSelector = selector, prerelease = release.prerelease)
             }
-            importedEntries += entry
+            val pendingKey = sourceEntry.pendingRestore?.requestedVersionKey
+            val source = sourceEntry.targetForAsset(release, asset,
+                allowFrozenChoice = pendingKey == null || pendingKey == versionKey)
+            downloadAssetToEntry(source.forVerification(), asset, onProgress) {
+                val entry = validateManagedReplacement(source.withDownloadedVersion(versionKey))
+                entries.recordDownload(existingIndex, entry)
+                writeSourceEntries(entries)
+                importedEntries += entry
+            }
         }
-
-        writeSourceEntries(entries)
         return importedEntries
     }
 
     private suspend fun updateEntry(
         entry: DownloaderPluginSourceEntry,
-        force: Boolean,
         selectedRelease: GitHubRelease? = null,
-        onProgress: ((RuntimeDownloadProgress) -> Unit)? = null
+        desired: DownloaderPluginSourceEntry = entry,
+        pin: String? = null,
+        onProgress: ((RuntimeDownloadProgress) -> Unit)? = null,
+        checkNetwork: Boolean = false,
+        allowFrozenChoice: Boolean = true
     ): DownloaderPluginSourceEntry {
         // Keep the downloaded APK and notification on the same checked release.
         val release = selectedRelease ?: latestReleaseFor(
             repoUrl = entry.repoUrl,
-            prerelease = if (entry.latest) null else entry.prerelease
+            prerelease = if (entry.latest) null else entry.prerelease,
+            beforeRequest = if (checkNetwork) ::requireRestoreNetwork else null
         )
-        val asset = release.assets
-            .filter(::isSupportedDownloaderAsset)
-            .firstOrNull {
-                canonicalAssetSelector(normalizeAssetSelector(it.name)) ==
-                    canonicalAssetSelector(entry.assetSelector)
-            }
-            ?: throw Exception("No matching downloader APK asset found for ${entry.repoUrl}")
-
-        val versionKey = releaseVersionKey(release, asset)
-        if (!force && versionKey == entry.versionKey && sourceFile(entry).exists()) {
-            return entry
+        val requestedKey = if (pin != null) pin else if (allowFrozenChoice)
+            desired.pendingRestore?.requestedVersionKey ?: desired.versionKey else desired.versionKey
+        val asset = release.matchingAsset(entry, requestedKey, pinned = pin != null, sources = readSourceEntries())
+            ?: error("No unique matching downloader APK asset found for ${entry.repoUrl}")
+        val target = entry.targetForAsset(release, asset, desired, allowFrozenChoice)
+        var updated = target.withDownloadedVersion(releaseVersionKey(release, asset), preservePendingChoice = pin != null)
+        downloadAssetToEntry(target.forVerification(desired), asset, onProgress, checkNetwork) {
+            val entries = readSourceEntries()
+            val index = entries.indexOf(entry)
+            check(index >= 0) { "Downloader source changed during update" }
+            updated = validateManagedReplacement(updated)
+            if (updated != entry) writeSourceEntries(entries.toMutableList().apply { recordDownload(index, updated) })
         }
+        return updated
+    }
 
-        downloadAssetToEntry(entry, asset, onProgress)
-        return entry.copy(versionKey = versionKey)
+    private fun MutableList<DownloaderPluginSourceEntry>.recordDownload(index: Int, entry: DownloaderPluginSourceEntry) {
+        val prior = getOrNull(index)
+        when {
+            prior == null -> add(entry)
+            prior.id == entry.pendingRestore?.retainedSiblingId -> {
+                this[index] = prior.copy(
+                    versionKey = prior.pendingRestore?.takeIf { it.approvedFilename != null }
+                        ?.approvedVersionKey ?: prior.versionKey,
+                    pendingRestore = null
+                )
+                add(if (entry.autoUpdate) entry.copy(pendingRestore = null) else entry)
+            }
+            else -> this[index] = entry
+        }
+    }
+
+    private fun DownloaderPluginSourceEntry.targetForAsset(
+        release: GitHubRelease,
+        asset: GitHubAsset,
+        desired: DownloaderPluginSourceEntry = this,
+        allowFrozenChoice: Boolean = true
+    ): DownloaderPluginSourceEntry {
+        val approved = if (pendingRestore?.approvedFilename != null) pendingRestore.approvedVersionKey else versionKey
+        val original = pendingRestore?.approvedFilename ?: approved?.substringAfter(':') ?: return this
+        if (original == asset.name) return this
+        val requestedAutoUpdate = pendingRestore?.requestedAutoUpdate ?: desired.autoUpdate
+        val requestedLatest = pendingRestore?.requestedLatest ?: desired.latest
+        val frozenChoice = pendingRestore?.requestedVersionKey?.takeUnless {
+            !allowFrozenChoice || requestedAutoUpdate || requestedLatest
+        }
+        if (frozenChoice != null) {
+            val choices = release.selectorAssets(this)
+            require(frozenChoice == releaseVersionKey(release, asset) &&
+                (choices.size == 1 || release.hasSelectedSibling(this))) {
+                "Frozen downloader sibling is unavailable"
+            }
+        }
+        val backupSigner = pendingRestore?.expectedSignatureHex
+        val keepsLocalApproval = pendingRestore?.approvedFilename == null || backupSigner == null ||
+            trustedSignatureHex == backupSigner
+        val crossTag = approved != null && approved.substringBefore(':') != release.tagName
+        val uniqueRename = crossTag && release.selectorAssets(this).size == 1
+        if (uniqueRename && keepsLocalApproval) return this
+        // Finish the pending row in fresh storage. Its verification requirements are not approval.
+        val signer = pendingRestore?.expectedSignatureHex ?: desired.trustedSignatureHex
+            ?: desired.pendingRestore?.expectedSignatureHex ?: trustedSignatureHex
+        val retainSibling = (frozenChoice != null &&
+            (trustedSignatureHex == null || trustedSignatureHex != signer)) ||
+            (crossTag && !keepsLocalApproval && pendingRestore?.approvedFilename != null &&
+                pendingRestore?.expectHelper != true)
+        return copy(
+            id = UUID.randomUUID().toString(), trustedSignatureHex = null, trustedAsHelperApp = false,
+            autoUpdate = pendingRestore?.requestedAutoUpdate ?: desired.autoUpdate,
+            latest = pendingRestore?.requestedLatest ?: desired.latest,
+            prerelease = pendingRestore?.requestedPrerelease ?: desired.prerelease,
+            pendingRestore = PendingDownloaderRestore(signer, forVerification(desired).trustedAsHelperApp,
+                retainedSiblingId = if (retainSibling) id else null)
+        )
+    }
+
+    // A frozen source keeps its verification constraints until local approval or revocation.
+    private fun DownloaderPluginSourceEntry.withDownloadedVersion(
+        key: String,
+        preservePendingChoice: Boolean = false,
+    ) = copy(versionKey = key, pendingRestore = pendingRestore?.takeUnless {
+        (autoUpdate && it.retainedSiblingId == null) ||
+            (it.approvedFilename != null && !it.expectHelper)
+    }?.let { pending ->
+        // Repairing a pinned original file does not consume a different pending choice.
+        if (preservePendingChoice && pending.requestedVersionKey != null && pending.requestedVersionKey != key) {
+            pending
+        } else {
+            pending.copy(approvedFilename = null, approvedVersionKey = null, requestedVersionKey = null,
+                requestedAutoUpdate = null, requestedLatest = null, requestedPrerelease = null,
+                expectedSignatureHex = if (trustedSignatureHex != null &&
+                    pending.expectedSignatureHex != trustedSignatureHex) null else pending.expectedSignatureHex)
+        }
+    })
+
+    // Only pass this copy to the archive verifier. A backup cannot grant local approval.
+    private fun DownloaderPluginSourceEntry.forVerification(desired: DownloaderPluginSourceEntry = this) =
+        copy(
+            trustedSignatureHex = trustedSignatureHex ?: pendingRestore?.expectedSignatureHex ?: desired.trustedSignatureHex,
+            trustedAsHelperApp = trustedAsHelperApp || pendingRestore?.expectHelper == true ||
+                desired.trustedAsHelperApp || desired.pendingRestore?.expectHelper == true
+        )
+
+    private fun GitHubRelease.selectorAssets(entry: DownloaderPluginSourceEntry): List<GitHubAsset> {
+        val selector = canonicalAssetSelector(entry.assetSelector)
+        return assets.filter {
+            isSupportedDownloaderAsset(it) && canonicalAssetSelector(normalizeAssetSelector(it.name)) == selector
+        }
+    }
+
+    private fun GitHubRelease.hasSelectedSibling(entry: DownloaderPluginSourceEntry): Boolean {
+        val key = entry.pendingRestore?.requestedVersionKey ?: return false
+        val choices = selectorAssets(entry)
+        return choices.size > 1 && choices.count { releaseVersionKey(this, it) == key } == 1
+    }
+
+    private fun GitHubRelease.matchingAsset(
+        entry: DownloaderPluginSourceEntry,
+        versionKey: String? = entry.pendingRestore?.requestedVersionKey ?: entry.versionKey,
+        pinned: Boolean = false,
+        sources: List<DownloaderPluginSourceEntry> = emptyList()
+    ): GitHubAsset? {
+        val candidates = selectorAssets(entry)
+        // A different filename on the same tag is a sibling, not a newer release.
+        if (pinned || versionKey?.startsWith("$tagName:") == true) {
+            return candidates.singleOrNull { releaseVersionKey(this, it) == versionKey }
+        }
+        val next = candidates.singleOrNull() ?: return null
+        if (versionKey?.substringAfter(':') == next.name) return next
+        // A single remaining APK is not a rename if another saved source shares the selector.
+        return next.takeUnless {
+            sources.any { other ->
+                other.id != entry.id && canonicalAssetSelector(other.assetSelector) == canonicalAssetSelector(entry.assetSelector) &&
+                    downloaderRepositoryKey(other.repoUrl) == downloaderRepositoryKey(entry.repoUrl)
+            }
+        }
     }
 
     private suspend fun shouldAutoUpdate(
         entry: DownloaderPluginSourceEntry,
         currentState: DownloaderPluginSourceState.State?
     ): SourceUpdateMode {
-        if (!entry.autoUpdate || entry.trustedSignatureHex == null) return SourceUpdateMode.SKIP
+        if (!entry.autoUpdate) return SourceUpdateMode.SKIP
+        if (entry.trustedSignatureHex == null) {
+            val damaged = currentState is DownloaderPluginSourceState.State.Missing ||
+                currentState is DownloaderPluginSourceState.State.Failed
+            return if (entry.pendingRestore != null && damaged) SourceUpdateMode.FORCE else SourceUpdateMode.SKIP
+        }
         if (currentState is DownloaderPluginSourceState.State.Missing) return SourceUpdateMode.FORCE
-        if (currentState is DownloaderPluginSourceState.State.Failed) return SourceUpdateMode.CHECK
+        if (currentState is DownloaderPluginSourceState.State.Failed) return SourceUpdateMode.FORCE
+        if (currentState is DownloaderPluginSourceState.State.Untrusted) return SourceUpdateMode.SKIP
 
         val file = sourceFile(entry)
         if (!file.exists()) return SourceUpdateMode.FORCE
@@ -1085,10 +1641,15 @@ class DownloaderPluginRepository(
     }
 
     private suspend fun releaseForImport(importRequest: ImportRequest): GitHubRelease = when (importRequest) {
-        is ImportRequest.Repository -> latestImportReleaseFor(importRequest.repoUrl)
+        is ImportRequest.Repository -> if (importRequest.designatedLatest) designatedReleaseFor(importRequest.repoUrl)
+            else latestImportReleaseFor(importRequest.repoUrl)
         is ImportRequest.Release -> releaseForTag(importRequest.repoUrl, importRequest.releaseTag)
-        is ImportRequest.Asset -> releaseForTag(importRequest.repoUrl, importRequest.releaseTag)
+        is ImportRequest.Asset -> importRequest.releaseTag?.let { releaseForTag(importRequest.repoUrl, it) }
+            ?: designatedReleaseFor(importRequest.repoUrl)
     }
+
+    private suspend fun designatedReleaseFor(repoUrl: String) = api.getLatestRepositoryRelease(repoUrl)
+        .successOrThrow("latest downloader release for $repoUrl")
 
     private suspend fun latestImportReleaseFor(repoUrl: String): GitHubRelease {
         return findLatestReleaseFor(repoUrl, prerelease = false)
@@ -1096,42 +1657,37 @@ class DownloaderPluginRepository(
             ?: throw Exception("No releases found for $repoUrl")
     }
 
-    private suspend fun releaseForTag(repoUrl: String, releaseTag: String): GitHubRelease =
-        api.getRepositoryReleaseByTag(repoUrl, releaseTag)
-            .successOrThrow("downloader release $releaseTag for $repoUrl")
+    private suspend fun releaseForTag(
+        repoUrl: String,
+        releaseTag: String,
+        beforeRequest: (suspend () -> Unit)? = null
+    ): GitHubRelease = api.getRepositoryReleaseByTag(repoUrl, releaseTag, beforeRequest)
+        .successOrThrow("downloader release $releaseTag for $repoUrl")
 
-    private suspend fun releaseHistoryFor(
+    private suspend fun findLatestReleaseFor(
         repoUrl: String,
         prerelease: Boolean?,
-        limit: Int
-    ): List<GitHubRelease> {
-        return api.getRepositoryReleaseHistory(
-            repoUrl = repoUrl,
-            prerelease = prerelease,
-            limit = limit
-        ).successOrThrow("downloader releases for $repoUrl")
-    }
+        beforeRequest: (suspend () -> Unit)? = null
+    ): GitHubRelease? = api.getRepositoryReleaseHistory(
+        repoUrl = repoUrl,
+        prerelease = prerelease,
+        limit = 1,
+        beforeRequest = beforeRequest
+    ).successOrThrow("downloader releases for $repoUrl").firstOrNull()
 
-    private suspend fun findLatestReleaseFor(repoUrl: String, prerelease: Boolean?): GitHubRelease? {
-        return releaseHistoryFor(
-            repoUrl = repoUrl,
-            prerelease = prerelease,
-            limit = 1
-        ).firstOrNull()
-    }
-
-    private suspend fun latestReleaseFor(repoUrl: String, prerelease: Boolean?): GitHubRelease {
-        return findLatestReleaseFor(
-            repoUrl = repoUrl,
-            prerelease = prerelease
-        )
-            ?: throw Exception("No releases found for $repoUrl")
-    }
+    private suspend fun latestReleaseFor(
+        repoUrl: String,
+        prerelease: Boolean?,
+        beforeRequest: (suspend () -> Unit)? = null
+    ): GitHubRelease = findLatestReleaseFor(repoUrl, prerelease, beforeRequest)
+        ?: throw Exception("No releases found for $repoUrl")
 
     private suspend fun downloadAssetToEntry(
         entry: DownloaderPluginSourceEntry,
         asset: GitHubAsset,
-        onProgress: ((RuntimeDownloadProgress) -> Unit)? = null
+        onProgress: ((RuntimeDownloadProgress) -> Unit)? = null,
+        checkNetwork: Boolean = false,
+        save: suspend () -> Unit
     ) {
         fun report(stage: RuntimeDownloadStage, bytes: Long = 0, total: Long? = null) {
             onProgress?.invoke(RuntimeDownloadProgress(
@@ -1161,9 +1717,8 @@ class DownloaderPluginRepository(
         runCatching {
             httpService.downloadToFile(
                 saveLocation = tempFile,
-                builder = {
-                    url(asset.downloadUrl)
-                },
+                builder = { url(asset.downloadUrl) },
+                beforeRequest = if (checkNetwork) ::requireRestoreNetwork else null,
                 onProgress = { bytes, total ->
                     progressNotification.update(bytes, total)
                     report(RuntimeDownloadStage.DOWNLOADING, bytes, total)
@@ -1194,19 +1749,15 @@ class DownloaderPluginRepository(
                         )
                     }
                 }
-                if (
-                    entry.trustedAsHelperApp &&
-                    !ApkDownloadHelperContract.isHelperArchive(tempFile, packageInfo)
-                ) {
-                    throw SecurityException(
-                        "Trusted helper source ${packageInfo.packageName} no longer implements the APK download helper contract"
-                    )
-                }
+            }
+            if (entry.trustedAsHelperApp && !ApkDownloadHelperContract.isHelperArchive(tempFile, packageInfo)) {
+                throw SecurityException(
+                    "Helper source ${packageInfo.packageName} does not implement the APK download helper contract"
+                )
             }
             report(RuntimeDownloadStage.FINISHING)
-            if (target.exists()) target.delete()
-            tempFile.copyTo(target, overwrite = true)
-            ensureManagedSourceIsReadOnly(target)
+            ensureManagedSourceIsReadOnly(tempFile)
+            reloadMutex.withLock { replaceManagedApk(tempFile, target, save) }
         }.getOrElse { error ->
             if (error is CancellationException) {
                 progressNotification.cancel()
@@ -1225,7 +1776,8 @@ class DownloaderPluginRepository(
         val repoUrl: String
 
         data class Repository(
-            override val repoUrl: String
+            override val repoUrl: String,
+            val designatedLatest: Boolean = false
         ) : ImportRequest
 
         data class Release(
@@ -1235,8 +1787,8 @@ class DownloaderPluginRepository(
 
         data class Asset(
             override val repoUrl: String,
-            val assetSelector: String,
-            val releaseTag: String
+            val assetName: String,
+            val releaseTag: String?
         ) : ImportRequest
     }
 
@@ -1269,40 +1821,36 @@ class DownloaderPluginRepository(
                 require(parts.size >= 2) { "Unsupported downloader source URL: $normalizedUrl" }
                 val repoUrl = githubRepoUrl(parts[0], parts[1])
                 when {
-                    parts.size >= 6 && parts[2] == "releases" && parts[3] == "download" -> {
+                    parts.getOrNull(2) == "releases" && parts.getOrNull(3) == "download" -> {
+                        require(parts.size == 6) { "Expected a release tag and APK filename" }
                         ImportRequest.Asset(
                             repoUrl = repoUrl,
-                            assetSelector = canonicalAssetSelector(normalizeAssetSelector(parts.last())),
+                            assetName = parts.last(),
                             releaseTag = parts[4]
                         )
                     }
-                    parts.size >= 5 && parts[2] == "releases" && parts[3] == "tag" -> {
-                        ImportRequest.Release(
-                            repoUrl = repoUrl,
-                            releaseTag = parts[4]
-                        )
+                    parts.size == 6 && parts.subList(2, 5) == listOf("releases", "latest", "download") ->
+                        ImportRequest.Asset(repoUrl, parts.last(), releaseTag = null)
+                    parts.size >= 5 && parts[2] == "releases" && parts[3] == "tag" ->
+                        ImportRequest.Release(repoUrl, parts.drop(4).joinToString("/"))
+                    else -> {
+                        require(parts.size == 2 || parts.drop(2) == listOf("releases") ||
+                            parts.drop(2) == listOf("releases", "latest")) { "Unsupported downloader release URL" }
+                        ImportRequest.Repository(repoUrl, designatedLatest = parts.drop(2) == listOf("releases", "latest"))
                     }
-                    else -> ImportRequest.Repository(repoUrl)
                 }
             }
 
             "api.github.com" -> {
-                val reposIndex = parts.indexOf("repos")
-                require(reposIndex != -1 && parts.size >= reposIndex + 3) {
-                    "Unsupported downloader source URL: $normalizedUrl"
-                }
-                val repoUrl = githubRepoUrl(parts[reposIndex + 1], parts[reposIndex + 2])
-                if (
-                    parts.size >= reposIndex + 6 &&
-                    parts[reposIndex + 3] == "releases" &&
-                    parts[reposIndex + 4] == "tags"
-                ) {
-                    ImportRequest.Release(
-                        repoUrl = repoUrl,
-                        releaseTag = parts[reposIndex + 5]
-                    )
-                } else {
-                    ImportRequest.Repository(repoUrl)
+                require(parts.size >= 3 && parts[0] == "repos") { "Unsupported downloader API URL" }
+                val repoUrl = githubRepoUrl(parts[1], parts[2])
+                val path = parts.drop(3)
+                when {
+                    path.size >= 3 && path.take(2) == listOf("releases", "tags") ->
+                        ImportRequest.Release(repoUrl, path.drop(2).joinToString("/"))
+                    path.isEmpty() || path == listOf("releases") || path == listOf("releases", "latest") ->
+                        ImportRequest.Repository(repoUrl, designatedLatest = path == listOf("releases", "latest"))
+                    else -> error("Unsupported downloader API release URL")
                 }
             }
 
@@ -1324,7 +1872,10 @@ class DownloaderPluginRepository(
             .trimEnd(')', ']', '}', '.', ',', ';')
     }
 
-    private fun managedSourceDirectory(id: String) = managedSourceRoot.resolve(id)
+    private fun managedSourceDirectory(id: String): File {
+        require(id.matches(Regex("[A-Za-z0-9_-]+"))) { "Invalid downloader source identity" }
+        return managedSourceRoot.resolve(id)
+    }
 
     private fun sourceFile(entry: DownloaderPluginSourceEntry) =
         managedSourceDirectory(entry.id).resolve("downloader.apk")

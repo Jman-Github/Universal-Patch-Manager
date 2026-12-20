@@ -15,7 +15,9 @@ import androidx.compose.ui.unit.dp
 import app.universal.patch.manager.R
 import androidx.compose.ui.res.stringResource
 import app.universal.patch.manager.network.dto.PackageNode
+import app.universal.patch.manager.domain.repository.AppNameRepository
 import coil3.compose.AsyncImage
+import org.koin.compose.koinInject
 import app.universal.patch.manager.ui.component.settings.ExpressiveSettingsCard
 
 /** Coil's shared loader retains successful images in memory and on disk. */
@@ -26,6 +28,7 @@ fun CatalogIcon(
     description: String? = null,
     modifier: Modifier = Modifier.size(40.dp),
     isOfficial: Boolean = false,
+    onLoaded: (() -> Unit)? = null,
     onUnavailable: ((Throwable) -> Unit)? = null,
 ) {
     var model by remember(iconUrl, fallbackUrl) {
@@ -42,7 +45,7 @@ fun CatalogIcon(
             AsyncImage(model = model, contentDescription = description,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Fit,
-                onSuccess = { imageLoaded = true },
+                onSuccess = { imageLoaded = true; onLoaded?.invoke() },
                 onError = { state ->
                     imageLoaded = false
                     model = fallbackUrl?.takeIf { it.isNotBlank() && it != model }
@@ -53,13 +56,31 @@ fun CatalogIcon(
 }
 
 @Composable
+internal fun CatalogAppIcon(
+    packageName: String?,
+    label: String?,
+    iconUrl: String?,
+    modifier: Modifier = Modifier.size(40.dp)
+) {
+    val repository = koinInject<AppNameRepository>()
+    var loaded by remember(packageName, iconUrl) { mutableStateOf(false) }
+    if (packageName != null) {
+        LaunchedEffect(packageName, label, iconUrl, loaded) {
+            repository.rememberCatalogApp(packageName, label, iconUrl.takeIf { loaded })
+        }
+    }
+    CatalogIcon(iconUrl, description = label ?: packageName, modifier = modifier,
+        onLoaded = { loaded = true }, onUnavailable = { loaded = false })
+}
+
+@Composable
 fun CatalogAppItem(app: PackageNode, onClick: () -> Unit) {
     ExpressiveSettingsCard(
         modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                CatalogIcon(app.iconUrl, description = app.appName ?: app.name)
+                CatalogAppIcon(app.name, app.appName, app.iconUrl)
                 Column(modifier = Modifier.weight(1f)) {
                     Text(app.appName?.takeIf { it.isNotBlank() } ?: app.name.orEmpty(),
                         style = MaterialTheme.typography.titleMedium)

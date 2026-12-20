@@ -10,6 +10,32 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class AppMetadataRequestLocksTest {
+    @Test fun visibleRowsCanPassQueuedLabelPrefetches() = runBlocking {
+        val locks = AppMetadataRequestLocks()
+        val release = CompletableDeferred<Unit>()
+        val started = mutableSetOf<Int>()
+        val jobs = List(40) { index ->
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                locks.withPrefetchPermit {
+                    locks.withLock("app.$index") { started += index; release.await() }
+                }
+            }
+        }
+        try {
+            assertTrue(started.size in 1..3, "Background lookups started: ${started.size}")
+            var visible = false
+            val row = launch(start = CoroutineStart.UNDISPATCHED) {
+                locks.withLock("app.39") { visible = true }
+            }
+            assertTrue(visible)
+            row.join()
+        } finally {
+            release.complete(Unit)
+            jobs.forEach { it.join() }
+        }
+        assertTrue(started.size == 40)
+    }
+
     @Test fun unrelatedPackagesDoNotWaitAndSamePackageIsSerialized() = runBlocking {
         val locks = AppMetadataRequestLocks()
         val release = CompletableDeferred<Unit>()

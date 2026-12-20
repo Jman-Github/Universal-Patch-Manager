@@ -18,16 +18,20 @@ import app.universal.patch.manager.domain.bundles.BundleDiscoveryStateStore
 import app.universal.patch.manager.domain.bundles.BundleIconRepository
 import app.universal.patch.manager.domain.bundles.BundleReleasePageRepository
 import app.universal.patch.manager.domain.bundles.GitLabBundleIcons
+import app.universal.patch.manager.network.api.AndroidCatalogEnvironment
+import app.universal.patch.manager.network.api.CatalogEnvironment
 import app.universal.patch.manager.network.api.ExternalBundlesApi
 import app.universal.patch.manager.network.api.UpmAPI
 import org.koin.core.module.dsl.createdAtStart
 import org.koin.core.module.dsl.factoryOf
 import org.koin.core.module.dsl.singleOf
 import org.koin.core.qualifier.named
+import org.koin.dsl.bind
 import org.koin.dsl.module
 
 val repositoryModule = module {
-    singleOf(::AppNameRepository)
+    single { AppNameRepository(get(), get(), get()) }
+    singleOf(::AndroidCatalogEnvironment) bind CatalogEnvironment::class
     singleOf(::ExternalBundlesApi)
     single {
         val preference = get<PreferencesManager>().patchBundleDiscoveryState

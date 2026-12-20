@@ -5,6 +5,8 @@ import app.universal.patch.manager.network.utils.APIError
 import app.universal.patch.manager.network.utils.getOrThrow
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.request.header
+import io.ktor.client.request.url
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
@@ -134,6 +136,126 @@ class GitLabBundleAccessTest {
                 assertEquals("previous", file.readText())
             }
         }
+    }
+
+    private suspend fun checkRestoreRedirect(phase: String, stop: Boolean) {
+        val entry = "https://github.example/download"
+        val storage = "https://cdn.example/file"
+        val target = folder.newFile().apply { writeText("previous") }
+        val requests = mutableListOf<String>()
+        var metered = false
+        val policy: suspend () -> Unit = { check(!metered) { "metered" } }
+        client { request ->
+            val url = request.url.toString()
+            requests += url
+            when (url) {
+                entry -> { metered = stop; request.answer(302, location = storage) }
+                storage -> request.answer(body = "new")
+                else -> error("Unexpected destination")
+            }
+        }.use { guarded ->
+            val result = client { error("Guarded request sent on the public client") }.use { public ->
+                val service = HttpService(Json, public, guardedClient = guarded)
+                runCatching {
+                    if (phase == "metadata") {
+                        service.request<String>(beforeRequest = policy) { url(entry) }.getOrThrow()
+                    } else {
+                        service.downloadToFile(target, threads = 1, beforeRequest = policy, builder = { url(entry) })
+                        target.readText()
+                    }
+                }
+            }
+            if (stop) {
+                assertEquals(listOf(entry), requests)
+                assertTrue(result.isFailure)
+                assertEquals("previous", target.readText())
+            } else {
+                assertEquals("new", result.getOrThrow())
+                assertEquals(listOf(entry, storage), requests)
+            }
+        }
+    }
+
+    @Test fun publicBundleDownloadRechecksMeteredAtStorageRedirect() = runBlocking {
+        val target = folder.newFile().apply { writeText("old") }
+        val requests = mutableListOf<String>()
+        var metered = false
+        fun answerHop(request: Request): Response {
+            requests += request.url.host
+            assertNull(request.header("Authorization"))
+            return if (request.url.host == "github.com") {
+                metered = true
+                request.answer(302, location = "https://cdn.example/file")
+            } else request.answer(body = "new")
+        }
+        HttpClient(OkHttp) { engine { config { addInterceptor(Interceptor { answerHop(it.request()) }) } } }.use { public ->
+            client(::answerHop).use { guarded ->
+                val bundles = BundleHttp(HttpService(Json, public, guardedClient = guarded), HttpService(Json, guarded)) {
+                    error("unexpected store access")
+                }
+                val result = runCatching {
+                    bundles.download("https://github.com/example/project/releases/download/v1/file", target, null) {
+                        check(!metered) { "metered" }
+                    }
+                }
+                assertEquals("unchecked public payload redirect", listOf("github.com"), requests)
+                assertTrue(result.isFailure)
+                assertEquals("old", target.readText())
+            }
+        }
+    }
+
+    @Test fun guardedPrivatePullAndRunMetadataFollowRepositoryRenames() = runBlocking {
+        for (route in listOf("pulls/42", "actions/runs?per_page=100&page=1", "actions/runs/17/artifacts")) {
+            val urls = listOf("https://api.github.com/repos/example/old/$route",
+                "https://api.github.com/repositories/123/$route", "https://api.github.com/user",
+                "https://api.github.com/repositories/123/$route", "https://cdn.example/$route")
+            val sent = mutableListOf<Boolean>()
+            client { request ->
+                assertEquals(urls[sent.size], request.url.toString())
+                sent += request.header("Authorization") != null
+                if (sent.size == urls.size) request.answer() else request.answer(301, location = urls[sent.size])
+            }.use { guarded ->
+                val service = HttpService(Json, guarded, guardedClient = guarded)
+                kotlinx.coroutines.withContext(CatalogRequestPolicy { null }) {
+                    service.request<String> {
+                        url(urls.first())
+                        header("Authorization", "synthetic")
+                    }.getOrThrow()
+                }
+            }
+            assertEquals(route, listOf(true, true, false, false, false), sent)
+        }
+    }
+
+    @Test fun guardedGitHubReleaseRedirectKeepsAuthOnlyOnTheApiOrigin() = runBlocking {
+        val urls = listOf(
+            "https://api.github.com/repos/example/old/releases?per_page=20&page=1",
+            "https://api.github.com/repositories/123/releases?per_page=20&page=1",
+            "https://api.github.com/repos/example/renamed/releases/tags/v1",
+            "https://cdn.example/repositories/123/releases",
+            "https://api.github.com/repositories/123/releases"
+        )
+        val sent = mutableListOf<Boolean>()
+        client { request ->
+            assertEquals(urls[sent.size], request.url.toString())
+            sent += request.header("Authorization") != null
+            if (sent.size == urls.size) request.answer() else request.answer(301, location = urls[sent.size])
+        }.use { guarded ->
+            val service = HttpService(Json, guarded, guardedClient = guarded)
+            service.request<String>(beforeRequest = {}) {
+                url(urls.first())
+                header("Authorization", "synthetic")
+            }.getOrThrow()
+        }
+        assertEquals(listOf(true, true, true, false, false), sent)
+    }
+
+    @Test fun restoreMetadataStopsBeforeMeteredRedirect() = runBlocking { checkRestoreRedirect("metadata", true) }
+    @Test fun restorePayloadStopsBeforeMeteredRedirect() = runBlocking { checkRestoreRedirect("payload", true) }
+    @Test fun restoreAllowsUnmeteredRedirects() = runBlocking {
+        checkRestoreRedirect("metadata", false)
+        checkRestoreRedirect("payload", false)
     }
 
     @Test fun meteredSwitchOnSecondRedirectStopsProbeAndPayloadBeforeStorage() = runBlocking {

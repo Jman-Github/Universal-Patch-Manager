@@ -5,7 +5,7 @@ import kotlinx.serialization.json.*
 
 /** Search metadata locally so every keystroke can reuse the same catalog page cache. */
 internal fun CatalogFilters.matchesBundle(bundle: BundleNode): Boolean {
-    if (sourceUrl.isNotBlank() && bundle.source?.url != sourceUrl) return false
+    if (sourceUrl.isNotBlank() && bundle.source?.url?.let { sourceUrlMatches(it, sourceUrl) } != true) return false
     if (version.isNotBlank() && bundle.version != version) return false
     if (bundleType.isNotBlank() && bundle.bundleType != bundleType) return false
     if (release == "release" && bundle.isPrerelease) return false

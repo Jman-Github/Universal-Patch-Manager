@@ -4,6 +4,7 @@ import app.universal.patch.manager.network.dto.PackageNode
 import app.universal.patch.manager.network.utils.APIFailure
 import app.universal.patch.manager.network.utils.APIResponse
 import app.universal.patch.manager.network.utils.getOrThrow
+import app.universal.patch.manager.network.utils.transform
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -15,7 +16,13 @@ import kotlinx.serialization.json.*
 import java.io.IOException
 import java.security.MessageDigest
 
-internal class CatalogRequestBudget(var remaining: Int = 64)
+internal class SmallerPage(message: String) : IOException(message)
+
+internal class CatalogRequestBudget(var remaining: Int = 64, var remainingWait: Long = 42_000L) {
+    var indexPageSize = 100
+}
+
+internal data class CatalogAppsPage(val apps: List<PackageNode>, val catalogGeneration: String?)
 
 @Serializable
 internal data class CatalogApp(
@@ -55,6 +62,9 @@ internal class CatalogAppsIndex(
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun getApps(filters: CatalogFilters, offset: Int, force: Boolean): APIResponse<List<PackageNode>> =
+        getAppsPage(filters, offset, force).transform { it.apps }
+
+    suspend fun getAppsPage(filters: CatalogFilters, offset: Int, force: Boolean): APIResponse<CatalogAppsPage> =
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 try {
@@ -68,7 +78,7 @@ internal class CatalogAppsIndex(
                     }
                     rows.generation?.let { pageGenerations[filters] = it }
                     while (pageGenerations.size > 64) pageGenerations.remove(pageGenerations.keys.first())
-                    APIResponse.Success(rows.apps)
+                    APIResponse.Success(CatalogAppsPage(rows.apps, rows.generation))
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (failure: Exception) {
@@ -89,15 +99,11 @@ internal class CatalogAppsIndex(
             var generation = expectedGeneration
             var offset = 0
             while (true) {
-                val variables = buildJsonObject {
-                    put("offset", offset); put("limit", INDEX_PAGE_SIZE)
-                    put("generation", if (offset == 0) JsonNull else generation?.let(::JsonPrimitive) ?: JsonNull)
-                }
-                var page = request(INDEX_QUERY, variables, force, "", budget).getOrThrow()
-                var current = page.getValue("catalog_generation").jsonPrimitive.content
+                var page = indexPage(offset, generation, force, budget)
+                var current = page.pageGeneration()
                 if (offset == 0 && generation != null && current != generation && !force) {
-                    page = request(INDEX_QUERY, variables, true, "", budget).getOrThrow()
-                    current = page.getValue("catalog_generation").jsonPrimitive.content
+                    page = indexPage(offset, generation, true, budget)
+                    current = page.pageGeneration()
                 }
                 check(generation == null || current == generation) { "Catalog changed; refresh the catalog" }
                 generation = current
@@ -106,10 +112,26 @@ internal class CatalogAppsIndex(
                 rows.forEach { app ->
                     filters.appBundleIds(app).mapNotNullTo(found) { byCatalogId[it]?.id }
                 }
-                if (rows.size < INDEX_PAGE_SIZE || found.size == byCatalogId.size) break
+                if (rows.size < budget.indexPageSize || found.size == byCatalogId.size) break
                 offset += rows.size
             }
             found
+        }
+    }
+
+    private suspend fun indexPage(offset: Int, generation: String?, force: Boolean,
+        budget: CatalogRequestBudget): JsonObject {
+        while (true) {
+            val variables = buildJsonObject {
+                put("offset", offset); put("limit", budget.indexPageSize)
+                put("generation", if (offset == 0) JsonNull else generation?.let(::JsonPrimitive) ?: JsonNull)
+            }
+            try {
+                return request(INDEX_QUERY, variables, force, generation.orEmpty(), budget).getOrThrow()
+            } catch (failure: APIFailure) {
+                if (failure.cause !is SmallerPage || budget.indexPageSize <= 1) throw failure
+                budget.indexPageSize = (budget.indexPageSize + 1) / 2
+            }
         }
     }
 
@@ -130,11 +152,8 @@ internal class CatalogAppsIndex(
             put("patcher_failure_fingerprint", buildJsonObject { put("_is_null", true) })
         }
         while (result.size < 30) {
-            val page = request(INDEX_QUERY, buildJsonObject {
-                put("offset", indexOffset); put("limit", INDEX_PAGE_SIZE)
-                put("generation", if (indexOffset == 0) JsonNull else generation?.let(::JsonPrimitive) ?: JsonNull)
-            }, force, "", budget).getOrThrow()
-            val current = page.getValue("catalog_generation").jsonPrimitive.content
+            val page = indexPage(indexOffset, generation, force, budget)
+            val current = page.pageGeneration()
             check(generation == null || current == generation) { "Catalog changed; refresh the catalog" }
             generation = current
             val rows = page.getValue("historical_apps").jsonArray
@@ -157,7 +176,7 @@ internal class CatalogAppsIndex(
                 if (result.size == 30) break
             }
             while (qualified.size > 512) qualified.remove(qualified.keys.first())
-            if (rows.size < INDEX_PAGE_SIZE) break
+            if (rows.size < budget.indexPageSize) break
             indexOffset += rows.size
         }
         return AppPage(generation, result)
@@ -173,11 +192,11 @@ internal class CatalogAppsIndex(
             val page = request(SCOPE_QUERY, buildJsonObject {
                 put("where", scope); put("offset", offset)
             }, force, generation, budget).getOrThrow()
-            check(page.getValue("catalog_generation").jsonPrimitive.content == generation) {
+            check(page.pageGeneration() == generation) {
                 "Catalog changed; refresh the catalog"
             }
             val rows = page.getValue("bundle").jsonArray
-            result += rows.map { it.jsonObject.getValue("catalog_id").jsonPrimitive.content }
+            result += rows.map { it.jsonObject.requiredCatalogId() }
             if (rows.size < 100) break
             offset += rows.size
         }
@@ -208,12 +227,12 @@ internal class CatalogAppsIndex(
             }
             val query = "query AppBundleMatches(${declarations.joinToString(",")}) { ${fields.joinToString(" ")} }"
             val data = request(query, variables, force, generation, budget).getOrThrow()
-            check(data.getValue("catalog_generation").jsonPrimitive.content == generation) {
+            check(data.pageGeneration() == generation) {
                 "Catalog changed; refresh the catalog"
             }
             batch.forEachIndexed { index, ids ->
                 val matches = data.getValue("m$index").jsonArray
-                    .map { it.jsonObject.getValue("catalog_id").jsonPrimitive.content }.toSet()
+                    .map { it.jsonObject.requiredCatalogId() }.toSet()
                 ids.forEach { bundleMatches[prefix + it] = it in matches }
             }
         }
@@ -223,12 +242,26 @@ internal class CatalogAppsIndex(
         while (bundleMatches.size > 8192) bundleMatches.remove(bundleMatches.keys.first())
     }
 
+    private fun JsonObject.requiredCatalogId(): String {
+        val element = get("catalog_id")
+        require(element is JsonPrimitive && element.isString && element !is JsonNull) { "Catalog bundle missing catalog ID" }
+        val id = element.content
+        require(id.isNotBlank()) { "Catalog bundle missing catalog ID" }
+        return id
+    }
+
+    private fun JsonObject.pageGeneration(): String {
+        val element = getValue("catalog_generation")
+        require(element is JsonPrimitive && element.isString && element !is JsonNull) { "Catalog generation unavailable" }
+        require(element.content.isNotBlank()) { "Catalog generation unavailable" }
+        return element.content
+    }
+
     private data class Candidate(val app: CatalogApp, val ids: List<String>, val key: String)
     private fun digest(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
         .joinToString("") { "%02x".format(it) }
 
     companion object {
-        private const val INDEX_PAGE_SIZE = 100
         private const val SCOPE_QUERY = """
             query AppScopeBundles(${"$"}where: bundle_bool_exp!, ${"$"}offset: Int!) {
               catalog_generation

@@ -126,7 +126,8 @@ class PreferencesHarness {
     suspend fun edit(block: PreferencesHarness.() -> Unit) { block() }
     %s
 }
-data class SourceEntry(val id: String, val prerelease: Boolean, val latest: Boolean, val isInternalSupport: Boolean = false)
+data class PendingEntry(val requestedVersionKey: String? = null, val requestedLatest: Boolean? = null, val requestedPrerelease: Boolean? = null)
+data class SourceEntry(val id: String, val prerelease: Boolean, val latest: Boolean, val isInternalSupport: Boolean = false, val pendingRestore: PendingEntry? = null)
 %s
 %s
 class SettingsTransitionsTest {

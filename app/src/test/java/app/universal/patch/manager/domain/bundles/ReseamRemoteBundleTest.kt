@@ -18,12 +18,17 @@ import io.ktor.client.engine.okhttp.OkHttp
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.jar.Attributes
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 import java.util.jar.Manifest
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Protocol
@@ -47,6 +52,7 @@ class ReseamRemoteBundleTest {
     @Volatile private var token: GitLabBundleToken? = null
     private var readToken: () -> GitLabBundleToken? = { token }
     @Volatile private var beforeResponse: ((okhttp3.Request) -> Unit)? = null
+    @Volatile private var afterBody: (() -> Unit)? = null
     private var manifest = ""
     private var download = byteArrayOf()
     private val responses = mutableMapOf<String, String>()
@@ -65,6 +71,7 @@ class ReseamRemoteBundleTest {
                     beforeResponse?.invoke(request)
                     val body = responses[request.url.toString()]?.toByteArray()
                         ?: if (request.url.toString().endsWith("patches.json")) manifest.toByteArray() else download
+                    afterBody?.invoke()
                     val denied = deniedWithToken[request.url.toString()]?.takeIf { request.header("Authorization") != null }
                     Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
                         .code(denied ?: 200).message(if (denied == null) "OK" else "Denied")
@@ -1962,6 +1969,151 @@ class ReseamRemoteBundleTest {
         assertEquals("release-main", bundle.fetchLatestReleaseInfo(refresh = true).version)
     }
 
+    private suspend fun checkAssetList(gitLab: Boolean, fields: String, complete: Boolean) {
+        val repository = if (gitLab) "https://git.example/team/subgroup/patches" else "https://git.example/team/patches"
+        val api = if (gitLab) "https://git.example/api/v4/projects/team%2Fsubgroup%2Fpatches/releases?per_page=50"
+            else "https://git.example/api/v1/repos/team/patches/releases?limit=50"
+        responses[api] = if (gitLab) gitLabPage("v2", "notes") else
+            """[{"tag_name":"v2","published_at":"2026-10-05T00:00:00Z","assets":[
+                {"name":"bundle.rvp","browser_download_url":"https://git.example/files/bundle.rvp"}]}]"""
+        val bundle = source(temporary.newFolder(), sourceEndpoint = repository)
+        assertEquals("v2", bundle.fetchAvailableUpdateInfo(refresh = true).version)
+        responses[api] = """[{"tag_name":"v2","created_at":"2026-10-05T00:00:00Z"$fields}]"""
+        responses["$api&page=2"] = "[]"
+        val error = failure { bundle.fetchAvailableUpdateInfo(refresh = true) }
+        assertEquals("asset list completeness", complete, error is NoAvailableBundleException)
+        if (complete) {
+            assertEquals(listOf(api, api, "$api&page=2"), requests.toList())
+        } else {
+            assertEquals("v2", bundle.fetchLatestReleaseInfo().version)
+            assertEquals(listOf(api, api), requests.toList())
+        }
+    }
+
+    @Test fun forgejoMissingAssetsCannotRetireRelease() = runBlocking { checkAssetList(false, "", false) }
+    @Test fun gitLabMissingAssetsCannotRetireRelease() = runBlocking { checkAssetList(true, "", false) }
+    @Test fun gitLabMissingLinksCannotRetireRelease() = runBlocking { checkAssetList(true, ""","assets":{}""", false) }
+    @Test fun forgejoEmptyAssetsCanRetireRelease() = runBlocking { checkAssetList(false, ""","assets":[]""", true) }
+    @Test fun gitLabEmptyLinksCanRetireRelease() = runBlocking { checkAssetList(true, ""","assets":{"links":[]}""", true) }
+
+    private suspend fun invalidReseamField(fields: String) {
+        manifest = index()
+        val bundle = source(temporary.newFolder(), usePrereleases = true)
+        assertEquals("2-dev", bundle.fetchAvailableUpdateInfo(refresh = true).version)
+        manifest = """{"bundle":{"public_key":"$key"},"releases":[{$fields}]}"""
+        val error = failure { bundle.fetchAvailableUpdateInfo(refresh = true) }
+        assertFalse("malformed index retired preview", error is NoAvailableBundleException)
+        assertEquals("2-dev", bundle.fetchLatestReleaseInfo().version)
+        assertEquals(listOf(endpoint, endpoint), requests.toList())
+    }
+
+    @Test fun booleanReseamUrlCannotRetirePreview() = runBlocking {
+        invalidReseamField(""""version":"1","download_url":false""")
+    }
+
+    @Test fun numericReseamVersionCannotRetirePreview() = runBlocking {
+        invalidReseamField(""""version":1,"download_url":"stable.reseam"""")
+    }
+
+    @Test fun stringReseamFlagCannotRetirePreview() = runBlocking {
+        invalidReseamField(""""version":"1","download_url":"stable.reseam","prerelease":"false"""")
+    }
+
+    @Test fun gitLabMissingReleaseTimeIsNotAWithdrawal() = runBlocking {
+        val repository = "https://git.example/team/subgroup/patches"
+        val api = "https://git.example/api/v4/projects/team%2Fsubgroup%2Fpatches/releases?per_page=50"
+        responses[api] = gitLabPage("v2", "notes")
+        val bundle = source(temporary.newFolder(), sourceEndpoint = repository)
+        assertEquals("v2", bundle.fetchAvailableUpdateInfo(refresh = true).version)
+        responses[api] = """[{"tag_name":"v2","assets":{"links":[{"name":"bundle.rvp","url":"/files/bundle.rvp"}]}}]"""
+        responses["$api&page=2"] = "[]"
+        val error = failure { bundle.fetchAvailableUpdateInfo(refresh = true) }
+        assertFalse("undated GitLab release retired the alert", error is NoAvailableBundleException)
+        val count = requests.size
+        assertEquals("v2", bundle.fetchLatestReleaseInfo().version)
+        assertEquals(count, requests.size)
+    }
+
+    @Test fun forgejoInvalidReleaseTimeIsNotAWithdrawal() = runBlocking {
+        val repository = "https://git.example/team/patches"
+        val api = "https://git.example/api/v1/repos/team/patches/releases?limit=50"
+        responses[api] = """[{"tag_name":"v2","published_at":"invalid",
+            "assets":[{"name":"bundle.rvp","browser_download_url":"https://git.example/files/bundle.rvp"}]}]"""
+        responses["$api&page=2"] = "[]"
+        val bundle = source(temporary.newFolder(), sourceEndpoint = repository)
+        val error = failure { bundle.fetchAvailableUpdateInfo(refresh = true) }
+        assertFalse("invalid Forgejo release retired the alert", error is NoAvailableBundleException)
+        assertEquals(api, requests.first())
+    }
+
+    private fun stableOnly() = """{"bundle":{"public_key":"$key"},"releases":[{"version":"1","download_url":"stable.reseam"}]}"""
+
+    private fun overlappingLookups(first: String, second: String, expected: String?) = runBlocking {
+        val bundle = source(temporary.newFolder(), usePrereleases = true)
+        val captured = CompletableDeferred<Unit>()
+        val resume = CountDownLatch(1)
+        manifest = first
+        afterBody = {
+            afterBody = null
+            captured.complete(Unit)
+            check(resume.await(15, TimeUnit.SECONDS))
+        }
+        val earlier = async { runCatching { bundle.fetchLatestReleaseInfo() } }
+        try {
+            withTimeout(10_000) { captured.await() }
+            manifest = second
+            val refresh = runCatching { bundle.fetchAvailableUpdateInfo(refresh = true) }
+            when (second) {
+                stableOnly() -> assertTrue(refresh.exceptionOrNull() is NoAvailableBundleException)
+                "{}" -> assertTrue(refresh.isFailure && refresh.exceptionOrNull() !is NoAvailableBundleException)
+                else -> assertEquals("3-dev", refresh.getOrThrow().version)
+            }
+        } finally {
+            resume.countDown()
+        }
+        val old = earlier.await()
+        if (first == stableOnly()) assertTrue(old.exceptionOrNull() is NoAvailableBundleException)
+        else assertEquals("2-dev", old.getOrThrow().version)
+        val next = runCatching { bundle.fetchLatestReleaseInfo() }
+        if (expected == null) {
+            assertTrue("late reply undid withdrawal", next.exceptionOrNull() is NoAvailableBundleException)
+            assertEquals(3, requests.size)
+        } else {
+            assertEquals("late reply replaced cache", expected, next.getOrThrow().version)
+            assertEquals(2, requests.size)
+        }
+    }
+
+    @Test fun latePreviewCannotUndoWithdrawal() = overlappingLookups(index(), stableOnly(), null)
+    @Test fun latePreviewCannotReplaceNewerPreview() = overlappingLookups(index(), index().replace("2-dev", "3-dev"), "3-dev")
+    @Test fun lateWithdrawalKeepsNewerPreview() = overlappingLookups(stableOnly(), index().replace("2-dev", "3-dev"), "3-dev")
+    @Test fun inconclusiveRefreshAllowsEarlierPreview() = overlappingLookups(index(), "{}", "2-dev")
+
+    @Test fun reseamEmptyPreviewChannelRetiresCachedRelease() = runBlocking {
+        manifest = index()
+        val bundle = source(temporary.newFolder(), usePrereleases = true)
+        assertEquals("2-dev", bundle.fetchAvailableUpdateInfo(refresh = true).version)
+        manifest = """{"bundle":{"public_key":"$key"},"releases":[{"version":"1","download_url":"stable.reseam"}]}"""
+        val error = failure { bundle.fetchAvailableUpdateInfo(refresh = true) }
+        assertTrue("valid Reseam withdrawal was inconclusive", error is NoAvailableBundleException)
+        assertTrue(failure { bundle.fetchLatestReleaseInfo() } is NoAvailableBundleException)
+        assertEquals(listOf(endpoint, endpoint, endpoint), requests.toList())
+    }
+
+    @Test fun malformedReseamOrChangedPublisherCannotRetireAPreview() = runBlocking {
+        manifest = index()
+        val bundle = source(temporary.newFolder(), usePrereleases = true)
+        assertEquals("2-dev", bundle.fetchAvailableUpdateInfo(refresh = true).version)
+        val stable = """{"bundle":{"public_key":"$key"},"releases":[{"version":"1","download_url":"stable.reseam"}]}"""
+        for (invalid in listOf(stable.replace(key, "cd".repeat(32)), stable.replace("download_url", "missing"),
+            stable.replace("[{", "[null,{"), stable.replace("[{", "[{\"prerelease\":\"unknown\","))) {
+            manifest = invalid
+            assertFalse(failure { bundle.fetchAvailableUpdateInfo(refresh = true) } is NoAvailableBundleException)
+            assertEquals("2-dev", bundle.fetchLatestReleaseInfo().version)
+        }
+        assertEquals(5, requests.size)
+    }
+
     @Test fun gitLabFindsABundleAfterAnUpcomingRelease() = runBlocking {
         val repository = "https://git.example/team/subgroup/patches"
         val api = "https://git.example/api/v4/projects/team%2Fsubgroup%2Fpatches/releases?per_page=50"
@@ -2177,6 +2329,30 @@ class ReseamRemoteBundleTest {
         }
         throw AssertionError("Expected operation to fail")
     }
+
+
+    private suspend fun checkBlankAssetUrl(gitLab: Boolean) {
+        val repository = if (gitLab) "https://git.example/team/subgroup/patches" else "https://git.example/team/patches"
+        val api = if (gitLab) "https://git.example/api/v4/projects/team%2Fsubgroup%2Fpatches/releases?per_page=50"
+            else "https://git.example/api/v1/repos/team/patches/releases?limit=50"
+        responses[api] = if (gitLab) gitLabPage("v2", "notes") else
+            """[{"tag_name":"v2","published_at":"2026-10-05T00:00:00Z","assets":[
+                {"name":"bundle.rvp","browser_download_url":"https://git.example/files/bundle.rvp"}]}]"""
+        val bundle = source(temporary.newFolder(), sourceEndpoint = repository)
+        assertEquals("v2", bundle.fetchAvailableUpdateInfo(refresh = true).version)
+        responses[api] = if (gitLab) """[{"tag_name":"v3","released_at":"2026-10-06T00:00:00Z",
+            "assets":{"links":[{"name":"bundle.rvp","url":""}]}}]"""
+            else """[{"tag_name":"v3","created_at":"2026-10-06T00:00:00Z","assets":[
+                {"name":"bundle.rvp","browser_download_url":""}]}]"""
+        responses["$api&page=2"] = "[]"
+        val error = failure { bundle.fetchAvailableUpdateInfo(refresh = true) }
+        assertFalse("blank asset URL retired cached release", error is NoAvailableBundleException)
+        assertEquals("v2", bundle.fetchLatestReleaseInfo().version)
+        assertEquals("https://git.example/files/bundle.rvp", bundle.fetchLatestReleaseInfo().downloadUrl)
+    }
+
+    @Test fun forgejoBlankAssetUrlCannotReplaceCachedRelease() = runBlocking { checkBlankAssetUrl(false) }
+    @Test fun gitLabBlankAssetUrlCannotReplaceCachedRelease() = runBlocking { checkBlankAssetUrl(true) }
 
     private fun source(directory: File, usePrereleases: Boolean = false, sourceEndpoint: String = endpoint,
         useLatest: Boolean = false, installedVersionSignature: String? = null) = JsonPatchBundle(

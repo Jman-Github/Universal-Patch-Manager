@@ -10,13 +10,14 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
 
 /** Reseam's patches.json publishing index and official single-release API response. */
 // https://reseam.app/docs/patches/publishing/
 // https://git.reseam.app/reseam/manager/src/commit/3cab4b1fad/composeApp/src/jvmCommonMain/kotlin/app/reseam/manager/data/ReleaseIndex.kt
 internal object ReseamBundleIndex {
-    data class Release(val asset: ReVancedAsset, val publicKey: String?)
+    sealed interface Selection
+    data class Release(val asset: ReVancedAsset, val publicKey: String?) : Selection
+    data class EmptyChannel(val publicKey: String?) : Selection
 
     private fun resolveDownloadUrl(endpoint: String, reference: String): String {
         val link = try {
@@ -71,15 +72,36 @@ internal object ReseamBundleIndex {
         }
     }
 
-    fun parse(json: JsonObject, endpoint: String, prerelease: Boolean?): Release? {
+    fun parse(json: JsonObject, endpoint: String, prerelease: Boolean?): Release? =
+        when (val selected = select(json, endpoint, prerelease)) {
+            null -> null
+            is Release -> selected
+            is EmptyChannel -> error("Reseam index has no release in the selected channel.")
+        }
+
+    fun select(json: JsonObject, endpoint: String, prerelease: Boolean?): Selection? {
         val publisher = json["bundle"] as? JsonObject ?: return null
-        val releases = (json["releases"] as? JsonArray)?.mapNotNull { it as? JsonObject }
-            ?: listOfNotNull(json["release"] as? JsonObject)
+        val releases = (json["releases"] as? JsonArray)?.map {
+            require(it is JsonObject) { "Invalid Reseam release." }
+            it
+        } ?: listOfNotNull(json["release"] as? JsonObject)
         require(releases.isNotEmpty()) { "Reseam index has no releases." }
-        val release = releases.firstOrNull {
-            prerelease == null || ((it["prerelease"] as? JsonPrimitive)?.booleanOrNull ?: false) == prerelease
-        } ?: error("Reseam index has no release in the selected channel.")
-        fun JsonObject.text(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
+        val release = releases.firstOrNull { row ->
+            val preview = row["prerelease"]?.let {
+                require(it is JsonPrimitive && !it.isString) { "Invalid Reseam channel." }
+                requireNotNull(it.booleanOrNull) { "Invalid Reseam channel." }
+            } ?: false
+            prerelease == null || preview == prerelease
+        } ?: run {
+            // Only a complete, usable index can prove absence. A single-release reply cannot.
+            require(json["releases"] is JsonArray) { "Reseam release is outside the selected channel." }
+            val available = requireNotNull(parseAll(json, endpoint))
+            return EmptyChannel(available.first().publicKey)
+        }
+        fun JsonObject.text(key: String) = get(key)?.let {
+            require(it is JsonPrimitive && it.isString) { "Invalid Reseam $key." }
+            it.content
+        }
         val downloadUrl = resolveDownloadUrl(endpoint, requireNotNull(release.text("download_url")))
         val key = publisher.text("public_key")?.also {
             require(it.matches(Regex("[a-fA-F0-9]{64}"))) { "Invalid Reseam publisher key." }

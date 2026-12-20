@@ -11,11 +11,14 @@ exec(helper.read_text(encoding="utf-8").split('(ROOT / "build").mkdir', 1)[0], e
 repo = (BASE / "domain/repository/DownloaderPluginRepository.kt").read_text(encoding="utf-8")
 file_method = "    suspend fun importSourceFile(" + repo.split("    suspend fun importSourceFile(", 1)[1].split("    suspend fun catalogAssets(", 1)[0]
 catalog_method = "    suspend fun catalogAssets(" + repo.split("    suspend fun catalogAssets(", 1)[1].split("    fun catalogSource(", 1)[0]
-asset_guard = "                val asset = release.assets" + repo.split("                val asset = release.assets", 1)[1].split("                val key = releaseVersionKey", 1)[0]
+update_check = repo[repo.index("    private suspend fun checkDownloaderUpdates("):repo.index("    suspend fun importSourceFile(")]
+asset_guard = update_check[update_check.index("                val asset = release.matchingAsset"):update_check.index("                val key = releaseVersionKey")]
+version_key = repo[repo.index("    private fun releaseVersionKey("):repo.index("    private fun normalizeAssetSelector(")]
 update_method = "    private suspend fun updateEntry(" + repo.split("    private suspend fun updateEntry(", 1)[1].split("    private suspend fun shouldAutoUpdate(", 1)[0]
 vm = (BASE / "ui/viewmodel/DownloadsViewModel.kt").read_text(encoding="utf-8")
 import_method = "    suspend fun importPluginSourceResult(" + vm.split("    suspend fun importPluginSourceResult(", 1)[1].split("    fun updatePluginSource", 1)[0]
 fixture = r'''
+import app.universal.patch.manager.network.downloader.DownloaderCatalogItem
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -33,40 +36,52 @@ object R { object string { const val downloader_replace_fail=1 } }
 fun Throwable.simpleMessage()=message
 data class DownloaderPluginSourceEntry(
     val id:String,val repoUrl:String,val assetSelector:String,val autoUpdate:Boolean,
-    val trustedSignatureHex:String?=null,
-    val latest:Boolean=false, val prerelease:Boolean=false, val versionKey:String?=null
+    val trustedSignatureHex:String?=null, val trustedAsHelperApp:Boolean=false,
+    val latest:Boolean=false, val prerelease:Boolean=false, val versionKey:String?=null,
+    val pendingRestore:PendingDownloaderRestore?=null
 )
-data class DownloaderCatalogItem(
-    val id:String,val name:String,val version:String,val repoUrl:String,
-    val assetSelector:String,val downloadUrl:String,val versionKey:String,val size:Long?
-)
+data class PendingDownloaderRestore(val expectedSignatureHex:String?, val expectHelper:Boolean, val approvedFilename:String?=null,
+    val approvedVersionKey:String?=null, val requestedVersionKey:String?=null, val retainedSiblingId:String?=null,
+    val requestedAutoUpdate:Boolean?=null, val requestedLatest:Boolean?=null, val requestedPrerelease:Boolean?=null)
 data class Info(val packageName:String)
 data class Asset(val name:String,val downloadUrl:String,val size:Long?=null)
 data class Release(val assets:List<Asset>,val tagName:String="v1")
 typealias GitHubRelease=Release
+typealias GitHubAsset=Asset
 typealias RuntimeDownloadProgress=Unit
 object Log { fun w(tag:String,message:String,error:Throwable) {} }
 class Repository(val app:App,val root:File) {
     val tag="fixture"
     val updateCheckMutex=Mutex()
+    val reloadMutex=Mutex()
     var entries=emptyList<DownloaderPluginSourceEntry>()
     var cancelAfterInspect:Job?=null
     var latestFetches=0
     var requestedPrerelease:Boolean?=null
     var latest=Release(emptyList())
     var downloaded:Asset?=null
-    suspend fun latestReleaseFor(repoUrl:String,prerelease:Boolean?):Release {
+    suspend fun requireRestoreNetwork() {}
+    suspend fun latestReleaseFor(repoUrl:String,prerelease:Boolean?,beforeRequest:(suspend ()->Unit)?=null):Release {
+        beforeRequest?.invoke()
         latestFetches++
         requestedPrerelease=prerelease
         return latest
     }
     fun canonicalAssetSelector(value:String)=value
-    fun releaseVersionKey(release:Release,asset:Asset)=release.tagName+":"+asset.downloadUrl
-    suspend fun downloadAssetToEntry(entry:DownloaderPluginSourceEntry,asset:Asset,onProgress:((RuntimeDownloadProgress)->Unit)?=null) {
+    fun downloaderRepositoryKey(url:String)=url.lowercase()
+''' + version_key + r'''
+    suspend fun validateManagedReplacement(entry:DownloaderPluginSourceEntry)=entry
+    suspend fun downloadAssetToEntry(entry:DownloaderPluginSourceEntry,asset:Asset,
+        onProgress:((RuntimeDownloadProgress)->Unit)?,checkNetwork:Boolean,save:suspend ()->Unit) {
         downloaded=asset
+        save()
     }
-    suspend fun updateForTest(entry:DownloaderPluginSourceEntry,selected:Release?=null) =
-        updateEntry(entry, force=false, selectedRelease=selected)
+    suspend fun updateForTest(entry:DownloaderPluginSourceEntry,selected:Release?=null):DownloaderPluginSourceEntry {
+        entries=listOf(entry)
+        val result=updateEntry(entry, selectedRelease=selected, checkNetwork=selected!=null)
+        check(entries.single()==result)
+        return result
+    }
     var failWrite=false
     var failure:Throwable?=null
     var releases=mutableMapOf<String,Release>()
@@ -165,14 +180,14 @@ fun main()=runBlocking {
         val updateSource=original.copy(assetSelector="plugin.apk", repoUrl="https://example.test/repo")
         val updated=repository.updateForTest(updateSource, selected)
         check(repository.latestFetches==0 && repository.downloaded?.downloadUrl=="checked-asset")
-        check(updated.versionKey=="v1:checked-asset")
+        check(updated.versionKey=="v1:plugin.apk")
         repository.pending[updateSource.id]="old update"
         check(!repository.hasAsset(updateSource, Release(emptyList())))
         check(repository.pending.isEmpty()) { "Removed APKs must clear stale update notices" }
         check(repository.hasAsset(updateSource, selected))
         val manual=repository.updateForTest(updateSource.copy(prerelease=true))
         check(repository.latestFetches==1 && repository.downloaded?.downloadUrl=="newer-asset")
-        check(manual.versionKey=="v2:newer-asset")
+        check(manual.versionKey=="v2:plugin.apk")
         check(repository.requestedPrerelease==true && manual.prerelease) {
             "Updating or repairing an existing source must retain its release channel"
         }
@@ -195,6 +210,7 @@ fun main()=runBlocking {
     }
 }
 '''
+(ROOT / "build").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="downloader-review-", dir=ROOT / "build") as directory:
     work = Path(directory)
     source = work / "Test.kt"
@@ -204,6 +220,7 @@ with tempfile.TemporaryDirectory(prefix="downloader-review-", dir=ROOT / "build"
     cp = env["cp"]
     subprocess.run(list(map(str, [env["JAVA"], "-cp", cp(env["compiler"]),
         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect", "-jvm-target", "17",
-        "-classpath", cp(deps), "-d", classes, source])), check=True, timeout=120)
+        "-classpath", cp(deps), "-d", classes, source, BASE / "network/downloader/DownloaderCatalogItem.kt"])),
+        check=True, timeout=120)
     subprocess.run(list(map(str, [env["JAVA"], "-cp", cp([classes] + deps), "TestKt"])),
                    check=True, timeout=45)

@@ -14,11 +14,13 @@ import org.koin.dsl.bind
 val serviceModule = module {
     single {
         val network = get<app.universal.patch.manager.data.platform.NetworkInfo>()
-        HttpService(get(), get(), isOnline = network::isConnected)
+        HttpService(get(), get(), isOnline = network::isConnected,
+            guardedClient = get(named("gitlab-bundle-client")))
     }
     singleOf(::GitLabBundleCredentials) bind GitLabTokenProvider::class
     single {
-        val privateHttp = HttpService(get(), get(named("gitlab-bundle-client")),
+        val guarded = get<io.ktor.client.HttpClient>(named("gitlab-bundle-client"))
+        val privateHttp = HttpService(get(), guarded, guardedClient = guarded,
             isOnline = get<NetworkInfo>()::isConnected, downloadWarning = { _, _ -> })
         BundleHttp(get(), privateHttp, get())
     }

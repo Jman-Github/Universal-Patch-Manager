@@ -8,6 +8,11 @@ BASE = ROOT / "app/src/main/java/app/universal/patch/manager"
 helper = ROOT / "app/src/test/scripts/bundle-ui-issues-test.py"
 env = {"__file__": str(helper)}
 exec(helper.read_text(encoding="utf-8").split('(ROOT / "build").mkdir', 1)[0], env)
+# Feed the real provider grouping and asset IDs to the ViewModel, including filtered sibling groups.
+repo = (BASE / "domain/repository/DownloaderPluginRepository.kt").read_text(encoding="utf-8")
+assets = repo[repo.index("    suspend fun catalogAssets("):repo.index("    fun catalogSource(")]
+assets += repo[repo.index("    private fun isSupportedDownloaderAsset("):repo.index("    private enum class SourceUpdateMode")]
+assets += repo[repo.index("        val VERSION_SUFFIX_REGEX"):repo.index("        val GITHUB_URL_REGEX")]
 files = {
     "State.kt": """
 package androidx.compose.runtime
@@ -62,6 +67,19 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import app.universal.patch.manager.network.downloader.*
 import app.universal.patch.manager.network.runtime.*
+data class GitHubAsset(val name:String,val downloadUrl:String,val size:Long?=null)
+data class GitHubRelease(val tagName:String,val assets:List<GitHubAsset>)
+data class Pending(val requestedVersionKey:String?)
+data class Saved(val repoUrl:String,val assetSelector:String,val versionKey:String?,val pendingRestore:Pending?=null)
+class Provider(val release:GitHubRelease,val saved:List<Saved>) {
+ val tag="fixture"
+ object Log { fun w(tag:String,message:String,error:Throwable) {} }
+ fun latestImportReleaseFor(repo:String)=release
+ fun readSourceEntries()=saved
+ fun downloaderRepositoryKey(url:String)=url.lowercase()
+ fun String.toDownloaderMainName()=this
+""" + assets + """
+}
 class DownloaderPluginRepository {
  val sourceStates=MutableStateFlow(emptyMap<String,DownloaderPluginSourceState>())
  var catalog=emptyList<DownloaderCatalogItem>()
@@ -88,7 +106,7 @@ class DownloaderPluginRepository {
   sourceStates.value=sourceStates.value+(item.id to
    DownloaderPluginSourceState(Entry(item.versionKey,item.id),DownloaderPluginSourceState.State.Untrusted))
  }
- suspend fun updateSource(id:String,onProgress:((RuntimeDownloadProgress)->Unit)?=null) {
+ suspend fun repairSource(id:String,onProgress:((RuntimeDownloadProgress)->Unit)?=null) {
   attempts.add("url-"+id)
   repairs.add(id)
   gate?.await()
@@ -175,6 +193,34 @@ fun main()=runBlocking {
  check(vm.catalog.map { it.id }==listOf("a") && vm.selectedIds==setOf("a"))
  println("PASS: successful refresh removes entries no longer provided")
  vm.scope.cancel()
+
+ val provider="https://github.com/brosssh/revanced-manager-downloaders"
+ suspend fun choices(tag:String,vararg versions:String):List<DownloaderCatalogItem> {
+  val assets=versions.map { GitHubAsset("plugin-$it.apk","url-$it") }
+  val saved=Saved(provider,"plugin",tag+":"+assets.first().name)
+  return Provider(GitHubRelease(tag,assets),listOf(saved)).catalogAssets().filter { it.repoUrl==provider }
+ }
+ suspend fun refreshChoice(before:List<DownloaderCatalogItem>,after:List<DownloaderCatalogItem>,keep:Boolean) {
+  val source=DownloaderPluginRepository()
+  source.catalog=before
+  val model=DownloaderCatalogViewModel(source,PM())
+  model.select(before.single().id,true)
+  source.catalog=after
+  model.refresh().join()
+  check(model.catalog==after && model.warning==null)
+  check(model.selectedIds==if (keep) setOf(after.single().id) else emptySet<String>()) { "wrong selection after APK rename" }
+  model.downloadSelected().join()
+  check(source.attempts==if (keep) listOf(after.single().downloadUrl) else emptyList<String>())
+  model.scope.cancel()
+ }
+ val old=choices("v1","1.0")
+ val next=choices("v2","2.0")
+ refreshChoice(old,choices("v1","1.1"),false)
+ refreshChoice(old,choices("v2","2.0","2.1"),false)
+ refreshChoice(choices("v1","1.0","1.1"),next,false)
+ println("PASS: same-tag withdrawals and filtered selector collisions never inherit selection")
+ refreshChoice(old,next,true)
+ println("PASS: a unique renamed APK stays selected on a new tag and downloads its new URL")
 }
 """
 }
@@ -184,6 +230,7 @@ files["RuntimeDownloadProgress.kt"] = (BASE / "network/runtime/RuntimeDownloadPr
 # The platform source fixture only needs identity, while the production VM exposes the source id for APK lookup.
 files["Source.kt"] = files["Source.kt"].replace("data class Entry(val versionKey:String?)",
     'data class Entry(val versionKey:String?,val id:String="source")')
+(ROOT / "build").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="downloader-catalog-", dir=ROOT / "build") as directory:
     work = Path(directory)
     sources = []

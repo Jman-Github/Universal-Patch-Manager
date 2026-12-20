@@ -170,12 +170,7 @@ fun DownloadsSettingsScreen(
     }
     val managedHelperPackages = remember(sourceStates) {
         sourceStates.values.mapNotNull { source ->
-            when (val state = source.state) {
-                is DownloaderPluginSourceState.State.HelperApp -> state.packageName
-                is DownloaderPluginSourceState.State.Untrusted ->
-                    state.packageName.takeIf { state.helperApp }
-                else -> null
-            }
+            (source.state as? DownloaderPluginSourceState.State.HelperApp)?.packageName
         }.toSet()
     }
     val remoteSourceBusyState = viewModel.remoteSourceBusyState

@@ -22,6 +22,7 @@ import app.universal.patch.manager.network.service.sameOrigin
 import app.universal.patch.manager.network.utils.APIResponse
 import app.universal.patch.manager.network.utils.getOrNull
 import app.universal.patch.manager.network.utils.getOrThrow
+import app.universal.patch.manager.util.sha256OrNull
 import app.universal.patch.manager.patcher.patch.PatchBundle
 import app.universal.patch.manager.patcher.patch.ReseamBundleFormat
 import app.universal.patch.manager.patcher.reseam.ReseamRuntimeBridge
@@ -169,6 +170,9 @@ data class PatchBundleChangelogResult(
 
 typealias PatchBundleDownloadProgress = (bytesRead: Long, bytesTotal: Long?) -> Unit
 
+/** A completed lookup found no compatible release. Transport and decoding failures are not withdrawals. */
+internal class NoAvailableBundleException(message: String) : NoSuchElementException(message)
+
 sealed class RemotePatchBundle(
     name: String,
     uid: Int,
@@ -188,7 +192,20 @@ sealed class RemotePatchBundle(
     internal val bundleHttp: BundleHttp by inject()
     open val supportsHistoricalChangelog: Boolean = false
 
-    protected abstract suspend fun getLatestInfo(generation: String?): ReVancedAsset
+    protected abstract suspend fun getLatestInfo(generation: String?, refresh: Boolean): ReVancedAsset
+
+    protected fun exactRegistryVersion(): String? {
+        val url = endpoint.toHttpUrlOrNull() ?: return null
+        if (url.host != ExternalBundlesEndpoints.REGISTRY_HOST ||
+            !ExternalBundlesEndpoints.isBundleApiPath(url.encodedPath.trimEnd('/'))) return null
+        return url.queryParameter("version")?.takeUnless { it.isBlank() || it.equals("latest", true) }
+    }
+
+    protected fun ReVancedAsset.checkRegistryVersion(requested: String?): ReVancedAsset {
+        require(requested == null || version == requested) { "Registry returned a different bundle version" }
+        return this
+    }
+
     abstract fun copy(
         error: Throwable? = this.error,
         name: String = this.name,
@@ -220,6 +237,18 @@ sealed class RemotePatchBundle(
         enabled
     )
 
+    protected fun normalizeSha256FileHash(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val digest = when {
+            trimmed.startsWith("sha256:", ignoreCase = true) -> trimmed.substringAfter(':')
+            ':' !in trimmed -> trimmed
+            else -> return null
+        }
+        if (!digest.matches(Regex("^[0-9a-fA-F]{64}$"))) return null
+        return digest.lowercase(Locale.US)
+    }
+
     // PR #35: https://github.com/Jman-Github/Universal-Patch-Manager/pull/35
     protected open suspend fun download(
         info: ReVancedAsset,
@@ -240,6 +269,17 @@ sealed class RemotePatchBundle(
                 bundleHttp.download(info.downloadUrl, tempFile, onProgress, privateSource = generation != null || guardedPin) {
                     beforeDownload()
                     checkReleaseCredential(generation)
+                }
+                // Registry REST manifests also carry a digest when GraphQL hydration failed.
+                val catalogAsset = this@RemotePatchBundle is ExternalGraphqlPatchBundle ||
+                    endpoint.toHttpUrlOrNull()?.let {
+                        ExternalBundlesEndpoints.isExternalBundlesHost(it.host) &&
+                            ExternalBundlesEndpoints.isBundleApiPath(it.encodedPath)
+                    } == true
+                if (catalogAsset) normalizeSha256FileHash(info.fileHash)?.let { expected ->
+                    if (tempFile.sha256OrNull() != expected) {
+                        throw IOException("Downloaded patch bundle does not match its catalog SHA-256")
+                    }
                 }
                 validateDownloadedPatchBundle(tempFile, info.downloadUrl)
                 checkReleaseCredential(generation)
@@ -289,7 +329,7 @@ sealed class RemotePatchBundle(
         fetchLatestReleaseInfo(refresh)
 
     fun isUpdateAvailable(info: ReVancedAsset, forNotification: Boolean = false): Boolean =
-        isRemoteBundleVersionUpdate(
+        !isDiscoveryDowngrade(info) && isRemoteBundleVersionUpdate(
             latestVersion = info.version,
             installedVersion = installedVersionSignatureInternal.takeIf { hasInstalled() },
             manifestVersion = if (forNotification && isVersionPinned &&
@@ -299,6 +339,21 @@ sealed class RemotePatchBundle(
                 (forNotification && isVersionPinned),
             pinnedVersion = isVersionPinned && !forNotification,
         )
+
+    // A changed URL or digest is not permission to roll back a moving Latest selection.
+    protected fun isDiscoveryDowngrade(info: ReVancedAsset): Boolean {
+        if (!hasInstalled() || isVersionPinned) return false
+        val url = endpoint.toHttpUrlOrNull() ?: return false
+        if (!ExternalBundlesEndpoints.isExternalBundlesHost(url.host) ||
+            !url.queryParameter("version").equals("latest", true)) return false
+        val icon = registryBundleIconSource(endpoint) ?: return false
+        val channel = icon.prerelease
+        val current = installedVersionSignatureInternal?.takeIf { it.isNotBlank() } ?: version ?: return false
+        // An explicit switch between stable and preview stays permitted; inside the
+        // installed channel a withdrawal must not roll the version backwards.
+        if (channel != null && isBundlePrereleaseTag(current) != channel) return false
+        return (compareBundleVersions(info.version, current) ?: 0) < 0
+    }
 
     internal open suspend fun releaseCredentialGeneration(): String? = null
 
@@ -310,22 +365,51 @@ sealed class RemotePatchBundle(
         val key = "$uid|${latestInfoCacheIdentity()}"
         val generation = releaseCredentialGeneration()
         val now = System.currentTimeMillis()
-        if (!refresh) {
-            val cached = changelogCacheMutex.withLock {
-                changelogCache[key]?.takeIf { it.generation == generation && now - it.timestamp <= CHANGELOG_CACHE_TTL }
-            }
-            if (cached != null) {
-                checkReleaseCredential(generation)
-                return cached.asset
+        val request = Any()
+        val cached = synchronized(changelogCache) {
+            changelogCache[key]?.takeIf {
+                !refresh && it.generation == generation && now - it.timestamp in 0..CHANGELOG_CACHE_TTL
+            } ?: run {
+                pendingChangelogs.getOrPut(key) { mutableListOf() }.add(request)
+                null
             }
         }
-        val asset = getLatestInfo(generation)
-        // A request can outlive either token rotation or removal. Never publish its result under a new account.
-        checkReleaseCredential(generation)
-        changelogCacheMutex.withLock {
-            changelogCache[key] = CachedChangelog(asset, now, generation)
+        if (cached != null) {
+            checkReleaseCredential(generation)
+            return cached.asset
         }
-        return asset
+
+        // A definitive answer supersedes older in-flight reads, even when the
+        // channel is empty. A failed or cancelled request supersedes nothing.
+        suspend fun publish(asset: ReVancedAsset?) {
+            checkReleaseCredential(generation)
+            synchronized(changelogCache) {
+                val pending = pendingChangelogs[key] ?: return
+                val position = pending.indexOf(request)
+                if (position < 0) return
+                pending.subList(0, position + 1).clear()
+                if (asset == null) changelogCache.remove(key)
+                else changelogCache[key] = CachedChangelog(asset, now, generation)
+                publishedReleases[key] = PublishedRelease(asset, generation, now)
+            }
+        }
+        try {
+            val asset = try {
+                getLatestInfo(generation, refresh)
+            } catch (empty: NoAvailableBundleException) {
+                publish(null)
+                throw empty
+            }
+            publish(asset)
+            return asset
+        } finally {
+            synchronized(changelogCache) {
+                pendingChangelogs[key]?.let { pending ->
+                    pending.remove(request)
+                    if (pending.isEmpty()) pendingChangelogs.remove(key)
+                }
+            }
+        }
     }
 
     protected fun isGitLabChangelog(asset: ReVancedAsset) =
@@ -409,6 +493,8 @@ sealed class RemotePatchBundle(
 
     protected open suspend fun latestInfoCacheIdentity(): String = endpoint
 
+    protected open suspend fun latestPublicationCacheIdentity(): String = latestInfoCacheIdentity()
+
     protected open suspend fun historicalInfoCacheIdentity(): String = latestInfoCacheIdentity()
 
     protected open suspend fun getHistoricalChangelogEntries(limit: Int): List<PatchBundleChangelogEntry> =
@@ -461,13 +547,25 @@ sealed class RemotePatchBundle(
         return "https://github.com/$owner/$repo"
     }
 
+    data class PublishedRelease(val asset: ReVancedAsset?, val generation: String?, val timestamp: Long)
+
+    /** Stream key used by a fetch; capture before the network call for non-suspending revalidation. */
+    suspend fun latestPublicationKey(): String = "$uid|${latestPublicationCacheIdentity()}"
+
+    /** Newest answer published by a completed lookup on this release stream, including withdrawals. */
+    fun latestPublishedRelease(publicationKey: String): PublishedRelease? =
+        synchronized(changelogCache) { publishedReleases[publicationKey] }
+
+    suspend fun latestPublishedRelease(): PublishedRelease? = latestPublishedRelease(latestPublicationKey())
+
     companion object {
         const val updateFailMsg = "Failed to update patches"
         private const val CHANGELOG_CACHE_TTL = 10 * 60 * 1000L
         private const val DEFAULT_CHANGELOG_HISTORY_LIMIT =
             PreferencesManager.DEFAULT_BUNDLE_CHANGELOG_FETCH_LIMIT
-        private val changelogCacheMutex = Mutex()
         private val changelogCache = mutableMapOf<String, CachedChangelog>()
+        private val publishedReleases = mutableMapOf<String, PublishedRelease>()
+        private val pendingChangelogs = mutableMapOf<String, MutableList<Any>>()
         private val changelogHistoryCacheMutex = Mutex()
         private val changelogHistoryCache = mutableMapOf<String, CachedChangelogHistory>()
     }
@@ -582,6 +680,14 @@ class JsonPatchBundle(
             fetchLatestReleaseInfo(refresh)
         }
 
+    protected override suspend fun latestPublicationCacheIdentity(): String =
+        if (useSpecificVersion) {
+            withRepositorySettings(repositorySettings.copy(useSpecificVersion = false))
+                .latestInfoCacheIdentity()
+        } else {
+            latestInfoCacheIdentity()
+        }
+
     // A restored pin can name the exported manifest while this installation retains its signed URL.
     private fun ReVancedAsset.isManifestPin() = pageUrl == endpoint || pageUrl == endpoint.bundleEndpointForExport()
 
@@ -598,7 +704,7 @@ class JsonPatchBundle(
         else -> this
     }
 
-    override suspend fun getLatestInfo(generation: String?) = withContext(Dispatchers.IO) {
+    override suspend fun getLatestInfo(generation: String?, refresh: Boolean) = withContext(Dispatchers.IO) {
         if (useSpecificVersion) {
             val pin = selectedVersion?.forCredential(generation) ?: error("Select a patch bundle version before updating.")
             if (pin.downloadUrl.isNotBlank()) {
@@ -610,7 +716,7 @@ class JsonPatchBundle(
             return@withContext resolveGitLabPin(pin, generation)
                 ?: error("The pinned GitLab asset is unavailable.")
         }
-        latestUnpinnedRelease(generation)
+        latestUnpinnedRelease(generation).checkRegistryVersion(exactRegistryVersion())
     }
 
     // A failed credential read says nothing about whether the index exists. Only an
@@ -644,7 +750,7 @@ class JsonPatchBundle(
                     RepositoryBundleReleaseChannel.PRERELEASE -> true
                     RepositoryBundleReleaseChannel.LATEST -> null
                 }
-            ) ?: throw NoSuchElementException("No compatible repository release asset found")
+            ) ?: throw NoAvailableBundleException("No compatible repository release asset found")
         }
         val document = manifestForDiscovery()
         val prerelease = when (releaseChannel) {
@@ -655,8 +761,18 @@ class JsonPatchBundle(
         // A Reseam index owns release selection and signer trust even when hosted on GitHub.
         // Parse and validate it outside the legacy repository fallback so errors cannot bypass it.
         document.getOrNull()?.let { manifest ->
-            val reseam = manifest.decode { ReseamBundleIndex.parse(it, endpoint, prerelease) }
-            if (reseam != null) return acceptReseamRelease(reseam, generation).withNotesOrigin(manifest.notesGeneration)
+            when (val selected = manifest.decode { ReseamBundleIndex.select(it, endpoint, prerelease) }) {
+                null -> Unit // A legacy manifest still follows the repository rules below.
+                is ReseamBundleIndex.Release ->
+                    return acceptReseamRelease(selected, generation).withNotesOrigin(manifest.notesGeneration)
+                is ReseamBundleIndex.EmptyChannel -> {
+                    val signer = directory.resolve("reseam-signer")
+                    require(!signer.exists() || signer.readText().trim().equals(selected.publicKey, ignoreCase = true)) {
+                        "Reseam publisher key changed."
+                    }
+                    throw NoAvailableBundleException("Reseam index has no release in the selected channel.")
+                }
+            }
         }
 
         fun requestManifest(): ReVancedAsset {
@@ -685,7 +801,9 @@ class JsonPatchBundle(
                     source = releaseSource,
                     preferredExtension = repositoryBundleExtension(manifest),
                     prerelease = prerelease,
-                )
+                ) ?: if (manifest != null && releaseChannel != RepositoryBundleReleaseChannel.RELEASE) {
+                    throw NoAvailableBundleException("No compatible repository release asset found")
+                } else null
             },
             fallbackToManifestWhenReleaseMissing =
                 releaseChannel == RepositoryBundleReleaseChannel.RELEASE,
@@ -945,7 +1063,8 @@ class JsonPatchBundle(
         prerelease: Boolean?,
     ): ReVancedAsset? = when (source) {
         is RepositoryReleaseSource.GitHub -> releaseApi.findInRepositoryReleases(source.repositoryUrl, prerelease, 50) { page ->
-            page.mapNotNull { it.toPatchBundleAsset(source.repositoryUrl, preferredExtension) }.maxByOrNull { it.createdAt }
+            page.mapNotNull { it.toPatchBundleAsset(source.repositoryUrl, preferredExtension, requireTime = true) }
+                .maxByOrNull { it.createdAt }
         }.getOrThrow()
 
         // Forgejo and Gitea use the same public release/asset fields as GitHub.
@@ -966,7 +1085,7 @@ class JsonPatchBundle(
                     http.request<List<GitHubRelease>> { url("${source.apiUrl}/releases?limit=50&page=$page") }.getOrThrow()
                 }) { release ->
                     release.takeIf { !it.draft && (prerelease == null || it.prerelease == prerelease) }
-                        ?.toPatchBundleAsset(source.repositoryUrl, preferredExtension)
+                        ?.toPatchBundleAsset(source.repositoryUrl, preferredExtension, requireTime = true)
                 }
             }
         }
@@ -974,7 +1093,7 @@ class JsonPatchBundle(
         is RepositoryReleaseSource.GitLab -> {
             findGitLabRelease(source) { release ->
                 release.takeIf { !it.upcomingRelease && (prerelease == null || isBundlePrereleaseTag(it.tagName) == prerelease) }
-                    ?.toPatchBundleAsset(source.repositoryPath, preferredExtension, source.origin)
+                    ?.toPatchBundleAsset(source.repositoryPath, preferredExtension, source.origin, requireTime = true)
             }
         }
     }
@@ -1034,7 +1153,8 @@ class JsonPatchBundle(
         var page = 1
         while (true) {
             val fresh = batch.filter { seen.add(tag(it)) }
-            if (fresh.isEmpty()) return null
+            if (batch.isEmpty()) return null
+            if (fresh.isEmpty()) throw NoSuchElementException("Repository release feed repeated a page")
             fresh.mapNotNull(asset).maxByOrNull { it.createdAt }?.let { return it }
             batch = next(++page)
         }
@@ -1042,10 +1162,12 @@ class JsonPatchBundle(
 
     private fun GitHubRelease.toPatchBundleAsset(
         repositoryUrl: String,
-        preferredExtension: String?
+        preferredExtension: String?,
+        requireTime: Boolean = false,
     ): ReVancedAsset? {
+        require(!requireTime || hasAssetList) { "Missing repository release assets." }
         val asset = assets.selectGitHubPatchBundleAsset(preferredExtension) ?: return null
-        val created = (publishedAt ?: createdAt)?.toUtcLocalDateTime() ?: return null
+        val created = (publishedAt ?: createdAt).releaseTime(requireTime) ?: return null
         return ReVancedAsset(
             downloadUrl = asset.downloadUrl,
             createdAt = created,
@@ -1061,23 +1183,25 @@ class JsonPatchBundle(
         preferredExtension: String?,
         origin: String = "https://gitlab.com",
         pinnedKey: String? = null,
+        requireTime: Boolean = false,
     ): ReVancedAsset? {
-        val linksToCheck = if (pinnedKey == null) assets.links else {
-            val match = assets.links.singleOrNull { link ->
+        val assetLinks = assets.links ?: if (requireTime) error("Missing GitLab release links.") else return null
+        val linksToCheck = if (pinnedKey == null) assetLinks else {
+            val match = assetLinks.singleOrNull { link ->
                 if (pinnedKey.startsWith("url:")) gitLabUrlKey(link.resolvedGitLabUrl(origin)) == pinnedKey
                 else gitLabAssetKey("name", link.name) == pinnedKey
             } ?: return null
             listOf(match)
         }
         val asset = linksToCheck.selectGitLabPatchBundleAsset(preferredExtension) ?: return null
-        val created = (releasedAt ?: createdAt)?.toUtcLocalDateTime() ?: return null
+        val created = (releasedAt ?: createdAt).releaseTime(requireTime) ?: return null
         val project = RepositoryReleaseSource.GitLab(repositoryPath, origin)
         val download = asset.resolvedGitLabUrl(origin)
         return ReVancedAsset(
             downloadUrl = download,
             gitLabAssetKey = gitLabAssetKey("name", asset.name),
             createdAt = created,
-            signatureDownloadUrl = assets.links.findGitLabSignatureUrl(asset.name, origin),
+            signatureDownloadUrl = assetLinks.findGitLabSignatureUrl(asset.name, origin),
             // Changelog entries also persist this field, independently of the installed-page record.
             pageUrl = project.checkedReleasePage(links?.self, tagName)
                 ?: project.webUrl?.let { repositoryReleasePage(it, tagName, project) }
@@ -1089,16 +1213,30 @@ class JsonPatchBundle(
 
     private fun List<GitHubAsset>.selectGitHubPatchBundleAsset(
         preferredExtension: String?
-    ): GitHubAsset? = firstOrNull { asset ->
-        val extension = asset.name.patchBundleExtension() ?: asset.downloadUrl.patchBundleExtension()
-        extension != null && (preferredExtension == null || extension == preferredExtension)
+    ): GitHubAsset? {
+        val matching = filter { asset ->
+            val extension = asset.name.patchBundleExtension() ?: asset.downloadUrl.patchBundleExtension()
+            extension != null && (preferredExtension == null || extension == preferredExtension)
+        }
+        val usable = matching.firstOrNull { it.downloadUrl.isNotBlank() }
+        if (usable == null && matching.isNotEmpty()) error("Release asset URL is missing.")
+        return usable
     }
 
     private fun List<GitLabReleaseLink>.selectGitLabPatchBundleAsset(
         preferredExtension: String?
-    ): GitLabReleaseLink? = firstOrNull { link ->
-        val extension = link.name.patchBundleExtension() ?: link.resolvedGitLabUrl().patchBundleExtension()
-        extension != null && (preferredExtension == null || extension == preferredExtension)
+    ): GitLabReleaseLink? {
+        val matching = filter { link ->
+            val extension = link.name.patchBundleExtension() ?: link.resolvedGitLabUrl().patchBundleExtension()
+            extension != null && (preferredExtension == null || extension == preferredExtension)
+        }
+        val usable = matching.firstOrNull { link ->
+            val raw = link.directAssetUrl?.takeUnless { it.isBlank() } ?: link.url
+            val path = runCatching { java.net.URI(raw).rawPath }.getOrNull()
+            !path.isNullOrBlank() && path.trim('/').isNotBlank()
+        }
+        if (usable == null && matching.isNotEmpty()) error("Release asset URL is missing.")
+        return usable
     }
 
     private fun List<GitHubAsset>.findGitHubSignatureUrl(assetName: String): String? {
@@ -1138,9 +1276,12 @@ class JsonPatchBundle(
             .takeIf { it == "rvp" || it == "mpp" || it == "reseam" }
     }
 
-    private fun String.toUtcLocalDateTime(): LocalDateTime? = runCatching {
-        Instant.parse(this).toLocalDateTime(TimeZone.UTC)
-    }.getOrNull()
+    // History can skip an undated row. A latest check cannot infer withdrawal or a rollback from it.
+    private fun String?.releaseTime(required: Boolean): LocalDateTime? {
+        val time = this?.let { runCatching { Instant.parse(it).toLocalDateTime(TimeZone.UTC) }.getOrNull() }
+        if (time == null && required) throw IOException("Missing or invalid repository release timestamp")
+        return time
+    }
 
 }
 
@@ -1177,7 +1318,7 @@ class GitHubPullRequestBundle(
 
     private val api: UpmAPI by inject()
 
-    override suspend fun getLatestInfo(generation: String?) = withContext(Dispatchers.IO) {
+    override suspend fun getLatestInfo(generation: String?, refresh: Boolean) = withContext(Dispatchers.IO) {
         val (owner, repo, prNumber) = endpoint.split("/").let { parts ->
             Triple(parts[3], parts[4], parts[6])
         }
@@ -1337,6 +1478,24 @@ class ExternalGraphqlPatchBundle(
     private val officialApi: UpmAPI by inject()
     override val supportsHistoricalChangelog: Boolean = true
     private val installedArtifactUrlFile = directory.resolve("installed_artifact_url")
+    // Older imports did not record a pending endpoint. Only resume their snapshot
+    // when the saved source and channel still match and no install ever succeeded.
+    private fun initialSelectionMatches(): Boolean? {
+        if (metadata.bundleId <= 0 || hasInstalled() || readInstalledArtifactUrl() != null) return null
+        metadata.pendingDiscoveryEndpoint?.let { return it == endpoint }
+        if (metadata.resolvedFromLookup || metadata.numericMigration != null || metadata.sourceUrl.isNullOrBlank()) return null
+        // Legacy reloads could copy the sidecar version into an empty Room row. An
+        // untouched import still has its original timestamps and no installed URL.
+        val seededOnReload = createdAt != null && createdAt == updatedAt &&
+            installedVersionSignature == metadata.version
+        if (!installedVersionSignature.isNullOrBlank() && !seededOnReload) return null
+        val selected = registryBundleIconSource(endpoint) ?: return null
+        return selected.sourceUrl.trimEnd('/') == metadata.sourceUrl?.trimEnd('/') &&
+            selected.prerelease == metadata.isPrerelease
+    }
+
+    // A candidate channel shares storage with the currently selected release.
+    private var deferSelectionWrite = false
     private data class EndpointMetadata(
         val owner: String?,
         val repo: String?,
@@ -1351,13 +1510,15 @@ class ExternalGraphqlPatchBundle(
         val sourceUrl: String?
     )
 
-    override suspend fun getLatestInfo(generation: String?): ReVancedAsset = withContext(Dispatchers.IO) {
+    override suspend fun getLatestInfo(generation: String?, refresh: Boolean): ReVancedAsset = withContext(Dispatchers.IO) {
         val registryEndpoint = externalBundlesHost() == ExternalBundlesEndpoints.REGISTRY_HOST
-        val requestedVersion = runCatching { Url(endpoint).parameters["version"] }.getOrNull()
+        val selectionMatches = if (registryEndpoint && !deferSelectionWrite) initialSelectionMatches() else null
+        if (selectionMatches == false) deferSelectionWrite = true
+        val requestedVersion = exactRegistryVersion()
         // An exact legacy tag stays pinned when its endpoint moves to the registry.
-        if (registryEndpoint && !requestedVersion.isNullOrBlank() &&
-            !requestedVersion.equals("latest", ignoreCase = true)) {
+        if (requestedVersion != null) {
             val asset = http.request<ReVancedAsset> { url(endpoint) }.getOrThrow()
+                .checkRegistryVersion(requestedVersion)
             if (metadata.downloadUrl != asset.downloadUrl || metadata.version != asset.version) {
                 metadata = metadata.copy(
                     downloadUrl = safeArtifactUrl(asset.downloadUrl) ?: metadata.downloadUrl,
@@ -1367,13 +1528,17 @@ class ExternalGraphqlPatchBundle(
                     createdAt = asset.createdAt.toString(),
                     description = asset.description.ifBlank { metadata.description }
                 )
-                ExternalBundleMetadataStore.write(directory, metadata)
+                if (!deferSelectionWrite) ExternalBundleMetadataStore.write(directory, metadata)
             }
             return@withContext asset
         }
         // Discovery already supplied the selected artifact, including historical releases.
         // A migrated source has no registry ID yet and must resolve its source/channel first.
-        if (registryEndpoint && metadata.bundleId > 0 && !hasInstalled()) {
+        // A blocked first download can resume after a restart. A channel change has a
+        // different endpoint, and an already installed release follows normal refreshes.
+        if (registryEndpoint && metadata.bundleId > 0 && !hasInstalled() &&
+            !deferSelectionWrite && (selectionMatches == true ||
+                (!refresh && !metadata.resolvedFromLookup && readInstalledArtifactUrl() == null))) {
             return@withContext snapshotToAsset(null)
         }
         val endpointMetadata = parseEndpointMetadata()
@@ -1388,7 +1553,23 @@ class ExternalGraphqlPatchBundle(
         } else {
             metadata.isPrerelease ?: endpointMetadata.prerelease
         }
-        val trackLatestAcrossChannels = owner.isNotBlank() && repo.isNotBlank() && prerelease == null
+        val trackLatestAcrossChannels = prerelease == null
+        // Source and channel identify a moving release. Its old numeric ID is not a fallback.
+        if (registryEndpoint) {
+            val source = registryBundleIconSource(endpoint, metadata.sourceUrl, owner, repo,
+                metadata.isPrerelease, metadata.downloadUrl)
+            val latest = if (source != null) {
+                api.getLatestBundleForSource(source.sourceUrl, source.prerelease, forceRefresh = refresh)
+                    .getOrThrow()
+            } else {
+                check(metadata.bundleId > 0 && !endpointMetadata.isLatestApiEndpoint)
+                api.getBundleById(metadata.bundleId, ExternalBundlesEndpoints.REGISTRY_HOST, refresh).getOrThrow()
+            } ?: throw NoAvailableBundleException("No bundle is available for the selected release channel")
+            val updated = metadataFromSnapshot(latest, source?.let { it.prerelease == null } ?: trackLatestAcrossChannels)
+            if (!deferSelectionWrite) ExternalBundleMetadataStore.write(directory, updated)
+            metadata = updated
+            return@withContext snapshotToAsset(latest)
+        }
         val (endpointAsset, latestFromServices) = coroutineScope {
             val endpointDeferred = async {
                 if (externalBundlesHost() != ExternalBundlesEndpoints.REGISTRY_HOST &&
@@ -1512,10 +1693,18 @@ class ExternalGraphqlPatchBundle(
     ): PatchBundleDownloadResult {
         val result = super.download(info, onProgress, beforeDownload, generation)
         writeInstalledArtifactUrl(info.downloadUrl)
+        if (metadata.pendingDiscoveryEndpoint != null || deferSelectionWrite) {
+            metadata = metadata.copy(pendingDiscoveryEndpoint = null)
+            deferSelectionWrite = false
+            // The archive is already published. A failed marker cleanup must not
+            // prevent the repository from committing its installed version.
+            runCatching { ExternalBundleMetadataStore.write(directory, metadata) }
+        }
         return result
     }
 
     fun artifactDiffers(info: ReVancedAsset, installedSha256: String?): Boolean {
+        if (isDiscoveryDowngrade(info)) return false
         val expectedSha256 = artifactSha256(info)
         if (expectedSha256 != null) {
             val installed = installedSha256?.trim()?.lowercase(Locale.US)
@@ -1669,11 +1858,13 @@ class ExternalGraphqlPatchBundle(
         preserveChannelSelection: Boolean
     ) = ExternalBundleMetadata(
         bundleId = snapshot.bundleId,
-        downloadUrl = safeArtifactUrl(snapshot.downloadUrl) ?: metadata.downloadUrl,
-        signatureDownloadUrl = snapshot.signatureDownloadUrl ?: metadata.signatureDownloadUrl,
-        version = snapshot.version.ifBlank { metadata.version },
-        createdAt = snapshot.createdAt.ifBlank { metadata.createdAt },
-        description = snapshot.description ?: metadata.description,
+        downloadUrl = requireNotNull(safeArtifactUrl(snapshot.downloadUrl)) {
+            "External bundle metadata did not contain a downloadable artifact URL"
+        },
+        signatureDownloadUrl = snapshot.signatureDownloadUrl,
+        version = snapshot.version.also { require(it.isNotBlank()) { "Missing bundle version" } },
+        createdAt = snapshot.createdAt.takeIf(String::isNotBlank),
+        description = snapshot.description,
         ownerName = snapshot.ownerName.takeIf { it.isNotBlank() } ?: metadata.ownerName,
         repoName = snapshot.repoName.takeIf { it.isNotBlank() } ?: metadata.repoName,
         isPrerelease = if (preserveChannelSelection) null else snapshot.isPrerelease,
@@ -1681,7 +1872,8 @@ class ExternalGraphqlPatchBundle(
         ownerAvatarUrl = snapshot.ownerAvatarUrl ?: metadata.ownerAvatarUrl,
         sourceUrl = snapshot.sourceUrl.ifBlank { metadata.sourceUrl },
         apiHost = snapshot.apiHost,
-        fileHash = snapshot.fileHash
+        fileHash = snapshot.fileHash,
+        resolvedFromLookup = true
     ).also {
         check(!snapshot.isBundleV3) {
             "This bundle format is not supported"
@@ -1707,18 +1899,6 @@ class ExternalGraphqlPatchBundle(
             version = version,
             fileHash = if (snapshot != null) snapshot.fileHash else metadata.fileHash
         )
-    }
-
-    private fun normalizeSha256FileHash(raw: String?): String? {
-        val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty()) return null
-        val digest = when {
-            trimmed.startsWith("sha256:", ignoreCase = true) -> trimmed.substringAfter(':')
-            ':' !in trimmed -> trimmed
-            else -> return null
-        }
-        if (!digest.matches(Regex("^[0-9a-fA-F]{64}$"))) return null
-        return digest.lowercase(Locale.US)
     }
 
     private fun ExternalBundleSnapshot.toChangelogEntry(): PatchBundleChangelogEntry {
@@ -1764,7 +1944,7 @@ class ExternalGraphqlPatchBundle(
                 ownerName = snapshotOwner ?: metadata.ownerName,
                 repoName = snapshotRepo ?: metadata.repoName
             )
-            ExternalBundleMetadataStore.write(directory, metadata)
+            if (!deferSelectionWrite) ExternalBundleMetadataStore.write(directory, metadata)
         }
 
         return HistorySource(

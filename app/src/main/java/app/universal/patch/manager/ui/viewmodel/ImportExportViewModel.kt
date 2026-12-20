@@ -1567,16 +1567,12 @@ class ImportExportViewModel(
                     }
                     require(exportFile.version == 1) { "Unsupported manager settings backup version" }
                     val previousSettings = preferencesManager.exportSettings()
-                    applyImportedManagerSettings(exportFile.settings, previousSettings)
-                    try {
+                    applyImportedManagerSettings(exportFile.settings, previousSettings) {
                         AutoBackupWorker.importSettings(
                             app, exportFile.autoBackup, exportFile.autoBackupFolder, exportFile.autoBackupRetention
                         )
                         importPatchSectionStates(exportFile.patchSectionStates, exportFile.settings)
                         refreshImportedRepositories(exportFile.settings, previousSettings)
-                    } finally {
-                        // Settings are already saved even if a later import step fails.
-                        finishManagerSettingsImport(previousSettings)
                     }
                     onToast(app.getString(R.string.import_manager_settings_success))
                 }
@@ -1589,7 +1585,8 @@ class ImportExportViewModel(
 
     private suspend fun applyImportedManagerSettings(
         settings: PreferencesManager.SettingsSnapshot,
-        previousSettings: PreferencesManager.SettingsSnapshot
+        previousSettings: PreferencesManager.SettingsSnapshot,
+        afterRestore: suspend () -> Unit
     ) {
         val autoPatchEnabled = settings.autoPatchEnabled ?: previousSettings.autoPatchEnabled ?: false
         val deferred = if (autoPatchEnabled && !app.hasNotificationPermission()) {
@@ -1610,15 +1607,26 @@ class ImportExportViewModel(
                 autoPatchUninstallOnConflictWithShizuku = it.autoPatchUninstallOnConflictWithShizuku
             )
         } ?: settings
-        patcherRuntimePluginRepository.importSettingsWithRuntimeRestore(importedSettings) { prepared, restore ->
-            preferencesManager.importSettings(prepared, restoreRuntimes = restore)
+        var settingsSaved = false
+        try {
+            downloaderPluginRepository.importSettingsWithDownloaderRestore(importedSettings) { managerSettings ->
+                patcherRuntimePluginRepository.importSettingsWithRuntimeRestore(managerSettings) { prepared, restore ->
+                    preferencesManager.importSettings(prepared, restoreRuntimes = restore)
+                    settingsSaved = true
+                }
+            }
+            afterRestore()
+        } finally {
+            // Either repository can fail after the preferences transaction has committed.
+            if (settingsSaved) {
+                deferredImportedAutoPatchSettings = deferred
+                // The discovery store survives activity recreation.
+                settings.patchBundleDiscoveryFiltersExpanded?.let { expanded ->
+                    discoveryStateStore.update { it.copy(filtersExpanded = expanded) }
+                }
+                finishManagerSettingsImport(previousSettings)
+            }
         }
-        // Discover keeps its browsing state in memory and an import only recreates the activity, so
-        // apply the imported flag there too. The store then saves its whole current state.
-        settings.patchBundleDiscoveryFiltersExpanded?.let { expanded ->
-            discoveryStateStore.update { it.copy(filtersExpanded = expanded) }
-        }
-        deferredImportedAutoPatchSettings = deferred
     }
 
     private suspend fun finishManagerSettingsImport(
@@ -1772,18 +1780,8 @@ class ImportExportViewModel(
         settings: PreferencesManager.SettingsSnapshot,
         previousSettings: PreferencesManager.SettingsSnapshot
     ) {
-        if (settings.acknowledgedDownloaderPlugins != null ||
-            settings.downloaderPluginSourcesJson != null ||
-            settings.trustedApkDownloadHelpersJson != null
-        ) {
-            downloaderPluginRepository.reload()
-            try {
-                downloaderPluginRepository.updateCheck()
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                Log.e(tag, "Failed to update imported downloader plugins", error)
-            }
+        if (settings.acknowledgedDownloaderPlugins != null || settings.trustedApkDownloadHelpersJson != null) {
+            if (settings.downloaderPluginSourcesJson == null) downloaderPluginRepository.reload()
         }
         if (settings.patcherRuntimePluginSourcesJson == null &&
             (settings.acknowledgedPatcherRuntimePlugins != null || settings.trustedPatcherRuntimePluginsJson != null)
@@ -1922,10 +1920,9 @@ class ImportExportViewModel(
                     }
                     val previousSettings = preferencesManager.exportSettings()
                     val settings = exportFile.managerSettings.settings
-                    // Bundles must see imported API and prerelease preferences on the first pass.
-                    applyImportedManagerSettings(settings, previousSettings)
                     val importToasts = mutableMapOf<EverythingImportToast, String>()
-                    try {
+                    // Bundles must see imported API and prerelease preferences on the first pass.
+                    applyImportedManagerSettings(settings, previousSettings) {
                         AutoBackupWorker.importSettings(
                             app,
                             exportFile.managerSettings.autoBackup,
@@ -1946,9 +1943,6 @@ class ImportExportViewModel(
                         val sections = exportFile.managerSettings.patchSectionStates
                             ?.filterNot { it.bundleSource?.trim() in conflicts }
                         importPatchSectionStates(sections, settings)
-                    } finally {
-                        // Settings are already saved even if a later import step fails.
-                        finishManagerSettingsImport(previousSettings)
                     }
                     importToasts.values.forEach(app::toast)
                     app.toast(app.getString(R.string.import_manager_settings_success))

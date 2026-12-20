@@ -118,21 +118,22 @@ internal class BundleHttp(
         file: File,
         progress: ((Long, Long?) -> Unit)?,
         privateSource: Boolean = false,
-        beforeRequest: suspend () -> Unit = {},
+        beforeRequest: (suspend () -> Unit)? = null,
     ) {
         // A range probe, retry delay or reconnect may have outlived the original network.
-        val guard = BundleRequestGuard(beforeRequest)
         suspend fun fetch(service: HttpService, configure: HttpRequestBuilder.() -> Unit) =
             service.downloadToFile(file, builder = {
-                beforeRequest()
-                attributes.put(BundleRequestGuard.Download, guard)
+                beforeRequest?.let { check ->
+                    check()
+                    attributes.put(BundleRequestGuard.Download, BundleRequestGuard(check))
+                }
                 configure()
             }, onProgress = progress)
         val api = gitLabApi(raw)
         val route = route(api)
         if (route == null && !privateSource) {
-            // Public GitLab assets also redirect to storage. Use the guarded transport without a bearer.
-            return fetch(if (api != null) authenticated else anonymous) { url(raw) }
+            // Public assets can redirect to storage too. Only route.configure attaches a bearer.
+            return fetch(if (api != null || beforeRequest != null) authenticated else anonymous) { url(raw) }
         }
         try {
             if (route != null) {

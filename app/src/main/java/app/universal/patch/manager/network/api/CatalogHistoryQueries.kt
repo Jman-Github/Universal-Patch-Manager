@@ -31,7 +31,7 @@ internal object CatalogHistoryQueries {
         query HistoricalBundles(${"$"}where: bundle_bool_exp!, ${"$"}generation: String!) {
           catalog_generation
           historical_bundles(where: ${"$"}where, generation: ${"$"}generation, limit: 100, order_by: {id: asc}) {
-            id bundle_type created_at download_url signature_download_url file_hash
+            id catalog_id bundle_type created_at download_url signature_download_url file_hash
             need_patches_update patcher_failure_fingerprint metadata_status
             is_prerelease version icon_url owner_avatar_url patch_count
             source { url source_metadatum { owner_name owner_avatar_url bundle_icon_url

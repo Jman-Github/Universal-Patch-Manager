@@ -72,12 +72,20 @@ class DownloaderCatalogViewModel(
             val unavailableProviders = mutableSetOf<String>()
             val refreshed = repository.catalogAssets { unavailableProviders.add(it) }.distinctBy { it.id }
             // A temporary provider failure must not remove its choices or selections.
+            val selected = catalog.filter { it.id in selectedIds }
             val retained = catalog.filter { it.repoUrl in unavailableProviders }
             catalog = (refreshed + retained).distinctBy { it.id }.sortedBy { it.name.lowercase() }
             if (unavailableProviders.isNotEmpty()) {
                 warning = context.getString(R.string.downloader_catalog_partial)
             }
-            selectedIds = selectedIds.intersect(catalog.map { it.id }.toSet())
+            val ids = catalog.mapTo(mutableSetOf()) { it.id }
+            selectedIds = selected.mapNotNullTo(mutableSetOf()) { old ->
+                if (old.id in ids) return@mapNotNullTo old.id
+                // A filtered catalog can show one saved APK from a release with several siblings.
+                if (old.hasSelectorSiblings) return@mapNotNullTo null
+                catalog.singleOrNull { it.repoUrl == old.repoUrl && it.assetSelector == old.assetSelector }
+                    ?.takeIf { !it.hasSelectorSiblings && it.version != old.version }?.id
+            }
             if (!initializedSelection && selectedIds.isEmpty()) {
                 selectedIds = catalog.filter { sourceFor(it, sources.value) != null }.map { it.id }.toSet()
             }
@@ -111,7 +119,7 @@ class DownloaderCatalogViewModel(
                     val existing = sourceFor(item, sources.value)
                     if (existing != null) {
                         // Repair a missing/failed source using its own release preferences.
-                        repository.updateSource(existing.entry.id, onProgress)
+                        repository.repairSource(existing.entry.id, onProgress)
                     } else {
                         repository.importSourcesFromUrl(item.downloadUrl, onProgress)
                     }

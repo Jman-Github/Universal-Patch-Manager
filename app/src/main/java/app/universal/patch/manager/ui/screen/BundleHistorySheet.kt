@@ -79,14 +79,11 @@ internal fun BundleHistorySheet(
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 if (!append || !failure.message.orEmpty().contains("Catalog changed", true)) throw failure
-                // Cursors pin a generation. Discard old pages before restarting.
-                releases = emptyList()
-                generation = null
+                // Keep the visible generation until its replacement has loaded.
                 append = false
                 viewModel.releaseHistory(bundle.sourceUrl, null, true)
             }
             if (append && generation != page.generation) {
-                releases = emptyList()
                 append = false
                 page = viewModel.releaseHistory(bundle.sourceUrl, null, true)
             }
@@ -116,9 +113,6 @@ internal fun BundleHistorySheet(
                 IconButton(enabled = !loading, onClick = {
                     append = false
                     force = true
-                    releases = emptyList()
-                    generation = null
-                    nextCursor = null
                     loading = true
                     request++
                 }) {

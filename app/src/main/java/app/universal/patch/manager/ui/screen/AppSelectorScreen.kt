@@ -271,7 +271,7 @@ fun AppSelectorScreen(
             resolvedDisplayLabels = resolvedDisplayLabels + localLabels
             batch.filter { localLabels[it.packageName] == it.packageName }.forEach { app ->
                 launch {
-                    val name = appNames.resolve(app.packageName)
+                    val name = appNames.selectorLabel(app.packageName)
                     resolvedDisplayLabels = resolvedDisplayLabels + (app.packageName to name)
                 }
             }

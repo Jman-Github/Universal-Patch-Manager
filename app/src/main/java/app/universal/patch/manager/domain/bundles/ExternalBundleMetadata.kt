@@ -6,6 +6,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 
 @Serializable
@@ -32,7 +34,11 @@ data class ExternalBundleMetadata(
     val apiHost: String? = null,
     val fileHash: String? = null,
     // Keep the original serialized key for both catalog IDs and hostless repository paths.
-    val numericMigration: NumericDiscoveryMigration? = null
+    val numericMigration: NumericDiscoveryMigration? = null,
+    // Only a new Discovery import owns a selection that has never been downloaded.
+    val pendingDiscoveryEndpoint: String? = null,
+    // Old sidecars have neither field. Only those need the legacy selection heuristic.
+    val resolvedFromLookup: Boolean = false
 )
 
 /** Use identical persisted metadata for discovery imports and migrated API entries. */
@@ -54,7 +60,8 @@ internal fun ExternalBundleSnapshot.toExternalBundleMetadata(
     ownerAvatarUrl = ownerAvatarUrl?.takeIf(String::isNotBlank),
     sourceUrl = sourceUrl,
     apiHost = apiHost,
-    fileHash = fileHash
+    fileHash = fileHash,
+    resolvedFromLookup = true
 )
 
 object ExternalBundleMetadataStore {
@@ -133,8 +140,15 @@ object ExternalBundleMetadataStore {
 
     private fun persist(directory: File, metadata: ExternalBundleMetadata, migration: NumericDiscoveryMigration?) {
         val file = directory.resolve(FILE_NAME)
-        file.writeText(json.encodeToString(metadata.copy(numericMigration = migration)))
-        remember(directory, migration)
+        val temporary = File.createTempFile("external-bundle-", ".tmp", directory)
+        try {
+            temporary.writeText(json.encodeToString(metadata.copy(numericMigration = migration)))
+            Files.move(temporary.toPath(), file.toPath(),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            remember(directory, migration)
+        } finally {
+            temporary.delete()
+        }
     }
 
     @Synchronized
