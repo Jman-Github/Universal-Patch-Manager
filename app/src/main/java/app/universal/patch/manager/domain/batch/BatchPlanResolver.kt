@@ -35,22 +35,71 @@ import app.universal.patch.manager.patcher.patch.applyAvailability
 import app.universal.patch.manager.patcher.patch.forEditedBuilds
 import app.universal.patch.manager.patcher.patch.installerTypeFor
 import app.universal.patch.manager.patcher.patch.removeGmsCoreSupport
-import app.universal.patch.manager.patcher.split.SplitApkInspector
-import app.universal.patch.manager.patcher.split.SplitApkPreparer
+import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
 import app.universal.patch.manager.ui.model.DownloadPatchScope
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.ui.model.forPreflight
+import app.universal.patch.manager.util.mergeWith
 import app.universal.patch.manager.util.Options
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.savedAppBasePackage
 import app.universal.patch.manager.util.PatchSelection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.File
+
+// Profile slots are replaced atomically and can be reused while earlier queue items run.
+// Only this coordinator owns these copies. Workers and retry drafts borrow them.
+internal class BatchProfileInputs(private val directory: File) {
+    private val files = mutableSetOf<File>()
+
+    suspend fun snapshot(source: File): File? {
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        return try {
+            val resolved = try {
+                SharedApkFiles.resolve(source)
+            } catch (_: IllegalArgumentException) {
+                // A malformed shared reference needs a replacement APK for this item only.
+                context.ensureActive()
+                return null
+            }
+            resolved.inputStream().use { input ->
+                val copy = File.createTempFile("batch-profile-", ".${source.extension}", directory)
+                synchronized(files) { files.add(copy) }
+                copy.outputStream().use { output ->
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    while (true) {
+                        context.ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                    }
+                }
+                copy
+            }
+        } catch (_: java.io.IOException) {
+            // The profile was removed or storage is unavailable. Never reopen the mutable slot.
+            context.ensureActive()
+            null
+        }
+    }
+
+    fun owns(file: File): Boolean = synchronized(files) { file in files }
+
+    fun retainOnly(retained: Set<File>) {
+        synchronized(files) {
+            files.removeAll { it !in retained && (it.delete() || !it.exists()) }
+        }
+    }
+}
 
 // Code adapted from Morphe, see third-party/NOTICE for more information
 // https://github.com/MorpheApp/morphe-manager/pull/795
@@ -66,44 +115,59 @@ class BatchPlanResolver(
     private val fs: Filesystem,
     private val pm: PM
 ) {
-    suspend fun resolve(
+    internal suspend fun resolve(
         packageNames: List<String>,
+        profileInputs: BatchProfileInputs,
         forcedUseMount: Boolean? = null,
         planDownloads: Boolean = false,
     ): List<BatchPatchItem> = coroutineScope {
         packageNames.distinct().map { packageName ->
             async {
                 // Keyed by the requested target, so a retry resolves the same saved variant.
-                resolveItem(packageName, forcedUseMount = forcedUseMount, planDownloads = planDownloads)
-                    .copy(key = packageName)
+                resolveItem(
+                    packageName,
+                    forcedUseMount = forcedUseMount,
+                    planDownloads = planDownloads,
+                    profileInputs = profileInputs,
+                ).copy(key = packageName)
             }
         }.awaitAll()
     }
 
-    suspend fun resolveRetry(
+    internal suspend fun resolveRetry(
         items: List<BatchPatchItem>,
+        profileInputs: BatchProfileInputs,
         forcedUseMount: Boolean?,
         retry: BatchRunState,
     ): List<BatchPatchItem> = coroutineScope {
         items.map { item -> async {
             val request = item.heldBatchConfiguration()
-            if (request == null) {
+            if (item.hasExplicitInput && item.input == null) {
+                // A restored result has no APK. Do not silently substitute an automatic source.
+                item.copy(state = BatchItemState.NEEDS_APK, message = null, forceVersionMismatch = false)
+            } else if (request == null && !item.hasExplicitInput) {
                 // Resolve package requests afresh, but never treat a vanished saved key as a package.
                 resolveItem(
                     targetIdentifier = item.key,
+                    profileInputs = profileInputs,
+                    attachedInput = (item.input as? SelectedApp.Local)?.takeIf { profileInputs.owns(it.file) },
                     recordedPackageName = item.packageName.takeUnless { it == item.key },
+                    retry = retry,
                     forcedUseMount = forcedUseMount,
                 ).copy(key = item.key)
             } else {
-                // Keep picker edits, but recheck installed inputs before the worker reopens them by name.
+                // Recheck installed inputs and keep any picker edits independently of the input.
                 resolveItem(
                     targetIdentifier = item.sourceEntryKey ?: item.key,
                     recordedPackageName = item.packageName,
                     attachedInput = item.input,
+                    hasExplicitInput = item.hasExplicitInput,
+                    profileInputs = profileInputs,
                     forcedUseMount = forcedUseMount ?: item.useMount,
                     requested = request,
                     retry = retry,
-                ).copy(key = item.key, signatureWorkflow = item.signatureWorkflow)
+                ).copy(key = item.key, signatureWorkflow = item.signatureWorkflow,
+                    hasExplicitInput = item.hasExplicitInput)
             }
         } }.awaitAll()
     }
@@ -152,6 +216,8 @@ class BatchPlanResolver(
         recordedPackageName: String? = null,
         retry: BatchRunState? = null,
         planDownloads: Boolean = false,
+        profileInputs: BatchProfileInputs? = null,
+        hasExplicitInput: Boolean = false,
     ): BatchPatchItem = withContext(Dispatchers.IO) {
         patchBundleRepository.awaitReady()
         val (resolvedPackageName, installedRecord) = resolveBatchTarget(
@@ -204,26 +270,27 @@ class BatchPlanResolver(
         val rememberedSourceFile = installedRecord
             ?.repatchSourcePath
             ?.takeIf(String::isNotBlank)
-            ?.let { SharedApkFiles.resolve(File(it)) }
-            ?.takeIf(File::isFile)
-        val rememberedSourceInfo = rememberedSourceFile?.let { file ->
-            if (SplitApkPreparer.isSplitArchive(file)) {
-                runCatching {
-                    val extracted = SplitApkInspector.extractRepresentativeApk(
-                        source = file,
-                        workspace = fs.tempDir
-                    )
-                    try {
-                        extracted?.file?.let(pm::getPatchInputInfo)
-                    } finally {
-                        extracted?.cleanup?.invoke()
-                    }
-                }.getOrNull()
+            ?.let(::File)
+        suspend fun previewSource(owner: File, excludePatched: Boolean = false) = try {
+            currentCoroutineContext().ensureActive()
+            val file = SharedApkFiles.resolve(owner)
+            if (!file.isFile || (excludePatched && fs.isManagedPatchedAppFile(file))) {
+                null
             } else {
-                pm.getPatchInputInfo(file)
+                SplitArchiveDisplayResolver.resolvePackageInfo(
+                    file, fs.tempDir, pm, currentCoroutineContext()::ensureActive
+                )?.let { file to it }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // An unreadable previous input must not block a replacement or another source.
+            currentCoroutineContext().ensureActive()
+            null
         }
-        val validRememberedSource = rememberedSourceFile?.takeIf {
+        val rememberedPreview = rememberedSourceFile?.let { previewSource(it) }
+        val rememberedSourceInfo = rememberedPreview?.second
+        val validRememberedSource = rememberedPreview?.first?.takeIf {
             val sourceInfo = rememberedSourceInfo ?: return@takeIf false
             val sourceVersionCode = PackageInfoCompat.getLongVersionCode(sourceInfo)
             sourceInfo.packageName == resolvedPackageName &&
@@ -257,46 +324,48 @@ class BatchPlanResolver(
                     (profile?.payload?.signatureWorkflow?.enabled != false)
             )
         val installedRetry = if (retry != null) attachedInput as? SelectedApp.Installed else null
-        val retainedOriginalFile = when {
+        // Picker changes hold configuration, not the old automatic APK. Only a stock
+        // install can move the device target. A sibling output still needs the exact original.
+        val replanInstalled = when {
+            retry == null || installedRetry == null || profileInputs == null || hasExplicitInput -> false
+            installedRecord?.installType == InstallType.SAVED -> !automaticBatchSourceMatchesTarget(
+                selectedRecord = installedRecord,
+                targetVersion = targetVersion,
+                targetVersionCode = targetVersionCode,
+                sourceVersion = installedRetry.version,
+                sourceVersionCode = installedRetry.versionCode
+            )
+            else -> targetVersionCode != null && deviceInstalledRecord == null &&
+                trackedInstalledPackageName == resolvedPackageName &&
+                !retry.installedDuringBatch(resolvedPackageName) &&
+                (installedRetry.version != targetVersion || installedRetry.versionCode != targetVersionCode)
+        }
+        val retainedOriginals = when {
             // The sibling's output may have a different version from the queued input.
-            installedRetry != null -> installedRetry.versionCode?.let { code ->
-                fs.findOriginalAppFile(resolvedPackageName, installedRetry.version, code)
-                    ?.takeIf { it.isFile && !fs.isManagedPatchedAppFile(it) }
-            }
+            installedRetry != null && !replanInstalled -> installedRetry.versionCode?.let { code ->
+                fs.originalAppCandidates(resolvedPackageName, installedRetry.version, code)
+            }.orEmpty()
             targetVersion != null && targetVersionCode != null ->
-                fs.findOriginalAppFile(
-                    packageName = resolvedPackageName,
-                    version = targetVersion,
-                    versionCode = targetVersionCode
-                )
+                fs.originalAppCandidates(resolvedPackageName, targetVersion, targetVersionCode)
             targetVersion == null && installedRecord == null ->
-                fs.findOriginalAppFile(resolvedPackageName)
-            else -> null
+                fs.originalAppCandidates(resolvedPackageName)
+            else -> emptyList()
         }
-        val retainedOriginalInfo = retainedOriginalFile?.let { file ->
-            if (SplitApkPreparer.isSplitArchive(file)) {
-                runCatching {
-                    val extracted = SplitApkInspector.extractRepresentativeApk(
-                        source = file,
-                        workspace = fs.tempDir
-                    )
-                    try {
-                        extracted?.file?.let(pm::getPatchInputInfo)
-                    } finally {
-                        extracted?.cleanup?.invoke()
-                    }
-                }.getOrNull()
-            } else {
-                pm.getPatchInputInfo(file)
-            }
-        }
-        val retainedOriginal = retainedOriginalFile?.let { file ->
-            val info = retainedOriginalInfo ?: return@let null
-            if (info.packageName != resolvedPackageName) return@let null
+        val retainedOriginal = retainedOriginals.firstNotNullOfOrNull { owner ->
+            val (file, info) = previewSource(owner, excludePatched = installedRetry != null)
+                ?: return@firstNotNullOfOrNull null
+            if (info.packageName != resolvedPackageName) return@firstNotNullOfOrNull null
             val code = PackageInfoCompat.getLongVersionCode(info)
-            if (installedRetry == null) {
-                if (targetVersion != null && !info.versionName.equals(targetVersion, ignoreCase = true)) return@let null
-                if (targetVersionCode != null && code != targetVersionCode) return@let null
+            if (installedRetry != null && !replanInstalled) {
+                // A stale entry must not hide a later exact original in the legacy location.
+                if (info.versionName != installedRetry.version || code != installedRetry.versionCode) {
+                    return@firstNotNullOfOrNull null
+                }
+            } else {
+                if (targetVersion != null && !info.versionName.equals(targetVersion, ignoreCase = true)) {
+                    return@firstNotNullOfOrNull null
+                }
+                if (targetVersionCode != null && code != targetVersionCode) return@firstNotNullOfOrNull null
             }
             SelectedApp.Local(
                 packageName = resolvedPackageName,
@@ -307,8 +376,18 @@ class BatchPlanResolver(
             )
         }
 
+        // Picker changes keep configuration, not an automatic APK. Replan mutable sources
+        // and let stale private snapshots fall through to the normal source search.
+        val useAttachedInput = profileInputs == null || hasExplicitInput || attachedInput !is SelectedApp.Local ||
+            (profileInputs.owns(attachedInput.file) && automaticBatchSourceMatchesTarget(
+                selectedRecord = installedRecord,
+                targetVersion = targetVersion,
+                targetVersionCode = targetVersionCode,
+                sourceVersion = attachedInput.version,
+                sourceVersionCode = attachedInput.versionCode
+            ))
         val input = when {
-            attachedInput != null -> {
+            attachedInput != null && useAttachedInput && !replanInstalled -> {
                 if (attachedInput.packageName != resolvedPackageName) {
                     return@withContext blocked(
                         packageName = resolvedPackageName,
@@ -362,11 +441,29 @@ class BatchPlanResolver(
             )
             retainedOriginal != null -> retainedOriginal
             profile != null -> {
-                val profileFile = File(requireNotNull(profile.apkPath))
-                val profileInfo = pm.getPatchInputInfo(profileFile)
+                val slot = File(requireNotNull(profile.apkPath))
+                val profileFile = if (profileInputs == null) slot else profileInputs.snapshot(slot)
+                // Snapshots have unique paths. Inspect their base only for the duration of this
+                // lookup, keeping the complete archive for the worker and any retry.
+                val profileInfo = profileFile?.let { file ->
+                    if (profileInputs == null) return@let pm.getPatchInputInfo(file)
+                    try {
+                        SplitArchiveDisplayResolver.resolvePackageInfo(
+                            file, fs.tempDir, pm, currentCoroutineContext()::ensureActive
+                        )
+                    } catch (_: IllegalArgumentException) {
+                        // A legacy profile can contain a split archive that fails entry validation.
+                        currentCoroutineContext().ensureActive()
+                        null
+                    } catch (_: java.io.IOException) {
+                        // Even after a successful snapshot, extracting the base can run out of space.
+                        currentCoroutineContext().ensureActive()
+                        null
+                    }
+                }
                 val profileVersionCode = profileInfo?.let(PackageInfoCompat::getLongVersionCode)
                 if (
-                    profileInfo == null ||
+                    profileFile == null || profileInfo == null ||
                     profileInfo.packageName != resolvedPackageName ||
                     !automaticBatchSourceMatchesTarget(
                         selectedRecord = installedRecord,
@@ -389,6 +486,7 @@ class BatchPlanResolver(
             }
             installedInfo != null &&
                 deviceInstalledRecord == null &&
+                retry?.installedDuringBatch(resolvedPackageName) != true &&
                 trackedInstalledPackageName == resolvedPackageName &&
                 automaticBatchSourceMatchesTarget(
                     selectedRecord = installedRecord,
@@ -449,14 +547,12 @@ class BatchPlanResolver(
         val (installedPayload, installedSelection) = installedRecord?.selectionPayload?.resolveBatchSourceRows(
             storedRows, sources, patchBundleRepository.allBundlesInfoFlow.first().toSignatureMap(noRuntimeInspection = sources)
         ) ?: (null to storedRows)
-        val installedPayloadConfiguration = installedPayload?.toConfiguration(bundleMap, sourceMap)
         val (storedSelection, editedBuilds) = patchSelectionRepository.getPickerSelection(resolvedPackageName)
         val persistedSelection = storedSelection.forEditedBuilds(scopedBundles, editedBuilds).orEmpty()
 
-        val validSavedConfiguration = sequenceOf(
-            installedPayloadConfiguration?.let { BatchConfiguration(it.selection, it.options, it.pendingOptions) },
-            installedSelection.takeIf { it.isNotEmpty() }?.let { BatchConfiguration(it) },
-            installedRecord?.selectionPayload.unavailableBatchRequest(installedPayloadConfiguration?.selection),
+        val validSavedConfiguration = installedRecord?.selectionPayload.installedBatchConfiguration(
+            installedPayload, installedSelection, sourceMap, resolvedPackageName, bundleMap, selectableByBundle,
+        ) ?: sequenceOf(
             profileConfiguration?.let { BatchConfiguration(it.selection, it.options, it.pendingOptions, profile.installerToken) },
             persistedSelection.takeIf { it.isNotEmpty() }?.let { BatchConfiguration(it) },
             profile?.payload.unavailableBatchRequest(profileConfiguration?.selection),
@@ -551,8 +647,7 @@ class BatchPlanResolver(
                     forDownload = true)
             },
             patchReview = plan.review?.copy(versionMismatch = mismatch),
-            preserveOnAttach = requested?.preserveOnAttach == true ||
-                (plan.needsApk && requested?.followsPickerDefaults != true),
+            preserveOnAttach = plan.preserveOnAttach(requested, chosen),
             followsPickerDefaults = requested?.followsPickerDefaults == true,
             bundles = refs,
             optionBundles = bundleMap.filterValues { bundle ->
@@ -632,6 +727,7 @@ class BatchPlanResolver(
         )
         val checked = if (item.forceVersionMismatch) resolved.withVersionOverride() else resolved
         return checked.copy(
+            hasExplicitInput = checked.input != null,
             signatureWorkflow = item.signatureWorkflow,
             key = item.key,
         )
@@ -685,6 +781,30 @@ class BatchPlanResolver(
         sourceEntryKey = sourceEntryKey,
         signatureWorkflow = signatureWorkflow
     )
+}
+
+internal fun PatchProfilePayload?.installedBatchConfiguration(
+    installedPayload: PatchProfilePayload?, installedSelection: PatchSelection, sourceMap: Map<Int, PatchBundleSource>,
+    resolvedPackageName: String, bundleMap: Map<Int, PatchBundleInfo.Scoped>, selectableByBundle: PatchSelection,
+): BatchConfiguration? {
+    val decoded = installedPayload?.toConfiguration(bundleMap, sourceMap)
+    val recorded = decoded?.let {
+        val full = BatchConfiguration(it.selection, it.options, it.pendingOptions)
+        val savedRows = installedPayload.bundles.filterNot { row -> row.repatchOnly || row.appliedOnly }
+        if (savedRows.size == installedPayload.bundles.size) return@let full
+
+        // A marker can still resolve after every recorded patch has disappeared. Only a
+        // usable saved selection should take precedence over Room's rows and options.
+        if (savedRows.isNotEmpty()) {
+            val saved = installedPayload.copy(bundles = savedRows).toConfiguration(bundleMap, sourceMap)
+            val request = BatchConfiguration(saved.selection, saved.options, saved.pendingOptions)
+            if (request.appliesTo(resolvedPackageName, bundleMap, selectableByBundle)) return@let full
+        }
+        BatchConfiguration(installedSelection.mergeWith(it.selection))
+    }
+    return sequenceOf(recorded, BatchConfiguration(installedSelection)).filterNotNull().firstOrNull {
+        it.appliesTo(resolvedPackageName, bundleMap, selectableByBundle)
+    } ?: unavailableBatchRequest(decoded?.selection)
 }
 
 // A saved request with no live source is not a request for another bundle's defaults.
@@ -802,6 +922,10 @@ internal data class BatchApkConfiguration(
     // Blocked rows hold the original request. Runnable rows only submit selected options.
     val options = if (needsApk) requestOptions else requestOptions.forBatchSelection(selection)
 
+    // An unknown build can expose several sets of defaults. Only hold an actual request or saved choice.
+    fun preserveOnAttach(requested: BatchConfiguration?, chosen: BatchConfiguration?): Boolean =
+        requested?.preserveOnAttach == true || (needsApk && chosen?.followsPickerDefaults == false)
+
     fun stateForInput(hasBundles: Boolean, versionMismatch: Boolean): BatchItemState =
         if (review != null) BatchItemState.MISSING_PATCHES else resolveManualBatchItemState(
             resolvedState = if (versionMismatch) BatchItemState.VERSION_MISMATCH else BatchItemState.READY,
@@ -915,7 +1039,8 @@ internal fun isAutoPatchTargetOutdated(
     storedSelection: PatchSelection,
     currentVersions: Map<Int, String?>
 ): Boolean {
-    val trackedBundles = payload?.bundles.orEmpty()
+    // Repair markers carry patch keys, not versions. Keep the stored-selection fallback for untracked UIDs.
+    val trackedBundles = payload?.bundles.orEmpty().filterNot { it.repatchOnly }
     val trackedUids = trackedBundles.mapTo(mutableSetOf()) { it.bundleUid }
     if (trackedBundles.any { bundle ->
             val currentVersion = currentVersions[bundle.bundleUid] ?: return@any false
@@ -1021,7 +1146,11 @@ internal fun automaticBatchSourceMatchesTarget(
     sourceVersion: String?,
     sourceVersionCode: Long?
 ): Boolean {
-    if (selectedRecord?.installType != InstallType.SAVED) return true
+    if (selectedRecord?.installType != InstallType.SAVED) {
+        // A retry can reuse a private snapshot without going through the profile version filter.
+        return (targetVersion == null || sourceVersion.equals(targetVersion, ignoreCase = true)) &&
+            (targetVersionCode == null || sourceVersionCode == targetVersionCode)
+    }
     return targetVersionCode != null &&
         sourceVersion?.equals(targetVersion, ignoreCase = true) == true &&
         sourceVersionCode == targetVersionCode

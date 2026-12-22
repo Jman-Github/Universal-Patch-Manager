@@ -261,7 +261,7 @@ print("Preview cache is isolated from execution metadata; removed/disabled bundl
 
 profile=(BASE/"ui/viewmodel/PatchProfilesViewModel.kt").read_text(encoding="utf-8")
 assert "val source = SharedApkFiles.resolve(file)" in profile
-assert "Files.copy(source.toPath(), destination.toPath()" in profile
+assert "source.inputStream().use" in profile and "input.copyInstallPayloadTo(" in profile
 assert "CacheCleanupGuard.withCacheInUse" in profile
 worker=(BASE/"patcher/worker/PatcherWorker.kt").read_text(encoding="utf-8")
 assert "val inputFile = SharedApkFiles.resolve(downloadResult.file)" in worker

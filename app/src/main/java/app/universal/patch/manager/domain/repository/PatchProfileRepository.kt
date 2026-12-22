@@ -9,6 +9,8 @@ import app.universal.patch.manager.domain.manager.InstallerPreferenceTokens
 import app.universal.patch.manager.network.service.conflictingBundleExportKeys
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import java.io.File
 
@@ -17,6 +19,13 @@ class PatchProfileRepository(
     private val patchOptionInputManager: PatchOptionInputManager
 ) {
     private val dao = db.patchProfileDao()
+
+    // A full-row upsert must not restore a retired APK slot or resurrect a deleted profile.
+    // Serialize from the initial read, including writers that also maintain option references.
+    private val profileWrites = Mutex()
+
+    private suspend fun <T> updateReferences(mutation: suspend () -> T): T =
+        patchOptionInputManager.updateReferences { profileWrites.withLock { mutation() } }
 
     fun profilesFlow(): Flow<List<PatchProfile>> =
         dao.observeAll().map(List<PatchProfileEntity>::toDomain)
@@ -29,7 +38,7 @@ class PatchProfileRepository(
         appVersion: String?,
         name: String,
         payload: PatchProfilePayload
-    ): PatchProfile = patchOptionInputManager.updateReferences {
+    ): PatchProfile = updateReferences {
         val existing = dao.findByPackageAndName(packageName, name)
         if (existing != null) {
             throw DuplicatePatchProfileNameException(packageName, name)
@@ -54,14 +63,14 @@ class PatchProfileRepository(
     }
 
     suspend fun deleteProfile(uid: Int) {
-        patchOptionInputManager.updateReferences {
+        updateReferences {
             dao.delete(uid)
         }
     }
 
     suspend fun deleteProfiles(uids: Collection<Int>) {
         if (uids.isEmpty()) return
-        patchOptionInputManager.updateReferences {
+        updateReferences {
             dao.delete(uids.toList())
         }
     }
@@ -74,7 +83,7 @@ class PatchProfileRepository(
         payload: PatchProfilePayload,
         useSelectedApkVersion: Boolean? = null,
         mergePayload: (PatchProfilePayload, PatchProfilePayload) -> PatchProfilePayload = { _, replacement -> replacement },
-    ): PatchProfile? = patchOptionInputManager.updateReferences {
+    ): PatchProfile? = updateReferences {
         val existing = dao.get(uid) ?: return@updateReferences null
         val conflicting = dao.findByPackageAndName(packageName, name)
         if (conflicting != null && conflicting.uid != uid) {
@@ -98,7 +107,7 @@ class PatchProfileRepository(
         uid: Int,
         expectedPayload: PatchProfilePayload,
         payload: PatchProfilePayload
-    ): Boolean = patchOptionInputManager.updateReferences {
+    ): Boolean = updateReferences {
         dao.updateRemappedPayload(uid, expectedPayload, payload)
     }
 
@@ -109,8 +118,8 @@ class PatchProfileRepository(
         apkSourcePath: String?,
         appVersion: String?,
         useSelectedApkVersion: Boolean? = null
-    ): PatchProfile? {
-        val existing = dao.get(uid) ?: return null
+    ): PatchProfile? = profileWrites.withLock {
+        val existing = dao.get(uid) ?: return@withLock null
         val entity = existing.copy(
             appVersion = appVersion,
             apkPath = apkPath,
@@ -119,45 +128,45 @@ class PatchProfileRepository(
             useSelectedApkVersion = useSelectedApkVersion ?: existing.useSelectedApkVersion
         )
         dao.upsert(entity)
-        return entity.toDomain()
+        entity.toDomain()
     }
 
     suspend fun updateProfileSignatureWorkflow(
         uid: Int,
         workflow: PatchProfilePayload.SignatureWorkflow
-    ): PatchProfile? {
-        val existing = dao.get(uid) ?: return null
+    ): PatchProfile? = profileWrites.withLock {
+        val existing = dao.get(uid) ?: return@withLock null
         val entity = existing.copy(
             payload = existing.payload.copy(signatureWorkflow = workflow)
         )
         dao.upsert(entity)
-        return entity.toDomain()
+        entity.toDomain()
     }
 
-    suspend fun updateProfileAutoPatch(uid: Int, enabled: Boolean): PatchProfile? {
-        val existing = dao.get(uid) ?: return null
+    suspend fun updateProfileAutoPatch(uid: Int, enabled: Boolean): PatchProfile? = profileWrites.withLock {
+        val existing = dao.get(uid) ?: return@withLock null
         val entity = existing.copy(autoPatch = enabled)
         dao.upsert(entity)
-        return entity.toDomain()
+        entity.toDomain()
     }
 
     suspend fun updateProfileInstaller(
         uid: Int,
         installerToken: String?,
         autoInstall: Boolean
-    ): PatchProfile? {
-        val existing = dao.get(uid) ?: return null
+    ): PatchProfile? = profileWrites.withLock {
+        val existing = dao.get(uid) ?: return@withLock null
         val normalizedInstallerToken = normalizePatchProfileInstallerToken(installerToken)
         val entity = existing.copy(
             installerToken = normalizedInstallerToken,
             autoInstall = autoInstall && normalizedInstallerToken != null
         )
         dao.upsert(entity)
-        return entity.toDomain()
+        entity.toDomain()
     }
 
     suspend fun migrateLegacyShizukuInstallerTokens() {
-        patchOptionInputManager.updateReferences {
+        updateReferences {
             dao.getAll()
                 .filter { it.installerToken == InstallerPreferenceTokens.SHIZUKU_GOOGLE_PLAY }
                 .forEach { entity ->
@@ -175,7 +184,7 @@ class PatchProfileRepository(
 
     suspend fun importProfiles(entries: Collection<PatchProfileExportEntry>): ImportProfilesResult {
         if (entries.isEmpty()) return ImportProfilesResult(0, 0, 0)
-        return patchOptionInputManager.updateReferences {
+        return updateReferences {
             var imported = 0
             var updated = 0
             var skipped = 0
@@ -225,7 +234,7 @@ class PatchProfileRepository(
         }
     }
 
-    suspend fun reorderProfiles(orderedUids: List<Int>) {
+    suspend fun reorderProfiles(orderedUids: List<Int>) = profileWrites.withLock {
         orderedUids.forEachIndexed { index, uid ->
             dao.updateSortOrder(uid, index)
         }

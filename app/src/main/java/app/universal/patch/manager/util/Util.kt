@@ -81,7 +81,7 @@ fun PatchSelection.mergeWith(other: PatchSelection): PatchSelection {
     }
 
     return buildMap {
-        (keys + other.keys).forEach { bundleUid ->
+        (this@mergeWith.keys + other.keys).forEach { bundleUid ->
             val merged = this@mergeWith[bundleUid].orEmpty() + other[bundleUid].orEmpty()
             val normalized = merged.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             if (normalized.isNotEmpty()) {

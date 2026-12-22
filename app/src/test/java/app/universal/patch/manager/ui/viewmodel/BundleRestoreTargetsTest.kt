@@ -85,6 +85,17 @@ class BundleRestoreTargetsTest {
         assertTrue(original.conflictingBundleEndpoints { onlySigned[it] }.size == 2)
     }
 
+    @Test fun legacyAndRegistrySnapshotsOfOneSourceConflict() {
+        val legacy = "https://revanced-external-bundles-dev.brosssh.com/api/v1/bundle/group/patches/latest"
+        val registry = "https://patch-bundles.api.jmancentral.com/api/v3/bundle" +
+            "?source_url=https%3A%2F%2Fgithub.com%2Fgroup%2Fpatches&version=latest&channel=stable"
+        val legacySnapshot = PatchBundleSnapshot(legacy, "Bundle")
+        val registrySnapshot = PatchBundleSnapshot(registry, "Bundle")
+        val installed = mapOf(legacy to legacy, registry to legacy)
+        assertEquals(setOf(legacy, registry),
+            listOf(legacySnapshot, registrySnapshot).conflictingBundleEndpoints { installed[it] })
+    }
+
     @Test fun standaloneSelectionRefusesACollisionBeforeEitherSiblingIsRemoved() {
         val selected = remote(11, signed)
         val other = remote(12, branch)

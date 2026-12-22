@@ -17,6 +17,7 @@ bundle=(root/'app/src/main/java/app/universal/patch/manager/patcher/patch/PatchB
 start=bundle.index('internal fun PatchSelection.forEditedBuilds(')
 builds=bundle[start:bundle.index('\n}',start)+2]
 fixture="""
+typealias PatchInstallerType = Int
 typealias PatchSelection = Map<Int,Set<String>>
 data class Patch(val name: String)
 object PatchBundleInfo {
@@ -32,11 +33,11 @@ sealed interface SelectionState {
 """ + custom + """
         fun patches(bundles:List<PatchBundleInfo.Scoped>,vararg args:Any?) =
             bundles.associate { bundle -> bundle.uid to patchSelection[bundle.uid].orEmpty()
-                .mapNotNullTo(mutableSetOf()) { bundle.storedPatchIndex[it]?.name } }
+                .mapNotNullTo(mutableSetOf()) { bundle.storedPatchIndex[it]?.name?.takeUnless { key -> key == "locked" } } }
     }
 }
 """ + builds + "\n" + scope + """
-class Flow<T>(val value:T)
+class Flow<T>(var value:T)
 class Options(val colors: Map<String, String> = emptyMap()) {
     fun mergePickerEdits(edits:Options,bundles:List<PatchBundleInfo.Scoped>) = this
 }
@@ -81,6 +82,24 @@ fun main() {
     val b=setOf("b1","b2")
     val bundleA=PatchBundleInfo.Scoped(1,a.map(::Patch))
     val bundleB=PatchBundleInfo.Scoped(2,b.map(::Patch))
+    val locked = listOf(bundleA.copy(patches=listOf(Patch("locked")),
+        storedPatchIndex=mapOf("locked" to Patch("locked"))), bundleB)
+    fun lockedChoice() = Fixture(mapOf(1 to setOf("locked")))
+    val preferred = lockedChoice()
+    preferred.preferredBundleUidFlow.value = 1
+    preferred.apply(locked)
+    check(preferred.selectionState is SelectionState.Customized)
+    preferred.preferredBundleUidFlow.value = null
+    preferred.preferredBundleOverrideFlow.value = "1.2"
+    preferred.apply(locked)
+    check(preferred.selectionState is SelectionState.Customized)
+    preferred.preferredBundleOverrideFlow.value = " "
+    preferred.apply(locked)
+    check(preferred.selectionState == SelectionState.Default)
+    val ambiguous = Fixture(mapOf(1 to setOf("locked", "Alias")))
+    ambiguous.apply(listOf(locked.first().copy(ambiguousMorpheNames=setOf("Alias")), bundleB))
+    check(ambiguous.selectionState is SelectionState.Customized)
+    println("PASS: unavailable choices use defaults only in automatic mode without waiting aliases")
     val unavailable=Fixture(emptyMap())
     unavailable.selectionState=SelectionState.Customized(emptyMap(), fromRecord=true)
     unavailable.apply(listOf(bundleA))
@@ -158,9 +177,11 @@ fun main() {
     println("PASS: legacy selection and options follow APK changes; inactive selections survive disable/re-enable, including inactive-only and empty bundle lists")
 }
 """
+(root/'build').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/'build',prefix='disabled-selection-') as tmp:
     work=Path(tmp); source=work/'Test.kt';source.write_text(fixture,encoding='utf-8')
     classes=work/'classes'
     cp=env['cp'];deps=env['deps']
     subprocess.run(list(map(str,[env['JAVA'],'-cp',cp(env['compiler']),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','17','-classpath',cp(deps),'-d',classes,source])),check=True)
-    subprocess.run(list(map(str,[env['JAVA'],'-cp',cp([classes]+deps),'TestKt'])),check=True)
+    for flags in ([], ['-ea']):
+        subprocess.run(list(map(str,[env['JAVA'],*flags,'-cp',cp([classes]+deps),'TestKt'])),check=True)

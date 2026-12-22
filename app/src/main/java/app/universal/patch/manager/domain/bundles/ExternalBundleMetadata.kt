@@ -33,7 +33,7 @@ data class ExternalBundleMetadata(
     val sourceUrl: String? = null,
     val apiHost: String? = null,
     val fileHash: String? = null,
-    // Keep the original serialized key for both catalog IDs and hostless repository paths.
+    // Keep the original serialized key for all legacy Discovery endpoint forms.
     val numericMigration: NumericDiscoveryMigration? = null,
     // Only a new Discovery import owns a selection that has never been downloaded.
     val pendingDiscoveryEndpoint: String? = null,
@@ -65,7 +65,7 @@ internal fun ExternalBundleSnapshot.toExternalBundleMetadata(
 )
 
 object ExternalBundleMetadataStore {
-    private const val FILE_NAME = "external_bundle.json"
+    internal const val FILE_NAME = "external_bundle.json"
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -73,6 +73,13 @@ object ExternalBundleMetadataStore {
 
     // Bundle loading already reads this file. Profile resolution must not do I/O or wait on a writer.
     private val migrations = ConcurrentHashMap<File, NumericDiscoveryMigration>()
+
+    // A missing sidecar can mean either first publication or an endpoint edit.
+    // Invalidate every live writer for that directory when the endpoint is cleared.
+    private val owners = mutableMapOf<File, Any>()
+
+    @Synchronized
+    internal fun owner(directory: File): Any = owners.getOrPut(directory) { Any() }
 
     internal fun migrationTarget(directory: File, uid: Int, saved: String): String? =
         migrations[directory]?.takeIf { it.uid == uid && it.legacyEndpoint == saved }?.registryEndpoint
@@ -88,8 +95,7 @@ object ExternalBundleMetadataStore {
         candidate: NumericDiscoveryMigration?, preservePathOrigin: Boolean = false
     ) = candidate?.takeIf {
         val legacy = legacyDiscoveryEndpoint(it.legacyEndpoint) ?: return@takeIf false
-        if (apiHost != ExternalBundlesEndpoints.REGISTRY_HOST ||
-            (legacy.bundleId == null && legacy.repositoryPath == null)) return@takeIf false
+        if (apiHost != ExternalBundlesEndpoints.REGISTRY_HOST) return@takeIf false
         // Rebuild from the recorded target. A missing or unrelated snapshot would otherwise
         // fall back to GitHub for a v1/v2 path and appear to confirm that repository.
         val target = registryBundleIconSource(it.registryEndpoint) ?: return@takeIf false
@@ -97,34 +103,98 @@ object ExternalBundleMetadataStore {
         if (expected?.endpoint != it.registryEndpoint) return@takeIf false
         // A v1/v2 path records the original channel but not the host. Keep the verified
         // target across channel changes. Profiles still require the full live endpoint.
-        if ((!preservePathOrigin || legacy.repositoryPath == null) && target.prerelease != isPrerelease) {
-            return@takeIf false
+        val retainedPath = preservePathOrigin && legacy.repositoryPath != null
+        // Without a registry release, the named endpoint above proves the target
+        // channel. The sidecar still describes the old artifact, not that target.
+        val unresolvedRelease = bundleId == 0 && legacy.bundleId == null
+        if (!retainedPath && !unresolvedRelease && target.prerelease != isPrerelease) return@takeIf false
+        // Only compare aliases after verifying the exact migration endpoint above.
+        sameDiscoveryRepository(sourceUrl, target.sourceUrl)
+    }
+
+    // A pinned legacy GraphQL source can stay a JsonPatchBundle while keeping its
+    // Discovery sidecar. Accept only a sidecar whose provenance and migration still
+    // connect to this exact source UID and endpoint.
+    internal fun retainsLegacySelection(
+        directory: File,
+        uid: Int,
+        endpoint: String,
+        saved: ExternalBundleMetadata?
+    ): Boolean {
+        if (saved == null) return false
+        val migration = saved.numericMigration
+        if (migration != null) {
+            if (migration.uid != uid) return false
+            if (saved.validMigration(migration, preservePathOrigin = true) == null) return false
+            val legacy = legacyDiscoveryEndpoint(migration.legacyEndpoint) ?: return false
+            if (endpoint != migration.legacyEndpoint && endpoint != migration.registryEndpoint) return false
+            return matchesMigration(directory, uid, migration.legacyEndpoint, migration.registryEndpoint)
         }
-        // Registry snapshots can canonicalize the scheme, case or .git suffix. Only the
-        // metadata comparison accepts these variants, never the saved or live endpoint.
-        val source = sourceUrl?.trim()?.trimEnd('/') ?: return@takeIf false
-        if (!source.startsWith("https://") && !source.startsWith("http://")) return@takeIf false
-        fun repository(url: String) = url.substringAfter("://").removeSuffix(".git")
-        repository(source).equals(repository(target.sourceUrl), ignoreCase = true)
+        val legacy = legacyDiscoveryEndpoint(endpoint) ?: return false
+        val host = saved.apiHost?.trim()?.takeIf { it.isNotEmpty() }
+        if (host != null && !host.equals(ExternalBundlesEndpoints.REGISTRY_HOST, true) &&
+            !host.equals(legacy.host, true)) return false
+        val repository = legacy.sourceUrl
+        if (repository != null) {
+            if (!sameDiscoveryRepository(saved.sourceUrl, repository)) return false
+        } else {
+            val bundleId = legacy.bundleId ?: return false
+            if (saved.bundleId != 0 && saved.bundleId != bundleId) return false
+            if (numericDiscoverySource(saved.sourceUrl, saved.ownerName, saved.repoName) == null) return false
+        }
+        if (legacy.prerelease != null && saved.isPrerelease != legacy.prerelease) return false
+        return true
     }
 
     @Synchronized
     fun read(directory: File): ExternalBundleMetadata? {
         val file = directory.resolve(FILE_NAME)
-        val metadata = if (!file.exists()) null else runCatching {
-            json.decodeFromString<ExternalBundleMetadata>(file.readText())
-        }.getOrNull()
-        val migration = metadata?.validMigration(metadata.numericMigration, preservePathOrigin = true)
+        val text = if (file.exists()) runCatching { file.readText() }.getOrNull() else null
+        val metadata = text?.let { runCatching { json.decodeFromString<ExternalBundleMetadata>(it) }.getOrNull() }
+        // An offline migration has an origin but no release. Keep it in the same atomic
+        // file so selection rollback and endpoint edits cover both representations.
+        val migration = if (metadata != null) metadata.validMigration(metadata.numericMigration, preservePathOrigin = true)
+        else text?.let { runCatching { Json.decodeFromString<NumericDiscoveryMigration>(it) }.getOrNull() }
+            ?.takeIf { it.isNamedMigration() }
         remember(directory, migration)
         return if (metadata?.numericMigration == migration) metadata else metadata?.copy(numericMigration = migration)
     }
 
+    // Icons can finish independently of release lookup. Compare the rest of the
+    // sidecar under the writer lock and keep any newer icon fields on success.
+    internal fun sameSelection(a: ExternalBundleMetadata?, b: ExternalBundleMetadata?): Boolean =
+        a?.copy(iconUrl = b?.iconUrl, ownerAvatarUrl = b?.ownerAvatarUrl) == b
+
+    internal fun mergeIcons(
+        value: ExternalBundleMetadata, expected: ExternalBundleMetadata?, current: ExternalBundleMetadata?
+    ) = if (current == null) value else value.copy(
+        iconUrl = if (current.iconUrl != expected?.iconUrl) current.iconUrl else value.iconUrl,
+        ownerAvatarUrl = if (current.ownerAvatarUrl != expected?.ownerAvatarUrl) current.ownerAvatarUrl else value.ownerAvatarUrl
+    )
+
+    @Synchronized
+    internal fun updateIcons(
+        directory: File, expected: ExternalBundleMetadata, iconUrl: String?, ownerAvatarUrl: String?
+    ) {
+        // The lookup can span migration, a new release or removal. Never restore its old sidecar.
+        if (read(directory) != expected) return
+        write(directory, expected.copy(
+            iconUrl = iconUrl?.trim()?.takeIf(String::isNotBlank) ?: expected.iconUrl?.trim()?.takeIf(String::isNotBlank),
+            ownerAvatarUrl = ownerAvatarUrl?.trim()?.takeIf(String::isNotBlank) ?: expected.ownerAvatarUrl?.trim()?.takeIf(String::isNotBlank)
+        ))
+    }
+
+    private fun NumericDiscoveryMigration.isNamedMigration(): Boolean =
+        legacyDiscoveryEndpoint(legacyEndpoint)?.let { discoveryRegistryMigration(it) }?.endpoint == registryEndpoint
+
     @Synchronized
     internal fun writeMigration(
-        directory: File, metadata: ExternalBundleMetadata, uid: Int, legacyEndpoint: String, registryEndpoint: String
+        directory: File, metadata: ExternalBundleMetadata?, uid: Int, legacyEndpoint: String, registryEndpoint: String
     ) {
         val migration = NumericDiscoveryMigration(uid, legacyEndpoint, registryEndpoint)
-        require(metadata.validMigration(migration) != null) { "Discovery migration does not match registry metadata" }
+        if (metadata == null) {
+            require(migration.isNamedMigration()) { "Discovery migration needs a verified named endpoint" }
+        } else require(metadata.validMigration(migration) != null) { "Discovery migration does not match registry metadata" }
         persist(directory, metadata, migration)
     }
 
@@ -138,11 +208,13 @@ object ExternalBundleMetadataStore {
         persist(directory, metadata, metadata.validMigration(migration, preservePathOrigin = migration == cached))
     }
 
-    private fun persist(directory: File, metadata: ExternalBundleMetadata, migration: NumericDiscoveryMigration?) {
+    private fun persist(directory: File, metadata: ExternalBundleMetadata?, migration: NumericDiscoveryMigration?) {
         val file = directory.resolve(FILE_NAME)
         val temporary = File.createTempFile("external-bundle-", ".tmp", directory)
         try {
-            temporary.writeText(json.encodeToString(metadata.copy(numericMigration = migration)))
+            val contents = if (metadata == null) json.encodeToString(requireNotNull(migration))
+                else json.encodeToString(metadata.copy(numericMigration = migration))
+            temporary.writeText(contents)
             Files.move(temporary.toPath(), file.toPath(),
                 StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             remember(directory, migration)
@@ -153,7 +225,8 @@ object ExternalBundleMetadataStore {
 
     @Synchronized
     fun clear(directory: File) {
+        Files.deleteIfExists(directory.resolve(FILE_NAME).toPath())
+        owners.remove(directory)
         migrations.remove(directory)
-        runCatching { directory.resolve(FILE_NAME).delete() }
     }
 }

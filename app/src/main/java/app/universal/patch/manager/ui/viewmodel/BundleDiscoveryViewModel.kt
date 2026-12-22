@@ -584,8 +584,9 @@ class BundleDiscoveryViewModel(
     suspend fun historicalRelease(id: String, generation: String) =
         api.getHistoricalRelease(id, generation).getOrThrow()
 
-    suspend fun historicalBundles(release: app.universal.patch.manager.network.dto.HistoricalRelease, generation: String) =
-        api.getHistoricalBundles(release, generation).getOrThrow()
+    suspend fun historicalBundles(
+        release: app.universal.patch.manager.network.dto.HistoricalRelease, generation: String, pickerSourceUrl: String?,
+    ) = api.getHistoricalBundles(release, generation, pickerSourceUrl).getOrThrow()
 
     fun discoverySiteUrl(): String = ExternalBundlesEndpoints.REGISTRY_SITE
 

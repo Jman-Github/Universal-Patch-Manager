@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.universal.patch.manager.R
+import app.universal.patch.manager.ui.component.ApkArchitectureDialog
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.ui.component.AppIcon
 import app.universal.patch.manager.ui.component.AppLabel
@@ -132,6 +133,11 @@ fun AppSelectorScreen(
     onReviewQueue: () -> Unit = {},
     vm: AppSelectorViewModel = koinViewModel()
 ) {
+    fun leavePicker(action: () -> Unit) {
+        vm.cancelBrowserDownload()
+        action()
+    }
+
     val pending = vm.browserDownload
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(pending, lifecycle) {
@@ -190,13 +196,14 @@ fun AppSelectorScreen(
         if (uri != null) {
             coroutineScope.launch {
                 prefs.apkInputLastDirectory.update(uri.toPickerDirectoryUri().toString())
-                vm.handleStorageResult(uri)
             }
+            vm.handleStorageResult(uri)
         } else if (returnToDashboardOnStorage) {
             onBackClick()
         }
     }
     val openStoragePicker = {
+        vm.cancelBrowserDownload()
         if (useCustomFilePicker) {
             if (fs.hasStoragePermission()) {
                 showStorageDialog = true
@@ -246,7 +253,7 @@ fun AppSelectorScreen(
         when {
             search -> search = false
             filterText.isNotBlank() -> filterText = ""
-            batchQueueMode -> onBackClick()
+            batchQueueMode -> leavePicker(onBackClick)
         }
     }
 
@@ -322,6 +329,9 @@ fun AppSelectorScreen(
             .toList()
     }
 
+    val architectureWarning by vm.architectureCheck.warning.collectAsStateWithLifecycle()
+    architectureWarning?.let { ApkArchitectureDialog(it) }
+
     vm.universalFallbackDialogSubject?.let {
         UniversalFallbackVersionDialog(
             onContinue = vm::continueWithUniversalFallback,
@@ -361,7 +371,7 @@ fun AppSelectorScreen(
                             packageInfo = app.packageInfo,
                             packageName = app.packageName,
                             patchCount = app.patches,
-                            onClick = { onSelect(app.packageName) },
+                            onClick = { leavePicker { onSelect(app.packageName) } },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             SuggestedVersionsDropdown(
@@ -403,7 +413,7 @@ fun AppSelectorScreen(
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    SearchDiscoveryButton(filterText, onSearchDiscovery)
+                    SearchDiscoveryButton(filterText) { query -> leavePicker { onSearchDiscovery(query) } }
                 }
             }
         }
@@ -421,7 +431,7 @@ fun AppSelectorScreen(
                     when {
                         search -> search = false
                         filterText.isNotBlank() -> filterText = ""
-                        else -> onBackClick()
+                        else -> leavePicker(onBackClick)
                     }
                 },
                 actions = {
@@ -480,7 +490,7 @@ fun AppSelectorScreen(
                             stringResource(R.string.batch_queue_review)
                         )
                     },
-                    onClick = onReviewQueue,
+                    onClick = { leavePicker(onReviewQueue) },
                     enabled = batchQueueSize >= 2
                 )
             }
@@ -548,7 +558,7 @@ fun AppSelectorScreen(
                         packageInfo = app.packageInfo,
                         packageName = app.packageName,
                         patchCount = app.patches,
-                        onClick = { onSelect(app.packageName) },
+                        onClick = { leavePicker { onSelect(app.packageName) } },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         val bundleSuggestions = bundleSuggestionsByApp[app.packageName].orEmpty()
@@ -668,7 +678,7 @@ fun AppSelectorScreen(
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            SearchDiscoveryButton(filterText, onSearchDiscovery)
+                            SearchDiscoveryButton(filterText) { query -> leavePicker { onSearchDiscovery(query) } }
                         }
                     }
                 }
@@ -690,7 +700,7 @@ fun AppSelectorScreen(
         }
     }
 
-    if (vm.storageSelectionInProgress) {
+    if (vm.storageSelectionInProgress && architectureWarning == null) {
         TransparentLoadingDialog()
     }
 }

@@ -16,7 +16,6 @@ import app.universal.patch.manager.ui.component.design.IconButton
 import app.universal.patch.manager.ui.component.design.TextButton
 import app.universal.patch.manager.ui.component.CollectionDialog
 import app.universal.patch.manager.ui.component.minimalActionButtons
-import app.universal.patch.manager.util.managerStorageContext
 
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
@@ -129,6 +128,7 @@ import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.manager.DashboardListLayout
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.installer.InstallerManager
+import app.universal.patch.manager.domain.installer.copyInstallPayloadTo
 import app.universal.patch.manager.domain.repository.DownloadedAppRepository
 import app.universal.patch.manager.domain.repository.resolvePatchProfileAppVersion
 import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
@@ -149,7 +149,11 @@ import app.universal.patch.manager.util.relativeTime
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.isAllowedApkFile
 import app.universal.patch.manager.R
+import app.universal.patch.manager.ui.component.ApkArchitectureDialog
+import app.universal.patch.manager.ui.viewmodel.ApkArchitectureCheck
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
@@ -219,6 +223,11 @@ fun PatchProfilesScreen(
     var downloadedApkPickerProfile by remember { mutableStateOf<PatchProfileListItem?>(null) }
     var pendingDocumentApkPickerProfile by remember { mutableStateOf<PatchProfileListItem?>(null) }
     var apkPickerBusy by remember { mutableStateOf(false) }
+    val architectureCheck = remember { ApkArchitectureCheck(context.cacheDir) }
+
+    suspend fun selectProfileApk(profileId: Int, file: File): PatchProfilesViewModel.ApkSelectionResult? =
+        viewModel.updateProfileApk(profileId, file, architectureCheck::confirm)
+
     data class ChangeUidTarget(val profileId: Int, val row: ProfileBundleRow)
     var changeUidTarget by remember { mutableStateOf<ChangeUidTarget?>(null) }
     data class RemoteBundleTarget(
@@ -316,24 +325,35 @@ fun PatchProfilesScreen(
         }
         apkPickerBusy = true
         scope.launch {
-            val tempFile = withContext(Dispatchers.IO) {
-                val displayName = resolveApkUriDisplayName(context, uri)
-                val extension = resolveSupportedApkExtension(
-                    displayName = displayName,
-                    mimeType = context.contentResolver.getType(uri)
-                ) ?: "apk"
-                val file = File.createTempFile("patch-profile-apk", ".${extension}", context.managerStorageContext.cacheDir)
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    file.outputStream().use { output -> input.copyTo(output) }
-                }
-                file
-            }
+            // Own the copy before the IO dispatcher hands it back to the screen.
+            var pending: File? = null
             try {
-                val result = viewModel.updateProfileApk(profile.id, tempFile)
+                val tempFile = try {
+                    withContext(Dispatchers.IO) {
+                        val extension = resolveSupportedApkExtension(
+                            displayName = resolveApkUriDisplayName(context, uri),
+                            mimeType = context.contentResolver.getType(uri)
+                        ) ?: "apk"
+                        val file = File.createTempFile(
+                            "patch-profile-apk", ".$extension", filesystem.tempDir
+                        )
+                        pending = file
+                        requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
+                            file.outputStream().use { output -> input.copyInstallPayloadTo(output) }
+                        }
+                        file
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    handleApkSelectionResult(profile.name, PatchProfilesViewModel.ApkSelectionResult.FAILED)
+                    return@launch
+                }
+                val result = selectProfileApk(profile.id, tempFile) ?: return@launch
                 handleApkSelectionResult(profile.name, result)
             } finally {
-                withContext(Dispatchers.IO) { tempFile.delete() }
                 apkPickerBusy = false
+                withContext(NonCancellable + Dispatchers.IO) { pending?.delete() }
             }
         }
     }
@@ -348,7 +368,7 @@ fun PatchProfilesScreen(
                 apkPickerBusy = true
                 scope.launch {
                     try {
-                        val result = viewModel.updateProfileApk(profile.id, File(path.toString()))
+                        val result = selectProfileApk(profile.id, File(path.toString())) ?: return@launch
                         handleApkSelectionResult(profile.name, result)
                     } finally {
                         apkPickerBusy = false
@@ -410,10 +430,17 @@ fun PatchProfilesScreen(
                                     apkPickerBusy = true
                                     scope.launch {
                                         try {
-                                            val sourceFile = withContext(Dispatchers.IO) {
-                                                downloadedAppRepository.getApkFileForApp(downloadedApp)
+                                            val sourceFile = try {
+                                                withContext(Dispatchers.IO) {
+                                                    downloadedAppRepository.getApkFileForApp(downloadedApp)
+                                                }
+                                            } catch (cancelled: CancellationException) {
+                                                throw cancelled
+                                            } catch (_: Exception) {
+                                                handleApkSelectionResult(profile.name, PatchProfilesViewModel.ApkSelectionResult.FAILED)
+                                                return@launch
                                             }
-                                            val result = viewModel.updateProfileApk(profile.id, sourceFile)
+                                            val result = selectProfileApk(profile.id, sourceFile) ?: return@launch
                                             handleApkSelectionResult(profile.name, result)
                                             if (result == PatchProfilesViewModel.ApkSelectionResult.SUCCESS) {
                                                 downloadedApkPickerProfile = null
@@ -1296,7 +1323,7 @@ fun PatchProfilesScreen(
                     apkPickerBusy = true
                     scope.launch {
                         try {
-                            when (viewModel.updateProfileApk(settingsProfile.id, null)) {
+                            when (viewModel.clearProfileApk(settingsProfile.id)) {
                                 PatchProfilesViewModel.ApkSelectionResult.CLEARED -> context.toast(
                                     context.getString(R.string.patch_profile_apk_cleared_toast, settingsProfile.name)
                                 )
@@ -1691,7 +1718,9 @@ fun PatchProfilesScreen(
         )
     }
 
-    if (apkPickerBusy) {
+    val architectureWarning by architectureCheck.warning.collectAsStateWithLifecycle()
+    architectureWarning?.let { ApkArchitectureDialog(it) }
+    if (apkPickerBusy && architectureWarning == null) {
         Dialog(
             onDismissRequest = {},
             properties = DialogProperties(
@@ -2271,7 +2300,10 @@ private suspend fun loadPatchProfileApkIconInfo(
                 app = pm.application,
                 pm = pm
             )
-        }.getOrNull()
+        }.getOrElse { error ->
+            if (error is CancellationException) throw error
+            null
+        }
         if (resolved != null) {
             return@withContext PatchProfileApkIconInfo(
                 packageInfo = resolved.packageInfo,

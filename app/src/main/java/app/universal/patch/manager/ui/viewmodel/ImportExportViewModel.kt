@@ -32,6 +32,8 @@ import app.universal.patch.manager.domain.repository.PatchSelectionRepository
 import app.universal.patch.manager.domain.repository.SerializedOptions
 import app.universal.patch.manager.domain.repository.SerializedSelection
 import app.universal.patch.manager.domain.bundles.PatchBundleSource
+import app.universal.patch.manager.domain.bundles.ExternalGraphqlPatchBundle
+import app.universal.patch.manager.domain.bundles.legacyDiscoveryEndpoint
 import app.universal.patch.manager.domain.bundles.JsonPatchBundle
 import app.universal.patch.manager.domain.bundles.RepositoryBundleSettings
 import app.universal.patch.manager.domain.bundles.RepositoryReleaseSource
@@ -64,12 +66,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
@@ -1127,19 +1127,43 @@ class ImportExportViewModel(
                     val savedSources = candidates.mapTo(mutableSetOf()) { it.endpoint.trim() }
                     val endpointToSource = initialSources.associateBy { it.endpoint }
                         .forBackupRestore(savedSources).toMutableMap()
+                    patchBundleRepository.bindMigratedBundleTargets(endpointToSource, initialSources, savedSources)
                     val conflicts = candidates.conflictingBundleEndpoints { endpointToSource[it]?.endpoint }
-                    val importedBundles = candidates.filterNot { it.endpoint.trim() in conflicts }
-                    val importedEndpoints = importedBundles
+                    val eligibleBundles = candidates.filterNot { it.endpoint.trim() in conflicts }
+                    val importedEndpoints = eligibleBundles
                         .map { it.endpoint.trim() }
                         .filter { it.isNotBlank() }
                         .toSet()
 
                     var createdCount = 0
                     var updatedCount = 0
-                    var skippedCount = candidates.size - importedBundles.size
+                    var skippedCount = candidates.size - eligibleBundles.size
                     val pendingEnabledUpdates = LinkedHashMap<Int, Boolean>()
-                    val pendingReleaseSettings =
-                        LinkedHashMap<Int, RepositoryBundleSettings>()
+                    // A search toggle or a new download can migrate every legacy source, even
+                    // one later in this backup. Apply all existing selections before either runs.
+                    val (restoredSources, selectionFailure) = patchBundleRepository.restoreBundleSelections(
+                        eligibleBundles.mapNotNull { snapshot ->
+                            val endpoint = snapshot.endpoint.trim()
+                            val current = endpointToSource[endpoint] ?: return@mapNotNull null
+                            val previous = when (current) {
+                                is JsonPatchBundle -> current.repositorySettings
+                                is ExternalGraphqlPatchBundle -> {
+                                    // Pin a legacy GraphQL source at its legacy endpoint or a proven registry target.
+                                    if (snapshot.useSpecificVersion != true || snapshot.selectedVersion == null) return@mapNotNull null
+                                    val legacySource = legacyDiscoveryEndpoint(current.endpoint) != null
+                                    val legacyTarget = legacyDiscoveryEndpoint(endpoint) != null
+                                    if (!legacySource && !legacyTarget) return@mapNotNull null
+                                    RepositoryBundleSettings()
+                                }
+                                else -> return@mapNotNull null
+                            }
+                            val settings = snapshot.restoredReleaseSettings(previous)
+                            if (settings == previous) null else PatchBundleRepository.ImportedSelection(current, settings, endpoint)
+                        }
+                    )
+                    val importedBundles = if (selectionFailure == null) eligibleBundles else eligibleBundles.filter {
+                        endpointToSource[it.endpoint.trim()]?.uid in restoredSources
+                    }
                     val total = importedBundles.size.coerceAtLeast(1)
                     var processed = 0
 
@@ -1192,8 +1216,8 @@ class ImportExportViewModel(
                             snapshot.displayName?.takeUnless { it.isBlank() }
                         val current = endpointToSource[endpoint]
                         if (current != null) {
-                            var changed = false
-                            var effectiveCurrent = current
+                            var changed = current.uid in restoredSources
+                            val effectiveCurrent = restoredSources[current.uid] ?: current
                             val normalizedDisplayName =
                                 current.displayName?.takeUnless { it.isBlank() }
                             if (normalizedDisplayName != targetDisplayName) {
@@ -1205,27 +1229,15 @@ class ImportExportViewModel(
                             }
                             if (current.autoUpdate != snapshot.autoUpdate) {
                                 with(patchBundleRepository) {
-                                    current.setAutoUpdate(snapshot.autoUpdate)
+                                    current.setAutoUpdate(snapshot.autoUpdate, checkUpdates = selectionFailure == null)
                                 }
                                 changed = true
                             }
                             if (current.searchUpdate != snapshot.searchUpdate) {
                                 with(patchBundleRepository) {
-                                    current.setSearchUpdate(snapshot.searchUpdate)
+                                    current.setSearchUpdate(snapshot.searchUpdate, checkUpdates = selectionFailure == null)
                                 }
                                 changed = true
-                            }
-                            val repositoryBundle = current as? JsonPatchBundle
-                            if (repositoryBundle != null) {
-                                val previousSettings = repositoryBundle.repositorySettings
-                                val restoredSettings = snapshot.restoredReleaseSettings(previousSettings)
-                                if (restoredSettings != previousSettings) {
-                                    pendingReleaseSettings[current.uid] = previousSettings
-                                    effectiveCurrent = with(patchBundleRepository) {
-                                        repositoryBundle.restoreRepositorySettings(restoredSettings)
-                                    }
-                                    changed = true
-                                }
                             }
                             if (current.enabled != snapshotEnabled) {
                                 pendingEnabledUpdates[current.uid] = snapshotEnabled
@@ -1242,7 +1254,7 @@ class ImportExportViewModel(
                                 changed = true
                             }
                             if (snapshot.changelogHistory.isNotEmpty()) {
-                                val restored = patchBundleRepository.restoreChangelogHistory(
+                                val restored = patchBundleRepository.restoreImportedHistory(
                                     effectiveCurrent, snapshot.changelogHistory
                                 )
                                 if (restored) changed = true
@@ -1256,7 +1268,7 @@ class ImportExportViewModel(
                             continue
                         }
 
-                        try {
+                        val created = try {
                             setImportProgress(PatchBundleRepository.BundleImportPhase.Downloading)
                             patchBundleRepository.createRemote(
                                 endpoint,
@@ -1276,6 +1288,7 @@ class ImportExportViewModel(
                                         bytesTotal = bytesTotal,
                                     )
                                 },
+                                keepDownloadedRelease = snapshot.changelogHistory.isNotEmpty(),
                             )
                         } catch (error: Exception) {
                             Log.e(tag, "Failed to import patch bundle $endpoint", error)
@@ -1285,12 +1298,6 @@ class ImportExportViewModel(
                         }
 
                         setImportProgress(PatchBundleRepository.BundleImportPhase.Finalizing)
-                        val created = withTimeoutOrNull(15_000) {
-                            patchBundleRepository.sources
-                                .map { sources -> sources.mapNotNull { it.asRemoteOrNull } }
-                                .first { sources -> sources.any { it.endpoint == endpoint } }
-                                .first { it.endpoint == endpoint }
-                        }
                         if (created == null) {
                             skippedCount += 1
                             finishImportItem()
@@ -1334,51 +1341,16 @@ class ImportExportViewModel(
                         )
 
                     if (orderedSnapshots.isNotEmpty()) {
-                        val latestSources = patchBundleRepository.sources.first()
-                        val endpointToUid = latestSources
-                            .mapNotNull { source ->
-                                source.asRemoteOrNull?.let { remote -> remote.endpoint to remote.uid }
-                            }
-                            .toMap().forBackupRestore(savedSources)
+                        // Keep the exact import targets even if migration changed their URLs.
                         val desiredOrder = orderedSnapshots.mapNotNull { (snapshot, _) ->
-                            endpointToUid[snapshot.endpoint.trim()]
+                            endpointToSource[snapshot.endpoint.trim()]?.uid
                         }
                         if (desiredOrder.isNotEmpty()) {
                             patchBundleRepository.reorderBundles(desiredOrder)
                         }
                     }
 
-                    val changedReleaseUids = pendingReleaseSettings.keys
-                    val downloadableReleaseUids = patchBundleRepository.sources.first()
-                        .filterIsInstance<JsonPatchBundle>()
-                        .filter { it.uid in changedReleaseUids &&
-                            (!it.useSpecificVersion || it.selectedVersion != null) }
-                        .map { it.uid }.toSet()
-                    if (downloadableReleaseUids.isNotEmpty()) {
-                        val updatedChannels = mutableSetOf<Int>()
-                        try {
-                            val updated = patchBundleRepository.updateNow(
-                                force = true,
-                                onBundleUpdated = { bundle, _, _ -> updatedChannels += bundle.uid },
-                                predicate = { it.uid in downloadableReleaseUids }
-                            )
-                            check(updated && updatedChannels.containsAll(downloadableReleaseUids)) {
-                                "Could not download the imported patch bundle release channels"
-                            }
-                        } finally {
-                            // Restore all release preferences together so a failed import can be retried.
-                            val sources = patchBundleRepository.sources.first().associateBy { it.uid }
-                            downloadableReleaseUids.forEach { uid ->
-                                if (uid in updatedChannels) return@forEach
-                                val source = sources[uid] as? JsonPatchBundle ?: return@forEach
-                                val previous = pendingReleaseSettings[uid] ?: return@forEach
-                                with(patchBundleRepository) {
-                                    source.restoreRepositorySettings(previous)
-                                }
-                            }
-                        }
-                    }
-
+                    if (selectionFailure != null) throw selectionFailure
                     val importedUids = importedEndpoints.mapNotNullTo(mutableSetOf()) { endpointToSource[it]?.uid }
                     val missingRemotes = patchBundleRepository.sources.first()
                         .mapNotNull { it.asRemoteOrNull }

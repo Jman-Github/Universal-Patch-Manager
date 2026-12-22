@@ -1,7 +1,6 @@
 package app.universal.patch.manager.ui.viewmodel
 
 import android.app.Application
-import android.content.pm.PackageInfo
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,6 +12,7 @@ import app.universal.patch.manager.data.room.options.Option.SerializedValue as S
 import app.universal.patch.manager.domain.bundles.PatchBundleSource
 import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
 import app.universal.patch.manager.domain.bundles.RemotePatchBundle
+import app.universal.patch.manager.domain.installer.copyInstallPayloadTo
 import app.universal.patch.manager.domain.repository.DuplicatePatchProfileNameException
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.domain.repository.PatchProfile
@@ -25,21 +25,27 @@ import app.universal.patch.manager.domain.repository.toSignatureMap
 import app.universal.patch.manager.domain.repository.profileSignature
 import app.universal.patch.manager.domain.repository.toConfiguration
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo
-import app.universal.patch.manager.patcher.split.SplitApkInspector
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
+import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
 import app.universal.patch.manager.util.APK_FILE_EXTENSIONS
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.mutableStateSetOf
 import app.universal.patch.manager.util.tag
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import app.universal.patch.manager.ui.model.SelectedApp
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
@@ -284,6 +290,18 @@ class PatchProfilesViewModel(
     val selectedProfiles = mutableStateSetOf<Int>()
     private val splitWorkspace = filesystem.tempDir
 
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                profileApkCommit.withLock { recoverProfileApks() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(tag, "Failed to recover patch profile APKs", error)
+            }
+        }
+    }
+
     val profiles = combine(
         patchProfileRepository.profilesFlow(),
         patchBundleRepository.bundleInfoFlow,
@@ -397,10 +415,43 @@ class PatchProfilesViewModel(
     }
 
     suspend fun deleteProfile(profileId: Int) {
-        selectedProfiles.remove(profileId)
-        val profile = patchProfileRepository.getProfile(profileId)
-        profile?.apkPath?.let { File(it).delete() }
-        patchProfileRepository.deleteProfile(profileId)
+        deleteProfilesWithApks(listOf(profileId))
+    }
+
+    private suspend fun deleteProfilesWithApks(ids: List<Int>) {
+        try {
+            withContext(Dispatchers.IO) {
+                profileApkCommit.withLock {
+                    val previous = patchProfileRepository.profilesFlow().first().filter { it.uid in ids }
+                    // A deleted row cannot identify its files on restart. Leave an exact ID marker
+                    // until cleanup succeeds, including when Room commits just before process death.
+                    for (profile in previous) {
+                        val marker = deletionMarker(profile.uid)
+                        if (!marker.createNewFile() && !marker.isDeletionMarker()) {
+                            throw IOException("Invalid profile deletion marker")
+                        }
+                    }
+                    ensureActive()
+                    withContext(NonCancellable) {
+                        if (ids.size == 1) patchProfileRepository.deleteProfile(ids.single())
+                        else patchProfileRepository.deleteProfiles(ids)
+                        val remaining = patchProfileRepository.profilesFlow().first()
+                        val active = remaining.mapNotNullTo(hashSetOf()) { it.apkPath?.let(::File)?.canonicalFile }
+                        for (profile in previous) {
+                            if (remaining.any { it.uid == profile.uid }) continue
+                            if (deleteOwnedProfileApk(profile.uid, profile.apkPath, active)) {
+                                deletionMarker(profile.uid).delete()
+                            }
+                        }
+                        selectedProfiles.removeAll(ids.toSet() - remaining.map { it.uid }.toSet())
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.e(tag, "Failed to delete patch profiles", error)
+        }
     }
 
     suspend fun renameProfile(profileId: Int, name: String): RenameResult {
@@ -452,13 +503,175 @@ class PatchProfilesViewModel(
             }
         }
 
-    suspend fun updateProfileApk(profileId: Int, file: File?): ApkSelectionResult =
-        withContext(Dispatchers.IO) {
+    suspend fun updateProfileApk(
+        profileId: Int,
+        file: File,
+        confirm: suspend (File) -> Boolean
+    ): ApkSelectionResult? = withContext(Dispatchers.IO) {
+        var pending: File? = null
+        try {
+            val checkCancelled = coroutineContext::ensureActive
+            val input = try {
+                CacheCleanupGuard.withCacheInUse {
+                    // The source or its shared reference may change while the warning is visible.
+                    // Publish the private copy we checked, never another read of the original path.
+                    val source = SharedApkFiles.resolve(file)
+                    if (!source.isFile) return@withCacheInUse null
+                    val extension = source.extension.lowercase(Locale.ROOT)
+                        .takeIf { it in APK_FILE_EXTENSIONS } ?: "apk"
+                    // Filesystem clears this workspace on restart, including abandoned prompts.
+                    val destination = File.createTempFile("profile_${profileId}_", ".$extension", filesystem.tempDir)
+                    pending = destination
+                    source.inputStream().use { input ->
+                        destination.outputStream().use { input.copyInstallPayloadTo(it) }
+                    }
+                    // Use the same archive identity for the warning, retained slot and worker.
+                    try {
+                        SplitApkPreparer.prepareLocalInput(
+                            source = destination,
+                            workspace = splitWorkspace,
+                            checkCancelled = checkCancelled,
+                            moveStagedCopy = true,
+                            readPackage = pm::getPatchInputInfo
+                        )?.also { pending = it.file }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        Log.e(tag, "Failed to inspect patch profile APK", error)
+                        null
+                    }
+                } ?: return@withContext ApkSelectionResult.INVALID_FILE
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(tag, "Failed to copy patch profile APK", error)
+                return@withContext ApkSelectionResult.FAILED
+            }
+            val destination = input.file
+            ensureActive()
+            if (!confirm(destination)) return@withContext null
             CacheCleanupGuard.withCacheInUse {
+                val packageInfo = input.standalonePackage ?: try {
+                    SplitArchiveDisplayResolver.resolvePackageInfo(destination, splitWorkspace, pm, checkCancelled)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.e(tag, "Failed to resolve package info for patch profile APK", error)
+                    null
+                }
+                ensureActive()
+                if (packageInfo == null) return@withCacheInUse ApkSelectionResult.INVALID_FILE
+
+                // Only serialize publication. Other picks can scan and prompt independently.
+                profileApkCommit.withLock {
+                    val profile = patchProfileRepository.getProfile(profileId)
+                        ?: return@withLock ApkSelectionResult.PROFILE_NOT_FOUND
+                    if (packageInfo.packageName != profile.packageName) {
+                        return@withLock ApkSelectionResult.PACKAGE_MISMATCH
+                    }
+                    val version = packageInfo.versionName?.takeIf { it.isNotBlank() } ?: profile.appVersion.orEmpty()
+                    ensureActive()
+                    val otherInputs = otherProfileApks(profileId)
+                    val retained = try {
+                        val active = otherInputs + listOfNotNull(profile.apkPath?.let(::File)?.canonicalFile)
+                        promoteProfileApk(profileId, destination, active)
+                    } catch (error: IOException) {
+                        Log.e(tag, "Failed to retain patch profile APK", error)
+                        return@withLock ApkSelectionResult.FAILED
+                    }
+                    // Roll back before unlocking. A later pick may reuse this slot immediately.
+                    var committed = false
+                    try {
+                        ensureActive()
+                        withContext(NonCancellable) commit@{
+                            patchProfileRepository.updateProfileApk(
+                                profileId,
+                                retained.absolutePath,
+                                version,
+                                file.absolutePath,
+                                appVersion = profile.appVersion,
+                                useSelectedApkVersion = true
+                            ) ?: return@commit ApkSelectionResult.FAILED
+                            committed = true
+                            deleteOwnedProfileApk(profileId, profile.apkPath, otherInputs + retained)
+                            ApkSelectionResult.SUCCESS
+                        }
+                    } finally {
+                        if (!committed) retained.delete()
+                    }
+                }
+            }
+        } finally {
+            pending?.delete()
+        }
+    }
+
+    // Only these two names per supported extension are reserved. Room identifies the active
+    // slot after a crash on either side of its write. Never sweep by prefix or timestamp.
+    private fun profileApkSlots(profileId: Int, extension: String): List<File> {
+        val target = filesystem.getPatchProfileInputFile(profileId, extension)
+        return listOf(target, target.resolveSibling("${target.nameWithoutExtension}_alternate.$extension"))
+    }
+
+    private fun promoteProfileApk(profileId: Int, staged: File, active: Set<File>): File {
+        val slots = profileApkSlots(profileId, staged.extension)
+        requireNotNull(slots.first().parentFile).mkdirs()
+        val retained = slots.firstOrNull { !Files.isSymbolicLink(it.toPath()) && it.canonicalFile !in active }
+            ?: throw IOException("No inactive profile APK slot")
+        Files.move(staged.toPath(), retained.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        return retained
+    }
+
+    private suspend fun otherProfileApks(profileId: Int): Set<File> =
+        patchProfileRepository.profilesFlow().first().filter { it.uid != profileId }
+            .mapNotNullTo(hashSetOf()) { it.apkPath?.let(::File)?.canonicalFile }
+
+    private fun deletionMarker(id: Int) =
+        filesystem.getPatchProfileInputFile(id, "apk").resolveSibling(".profile_$id.deleting")
+
+    private fun File.isDeletionMarker() = isFile && !Files.isSymbolicLink(toPath()) && length() == 0L
+
+    // Read Room inside the publication lock, never from a previously emitted UI snapshot.
+    private suspend fun recoverProfileApks() {
+        val rows = patchProfileRepository.profilesFlow().first()
+        val active = rows.mapNotNullTo(hashSetOf()) { it.apkPath?.let(::File)?.canonicalFile }
+        val ids = rows.mapTo(mutableSetOf()) { it.uid }
+        val directory = deletionMarker(0).parentFile ?: return
+        for (entry in directory.listFiles().orEmpty()) {
+            val id = entry.name.removePrefix(".profile_").removeSuffix(".deleting").toIntOrNull() ?: continue
+            if (entry == deletionMarker(id) && entry.isDeletionMarker()) ids.add(id)
+        }
+        for (id in ids) {
+            if (deleteOwnedProfileApk(id, null, active)) {
+                deletionMarker(id).takeIf { it.isDeletionMarker() }?.delete()
+            }
+        }
+    }
+
+    private fun deleteOwnedProfileApk(profileId: Int, path: String?, active: Set<File>): Boolean {
+        val candidates = APK_FILE_EXTENSIONS.flatMap { profileApkSlots(profileId, it) }.toMutableList()
+        // An older unique file is ours only if the previous row named it explicitly.
+        val old = path?.let(::File)
+        if (old != null && old.extension in APK_FILE_EXTENSIONS &&
+            old.parentFile == filesystem.getPatchProfileInputFile(profileId, old.extension).parentFile &&
+            old.nameWithoutExtension.matches(Regex("profile_${profileId}_-?[0-9]+"))
+        ) candidates.add(old)
+        var complete = true
+        for (file in candidates) {
+            if (!file.isFile || Files.isSymbolicLink(file.toPath())) continue
+            if (file !in active && file.canonicalFile !in active && !file.delete()) complete = false
+        }
+        return complete
+    }
+
+    suspend fun clearProfileApk(profileId: Int): ApkSelectionResult = withContext(Dispatchers.IO) {
+        CacheCleanupGuard.withCacheInUse {
+            profileApkCommit.withLock {
                 val profile = patchProfileRepository.getProfile(profileId)
-                    ?: return@withCacheInUse ApkSelectionResult.PROFILE_NOT_FOUND
-                if (file == null) {
-                    profile.apkPath?.let { File(it).delete() }
+                    ?: return@withLock ApkSelectionResult.PROFILE_NOT_FOUND
+                val active = otherProfileApks(profileId)
+                ensureActive()
+                withContext(NonCancellable) clear@{
                     patchProfileRepository.updateProfileApk(
                         profileId,
                         null,
@@ -466,55 +679,17 @@ class PatchProfilesViewModel(
                         null,
                         appVersion = if (profile.useSelectedApkVersion) null else profile.appVersion,
                         useSelectedApkVersion = false
-                    )
-                    return@withCacheInUse ApkSelectionResult.CLEARED
+                    ) ?: return@clear ApkSelectionResult.FAILED
+                    deleteOwnedProfileApk(profileId, profile.apkPath, active)
+                    ApkSelectionResult.CLEARED
                 }
-                val source = SharedApkFiles.resolve(file)
-                if (!source.isFile) return@withCacheInUse ApkSelectionResult.INVALID_FILE
-
-                val extension = file.extension.lowercase(Locale.ROOT)
-                    .takeIf { it in APK_FILE_EXTENSIONS }
-                    ?: "apk"
-
-                val destination = filesystem.getPatchProfileInputFile(profileId, extension)
-                try {
-                    destination.parentFile?.mkdirs()
-                    Files.copy(source.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                } catch (error: Exception) {
-                    Log.e(tag, "Failed to copy patch profile APK", error)
-                    destination.delete()
-                    return@withCacheInUse ApkSelectionResult.FAILED
-                }
-
-                val packageInfo = resolvePackageInfo(destination)
-                if (packageInfo == null) {
-                    destination.delete()
-                    return@withCacheInUse ApkSelectionResult.INVALID_FILE
-                }
-                if (packageInfo.packageName != profile.packageName) {
-                    destination.delete()
-                    return@withCacheInUse ApkSelectionResult.PACKAGE_MISMATCH
-                }
-
-                val version = packageInfo.versionName?.takeIf { it.isNotBlank() } ?: profile.appVersion.orEmpty()
-                val updated = patchProfileRepository.updateProfileApk(
-                    profileId,
-                    destination.absolutePath,
-                    version,
-                    file.absolutePath,
-                    appVersion = profile.appVersion,
-                    useSelectedApkVersion = true
-                )
-                if (updated == null) {
-                    destination.delete()
-                    return@withCacheInUse ApkSelectionResult.FAILED
-                }
-                profile.apkPath
-                    ?.takeIf { it != destination.absolutePath }
-                    ?.let { File(it).delete() }
-                ApkSelectionResult.SUCCESS
             }
         }
+    }
+
+    private companion object {
+        val profileApkCommit = Mutex()
+    }
 
     suspend fun updateProfileSignatureWorkflow(
         profileId: Int,
@@ -601,13 +776,7 @@ class PatchProfilesViewModel(
             Event.DELETE_SELECTED -> viewModelScope.launch(Dispatchers.Default) {
                 val ids = selectedProfiles.toList()
                 if (ids.isEmpty()) return@launch
-                ids.forEach { id ->
-                    patchProfileRepository.getProfile(id)?.apkPath?.let { path ->
-                        File(path).delete()
-                    }
-                }
-                patchProfileRepository.deleteProfiles(ids)
-                selectedProfiles.clear()
+                deleteProfilesWithApks(ids)
             }
         }
     }
@@ -623,23 +792,6 @@ class PatchProfilesViewModel(
     fun reorderProfiles(orderedUids: List<Int>) = viewModelScope.launch(Dispatchers.IO) {
         patchProfileRepository.reorderProfiles(orderedUids)
     }
-
-    private suspend fun resolvePackageInfo(file: File): PackageInfo? =
-        runCatching {
-            if (SplitApkPreparer.isSplitArchive(file)) {
-                val extracted = SplitApkInspector.extractRepresentativeApk(file, splitWorkspace)
-                    ?: return null
-                try {
-                    pm.getPackageInfo(extracted.file)
-                } finally {
-                    extracted.cleanup()
-                }
-            } else {
-                pm.getPackageInfo(file)
-            }
-        }.onFailure { error ->
-            Log.e(tag, "Failed to resolve package info for patch profile APK", error)
-        }.getOrNull()
 }
 
 private fun PatchBundleSource?.determineType(bundle: PatchProfilePayload.Bundle): BundleSourceType {

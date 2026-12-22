@@ -3,6 +3,11 @@ package app.universal.patch.manager.network.api
 import java.net.URLEncoder
 import java.util.Locale
 
+// Fold only the HTTP scheme and host. Keep repository paths and their escapes literal.
+private val sourceOrigin = Regex("""^(?i:https?)://[A-Za-z0-9.-]+(?::[0-9]+)?/""")
+
+internal fun String.canonicalSourceOrigin() = replace(sourceOrigin) { it.value.lowercase() }
+
 object ExternalBundlesEndpoints {
     const val STABLE_HOST = "revanced-external-bundles.brosssh.com"
     const val DEV_HOST = "revanced-external-bundles-dev.brosssh.com"

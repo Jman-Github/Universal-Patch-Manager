@@ -74,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.universal.patch.manager.R
+import app.universal.patch.manager.ui.component.ApkArchitectureDialog
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.data.platform.NetworkInfo
 import app.universal.patch.manager.data.room.apps.downloaded.DownloadedApp
@@ -283,8 +284,8 @@ fun SelectedAppInfoScreen(
                     uri.toPickerDirectoryUri().toString()
                 )
             }
-            vm.handleStorageResult(uri)
         }
+        vm.handleStorageResult(uri)
     }
     val openStoragePicker = {
         if (useCustomFilePicker) {
@@ -351,13 +352,17 @@ fun SelectedAppInfoScreen(
     val selectedPatchOptions = vm.getOptionsFiltered(bundles)
     var checkingPatch by remember { mutableStateOf(false) }
     val launchPatchFlow: () -> Unit = launch@{
-        if (checkingPatch || submittingPatch || bundlesLoading) return@launch
+        if (checkingPatch || submittingPatch || vm.applyingSource || bundlesLoading) return@launch
+        // A manual launch also supersedes any profile request still waiting for initialization.
+        val profileTarget = vm.selectedApp.takeIf { vm.shouldAutoPatchProfile() }
+        vm.markProfileAutoLaunchConsumed()
         checkingPatch = true
         composableScope.launch {
             try {
                 val showSummary = vm.prefs.showPatchSelectionSummary.get()
                 while (true) {
                     val scoped = vm.awaitPatchConfiguration()
+                    if (profileTarget != null && scoped.app != profileTarget) return@launch
                     val selection = vm.getPatches(scoped.bundles, scoped.allowIncompatible)
                     if (selection.values.none { it.isNotEmpty() }) {
                         val message = if (vm.needsMatchingBuild(scoped.bundles)) R.string.patch_selection_needs_matching_build
@@ -373,6 +378,7 @@ fun SelectedAppInfoScreen(
                         selection != vm.getPatches(scoped.bundles, scoped.allowIncompatible)
                     ) continue
 
+                    if (vm.applyingSource) return@launch
                     when {
                         mixedBundles -> showMixedBundleDialog = true
                         mixedRevancedVersions -> showMixedRevancedPatcherDialog = true
@@ -395,6 +401,9 @@ fun SelectedAppInfoScreen(
     val error by vm.errorFlow.collectAsStateWithLifecycle(null)
     val profileLaunchState by vm.profileLaunchState.collectAsStateWithLifecycle(null)
 
+    val architectureWarning by vm.architectureCheck.warning.collectAsStateWithLifecycle()
+    architectureWarning?.let { ApkArchitectureDialog(it) }
+
     vm.universalFallbackDialogSubject?.let {
         UniversalFallbackVersionDialog(
             onContinue = vm::continueWithUniversalFallbackSelection,
@@ -415,18 +424,17 @@ fun SelectedAppInfoScreen(
 
     val scrollBehavior = rememberAppBarScrollBehavior()
 
-    LaunchedEffect(profileLaunchState, vm.selectedApp) {
-        if (profileLaunchState == null) return@LaunchedEffect
+    LaunchedEffect(profileLaunchState, vm.selectedApp, bundlesLoading) {
+        if (profileLaunchState == null || bundlesLoading) return@LaunchedEffect
         if (!vm.shouldAutoLaunchProfile()) return@LaunchedEffect
         val appSource = vm.selectedApp
         if (appSource is SelectedApp.Search) return@LaunchedEffect
-        val autoPatch = vm.shouldAutoPatchProfile()
-        if (autoPatch) {
-            vm.markProfileAutoLaunchConsumed()
+        // Readiness can still describe the previous APK until the scope collector catches up.
+        val scoped = vm.awaitPatchConfiguration()
+        if (scoped.app != appSource || !vm.shouldAutoLaunchProfile()) return@LaunchedEffect
+        if (vm.shouldAutoPatchProfile()) {
             launchPatchFlow()
         } else {
-            // A profile may have been restored before an APK was chosen. Use its now-scoped IDs and options.
-            val scoped = vm.awaitPatchConfiguration()
             vm.markProfileAutoLaunchConsumed()
             onPatchSelectorClick(resolveNavigationVersion(scoped.app),
                 vm.getCustomPatches(scoped.bundles, scoped.allowIncompatible), vm.getOptionsFiltered(scoped.bundles))
@@ -447,7 +455,7 @@ fun SelectedAppInfoScreen(
         floatingActionButton = {
             if (error != null) return@Scaffold
 
-            val preparing = checkingPatch || submittingPatch
+            val preparing = checkingPatch || submittingPatch || vm.applyingSource
             val actionLabel = stringResource(if (batchQueueMode) R.string.save else R.string.patch)
             val loadingLabel = stringResource(R.string.preparing_to_patch)
             HapticExtendedFloatingActionButton(
@@ -474,7 +482,7 @@ fun SelectedAppInfoScreen(
         val plugins by vm.plugins.collectAsStateWithLifecycle(emptyList())
         val apkDownloadHelpers by vm.apkDownloadHelpers.collectAsStateWithLifecycle(emptyList())
 
-        if (vm.showSourceSelector) {
+        if (vm.showSourceSelector && architectureWarning == null) {
             val requiredVersion by vm.requiredVersion.collectAsStateWithLifecycle(null)
             val selectionRecommendedVersion by vm.selectionRecommendedVersionFlow.collectAsStateWithLifecycle(null)
             val effectiveVersion =
@@ -493,6 +501,7 @@ fun SelectedAppInfoScreen(
                     effectiveVersion
                 ),
                 activeSearchJob = vm.activePluginAction,
+                applyingSource = vm.applyingSource,
                 hasRoot = vm.hasRoot,
                 downloadedApps = downloadedApps,
                 includeAutoOption = !vm.sourceSelectionRequired,
@@ -503,9 +512,12 @@ fun SelectedAppInfoScreen(
                 onSelectDownloaded = vm::selectDownloadedApp,
                 onSelectLocal = vm::requestLocalSelection,
                 onBrowserApk = vm::handleStorageFile,
+                onBrowserStart = vm::cancelSourcePick,
                 onSelect = {
-                    vm.selectedApp = it
-                    vm.dismissSourceSelector()
+                    if (!vm.applyingSource) {
+                        vm.selectedApp = it
+                        vm.dismissSourceSelector()
+                    }
                 }
             )
         }
@@ -557,6 +569,7 @@ fun SelectedAppInfoScreen(
                         useCardStyle = useCardStylePageItems,
                         enabled = !bundlesLoading,
                         onClick = {
+                            vm.markProfileAutoLaunchConsumed()
                             composableScope.launch {
                                 val scoped = vm.awaitPatchConfiguration()
                                 onPatchSelectorClick(
@@ -667,7 +680,7 @@ fun SelectedAppInfoScreen(
                             )
 
                             is SelectedApp.Local ->
-                                if (app.temporary)
+                                if (!vm.isDownloadedSource(app))
                                     stringResource(R.string.apk_source_local)
                                 else
                                     stringResource(R.string.apk_source_downloaded)
@@ -779,7 +792,7 @@ fun SelectedAppInfoScreen(
             confirmTextRes = if (batchQueueMode) R.string.save else R.string.continue_,
             onConfirm = {
                 showPatchSummaryDialog = false
-                onPatchClick()
+                if (!vm.applyingSource) onPatchClick()
             }
         )
     }
@@ -1379,6 +1392,8 @@ internal fun AppSourceSelectorDialog(
     onSelectDownloaded: (DownloadedApp) -> Unit,
     onSelectLocal: (() -> Unit)?,
     onBrowserApk: (java.io.File) -> Unit,
+    applyingSource: Boolean = false,
+    onBrowserStart: () -> Boolean = { true },
     onSelect: (SelectedApp) -> Unit,
 ) {
     val pm = org.koin.compose.koinInject<app.universal.patch.manager.util.PM>()
@@ -1389,6 +1404,7 @@ internal fun AppSourceSelectorDialog(
         lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
             val file = app.universal.patch.manager.util.awaitBrowserApk(pm, searchApp.packageName,
                 requiredVersion ?: searchApp.version, setOfNotNull(searchApp.versionCode), since)
+            if (browserSince != since) return@repeatOnLifecycle
             browserSince = null
             onBrowserApk(file)
         }
@@ -1396,16 +1412,20 @@ internal fun AppSourceSelectorDialog(
     val browserContext = LocalContext.current
     val browserPrefs: app.universal.patch.manager.domain.manager.PreferencesManager = org.koin.compose.koinInject()
     val browserSearchHost by browserPrefs.searchEngineHost.getAsState()
-    val canSelect = activeSearchJob == null
+    fun choose(action: () -> Unit) {
+        browserSince = null
+        action()
+    }
+    val canSelect = !applyingSource && activeSearchJob == null
     val hasDownloadedApps = downloadedApps.isNotEmpty()
     val hasPlugins = plugins.isNotEmpty()
     val hasAutoChoice = hasDownloadedApps || hasPlugins
     var showDownloadedApps by remember { mutableStateOf(false) }
 
     AlertDialogExtended(
-        onDismissRequest = onDismissRequest,
+        onDismissRequest = { choose(onDismissRequest) },
         confirmButton = {
-            TextButton(onClick = onDismissRequest) {
+            TextButton(enabled = !applyingSource, onClick = { choose(onDismissRequest) }) {
                 Text(stringResource(R.string.cancel))
             }
         },
@@ -1430,7 +1450,7 @@ internal fun AppSourceSelectorDialog(
                         ) { downloadedApp ->
                             ListItem(
                                 enabled = canSelect,
-                                onClick = { onSelectDownloaded(downloadedApp) },
+                                onClick = { choose { onSelectDownloaded(downloadedApp) } },
                                 headlineContent = { Text(downloadedApp.version, Modifier.padding(start = 16.dp)) },
                                 supportingContent = { Text(downloadedApp.packageName, Modifier.padding(start = 16.dp)) },
                                 colors = transparentListItemColors
@@ -1444,7 +1464,7 @@ internal fun AppSourceSelectorDialog(
                         ListItem(
                             modifier = Modifier.enabled(hasAutoChoice || LocalExpressiveDesign.current),
                             enabled = canSelect && hasAutoChoice,
-                            onClick = { onSelect(searchApp) },
+                            onClick = { choose { onSelect(searchApp) } },
                             headlineContent = { Text(stringResource(R.string.app_source_dialog_option_auto)) },
                             supportingContent = {
                                 Text(
@@ -1482,7 +1502,7 @@ internal fun AppSourceSelectorDialog(
                         ListItem(
                             modifier = Modifier.enabled(usable || LocalExpressiveDesign.current),
                             enabled = canSelect && usable,
-                            onClick = { onSelect(app) },
+                            onClick = { choose { onSelect(app) } },
                             headlineContent = { Text(stringResource(R.string.installed)) },
                             supportingContent = { Text(text) },
                             colors = transparentListItemColors
@@ -1494,7 +1514,7 @@ internal fun AppSourceSelectorDialog(
                     item(key = "storage") {
                         ListItem(
                             enabled = canSelect,
-                            onClick = { selectLocal() },
+                            onClick = { choose(selectLocal) },
                             headlineContent = { Text(stringResource(R.string.app_source_dialog_option_storage)) },
                             supportingContent = {
                                 Text(stringResource(R.string.app_source_dialog_option_storage_description))
@@ -1518,8 +1538,10 @@ internal fun AppSourceSelectorDialog(
                             val host = browserSearchHost.trim().removePrefix("https://")
                                 .removePrefix("http://").substringBefore('/').substringBefore('?')
                                 .substringBefore('#').trim().ifBlank { "google.com" }
-                            browserSince = System.currentTimeMillis()
-                            browserContext.openUrl("https://$host/search?q=" + android.net.Uri.encode(query))
+                            if (onBrowserStart()) {
+                                browserSince = System.currentTimeMillis()
+                                browserContext.openUrl("https://$host/search?q=" + android.net.Uri.encode(query))
+                            }
                         },
                         headlineContent = { Text(stringResource(R.string.source_search_browser)) },
                         supportingContent = { Text(stringResource(R.string.source_search_browser_description)) },
@@ -1531,7 +1553,7 @@ internal fun AppSourceSelectorDialog(
                     ListItem(
                         enabled = canSelect,
                         onClick = {
-                            onSelectApkDownloadHelper(helper)
+                            choose { onSelectApkDownloadHelper(helper) }
                         },
                         headlineContent = { Text(helper.label) },
                         supportingContent = { Text(stringResource(R.string.downloader_plugin_type_helper)) },
@@ -1544,7 +1566,7 @@ internal fun AppSourceSelectorDialog(
                 items(plugins, key = { "plugin_${it.id}" }) { plugin ->
                     ListItem(
                         enabled = canSelect,
-                        onClick = { onSelectPlugin(plugin) },
+                        onClick = { choose { onSelectPlugin(plugin) } },
                         headlineContent = { Text(plugin.shortDisplayName) },
                         trailingContent = (@Composable { LoadingIndicator() }).takeIf { activeSearchJob == plugin.id },
                         colors = transparentListItemColors

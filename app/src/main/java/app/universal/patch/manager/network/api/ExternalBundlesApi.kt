@@ -2,6 +2,8 @@ package app.universal.patch.manager.network.api
 
 import android.app.Application
 import app.universal.patch.manager.R
+import app.universal.patch.manager.domain.bundles.DiscoveryChangelogOrigin
+import app.universal.patch.manager.domain.bundles.conflictsWithRepository
 import app.universal.patch.manager.util.networkWarningMessage
 import app.universal.patch.manager.network.dto.*
 import app.universal.patch.manager.network.service.CatalogRequestPolicy
@@ -34,6 +36,14 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+
+internal fun ExternalBundleSnapshot.matchesPickerRelease(release: HistoricalRelease, publisher: String): Boolean {
+    if (sourceUrl.isBlank() || version.isBlank() || version.equals("latest", true) ||
+        (!release.version.isNullOrBlank() && version != release.version) || isPrerelease != release.isPrerelease
+    ) return false
+    val path = Url(publisher).encodedPath.trim('/')
+    return !conflictsWithRepository(path.substringBeforeLast('/'), path.substringAfterLast('/'), publisher)
+}
 
 internal interface CatalogEnvironment {
     val cacheDir: File
@@ -122,13 +132,14 @@ private fun comparison(value: String, operator: String = "_eq", wildcard: Boolea
 
 private fun comparison(value: Boolean) = buildJsonObject { put("_eq", value) }
 
+private fun JsonObject.acceptsSource(url: String?) =
+    JsonPrimitive(url?.canonicalSourceOrigin()) in getValue("_in").jsonArray
+
 internal fun sourceUrlMatches(first: String, second: String): Boolean {
     val a = first.trim()
     val b = second.trim()
     if (a == b) return true
-    val variants = sourceUrlComparison(a).getValue("_in").jsonArray.map { it.jsonPrimitive.content }
-    if (b in variants) return true
-    return a in sourceUrlComparison(b).getValue("_in").jsonArray.map { it.jsonPrimitive.content }
+    return sourceUrlComparison(a).acceptsSource(b) || sourceUrlComparison(b).acceptsSource(a)
 }
 
 private fun appsIndexGenerationValid(data: JsonObject, expected: String = ""): Boolean {
@@ -147,6 +158,10 @@ private fun sourceUrlComparison(url: String): JsonObject {
         else -> null
     }
     val altSchemeBase = altSchemeClean?.removeSuffix(".git")?.removeSuffix("/")
+    // GitHub repository names are case insensitive. Other forges keep literal paths
+    // in both the request and the allowlist used to validate returned rows.
+    val github = clean.startsWith("https://github.com/", ignoreCase = true) ||
+        clean.startsWith("http://github.com/", ignoreCase = true)
     val variants = linkedSetOf<String>().apply {
         listOfNotNull(
             clean, "$clean/", base, "$base/", "$base.git", "$base.git/",
@@ -154,7 +169,8 @@ private fun sourceUrlComparison(url: String): JsonObject {
             altSchemeBase, altSchemeBase?.let { "$it/" }, altSchemeBase?.let { "$it.git" }, altSchemeBase?.let { "$it.git/" }
         ).forEach {
             add(it)
-            add(it.lowercase())
+            add(it.canonicalSourceOrigin())
+            if (github) add(it.lowercase())
         }
     }.filter(String::isNotBlank)
     return buildJsonObject {
@@ -510,8 +526,11 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
     // Update previously saved scopes too, even when the picker already evicted them.
     private fun saveLatestLookup(urls: JsonObject, sourceUrl: String, prerelease: Boolean?, data: BundlesQueryData) {
         var changed = false
-        for (variant in urls.getValue("_in").jsonArray) {
-            val url = variant.jsonPrimitive.content
+        val aliases = urls.getValue("_in").jsonArray.mapTo(linkedSetOf()) { it.jsonPrimitive.content }
+        // A reply or a previously saved scope can use a different spelling of the host.
+        latestScopes.keys.filterTo(aliases) { it.canonicalSourceOrigin() in aliases }
+        data.bundle.mapNotNullTo(aliases) { it.source?.url }
+        for (url in aliases) {
             if (latestScopes[url]?.catalogGeneration == data.catalogGeneration) continue
             if (prerelease == null) {
                 if (url in latestScopes || url == sourceUrl || data.bundle.any { it.source?.url == url }) {
@@ -535,10 +554,11 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
 
     private suspend fun lookupBundles(
         where: JsonObject, limit: Int, forceRefresh: Boolean, host: String = ExternalBundlesEndpoints.REGISTRY_HOST,
+        cacheSource: (List<BundleNode>) -> Boolean = { true },
         onRefresh: (BundlesQueryData) -> Unit = {},
         accepts: (List<BundleNode>) -> Boolean
     ): APIResponse<BundlesQueryData> {
-        suspend fun lookup() = queryBundles(where, limit, host = host, forceRefresh = forceRefresh) { rows ->
+        suspend fun lookup() = queryBundles(where, limit, host = host, forceRefresh = forceRefresh, cacheSource = cacheSource) { rows ->
             accepts(rows) && (!host.equals(ExternalBundlesEndpoints.REGISTRY_HOST, true) ||
                 rows.all { !it.version.isNullOrBlank() && it.hasArtifactUrl() })
         }
@@ -549,7 +569,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
         return withContext(Dispatchers.IO) {
             discoveryMutex.withLock {
                 lookup().also { result ->
-                    result.getOrNull()?.let {
+                    result.getOrNull()?.takeIf { cacheSource(it.bundle) }?.let {
                         invalidateOtherGenerations(it.catalogGeneration)
                         onRefresh(it)
                     }
@@ -755,13 +775,16 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
     suspend fun getBundleById(
         bundleId: Int,
         apiHost: String = ExternalBundlesEndpoints.REGISTRY_HOST,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        cacheRelease: (ExternalBundleSnapshot) -> Boolean = { true }
     ): APIResponse<ExternalBundleSnapshot?> {
         // Numeric identities from older catalogs must never be looked up in the new registry.
         val host = apiHost.takeIf(ExternalBundlesEndpoints::isExternalBundlesHost)
             ?: ExternalBundlesEndpoints.REGISTRY_HOST
         return lookupBundles(buildJsonObject { put("id", buildJsonObject { put("_eq", bundleId) }) },
-            1, forceRefresh, host) { rows ->
+            1, forceRefresh, host, cacheSource = { rows ->
+                rows.isEmpty() || rows.singleOrNull()?.toSnapshot(host)?.let(cacheRelease) == true
+            }) { rows ->
             rows.isEmpty() || rows.singleOrNull()?.id == bundleId
         }.transform { it.bundle.singleOrNull()?.toSnapshot(host) }
     }
@@ -775,7 +798,8 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
         getBundleForSource(sourceUrl, prerelease, forceRefresh = forceRefresh)
 
     suspend fun getBundleForSource(
-        sourceUrl: String, prerelease: Boolean?, version: String = "latest", forceRefresh: Boolean = false
+        sourceUrl: String, prerelease: Boolean?, version: String = "latest", forceRefresh: Boolean = false,
+        cacheRelease: (ExternalBundleSnapshot) -> Boolean = { true }
     ): APIResponse<ExternalBundleSnapshot?> {
         val urls = sourceUrlComparison(sourceUrl)
         val latest = version.equals("latest", true)
@@ -783,12 +807,14 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
             put("source", buildJsonObject { put("url", urls) })
             if (latest) put("is_latest", comparison(true)) else put("version", comparison(version))
             prerelease?.let { put("is_prerelease", comparison(it)) }
-        }, 3, forceRefresh = forceRefresh, onRefresh = { data ->
+        }, 3, forceRefresh = forceRefresh, cacheSource = { rows ->
+            rows.isEmpty() || rows.selectRelease()?.toSnapshot()?.let(cacheRelease) == true
+        }, onRefresh = { data ->
             if (latest) saveLatestLookup(urls, sourceUrl, prerelease, data)
         }) { rows ->
             // An empty channel is authoritative. A foreign or ambiguous result is not.
             rows.isEmpty() || (rows.all { row ->
-                JsonPrimitive(row.source?.url) in urls.getValue("_in").jsonArray &&
+                urls.acceptsSource(row.source?.url) &&
                     (prerelease == null || row.isPrerelease == prerelease) && (latest || row.version == version)
             } && rows.distinctBy { it.id }.size == rows.size && rows.selectRelease() != null)
         }.transform { it.bundle.selectRelease()?.toSnapshot() }
@@ -835,6 +861,18 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                 else buildJsonObject { put("url", aliases) })
             prerelease?.let { put("is_prerelease", comparison(it)) }
         }
+        // A matching URL does not authorize contradictory names on either the index
+        // or the cached detail reply. Missing names can still use the requested URL.
+        val publisher = DiscoveryChangelogOrigin(owner, repo, prerelease,
+            if (sourceUrl?.startsWith("https://github.com/", true) == true ||
+                sourceUrl?.startsWith("http://github.com/", true) == true) "github.com" else null)
+        fun BundleNode.matchesPublisher(): Boolean {
+            if (discoverySource) return true
+            val names = source?.sourceMetadata ?: return true
+            return publisher.matches(publisher.copy(
+                owner = names.ownerName.orEmpty().trim(), repo = names.repoName.orEmpty().trim()
+            ))
+        }
         // Restart once if the notes belong to a different generation. Never mix releases.
         suspend fun history(force: Boolean): List<ExternalBundleSnapshot>? {
             // Installed changelogs need only the requested newest rows. A partial
@@ -847,7 +885,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                     val source = row.source ?: return@all false
                     val metadata = source.sourceMetadata
                     when {
-                        aliases != null -> JsonPrimitive(source.url) in aliases.getValue("_in").jsonArray
+                        aliases != null -> aliases.acceptsSource(source.url) && row.matchesPublisher()
                         metadata != null -> metadata.ownerName == owner && metadata.repoName == repo
                         else -> source.url == "https://github.com/$owner/$repo"
                     }
@@ -867,7 +905,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                     replies.size == rows.size && replies.all { reply ->
                         val original = selected[reply.id] ?: return@all false
                         seen.add(reply.id) && reply.catalogId == original.catalogId &&
-                            reply.matchesSnapshotIdentity(original.toSnapshot()) == true
+                            reply.matchesPublisher() && reply.matchesSnapshotIdentity(original.toSnapshot(), aliases) == true
                     }
                 }.getOrThrow()
                 if (details.catalogGeneration != index.catalogGeneration) return null
@@ -1044,8 +1082,9 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                 releaseNotes = text("release_notes") ?: release.releaseNotes)
         }
 
-    suspend fun getHistoricalBundles(release: HistoricalRelease, generation: String):
-        APIResponse<List<ExternalBundleSnapshot>> = catalogResult {
+    suspend fun getHistoricalBundles(
+        release: HistoricalRelease, generation: String, pickerSourceUrl: String? = null,
+    ): APIResponse<List<ExternalBundleSnapshot>> = catalogResult {
         val result = mutableListOf<ExternalBundleSnapshot>()
         for (ids in release.bundleIds.distinct().chunked(70)) {
             val data = queryHistoricalBundles(buildJsonObject {
@@ -1054,7 +1093,8 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                 val seen = mutableSetOf<String>()
                 page.bundles.all { row ->
                     val id = row.catalogId
-                    !id.isNullOrBlank() && id in ids && seen.add(id)
+                    !id.isNullOrBlank() && id in ids && seen.add(id) &&
+                        (pickerSourceUrl == null || row.toSnapshot().matchesPickerRelease(release, pickerSourceUrl))
                 }
             }.getOrThrow()
             requireHistoryGeneration(data.generation, generation)
@@ -1239,6 +1279,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
         cacheResponse: Boolean = true,
         newestFirst: Boolean = false,
         browse: BrowseRead? = null,
+        cacheSource: (List<BundleNode>) -> Boolean = { true },
         accepts: (List<BundleNode>) -> Boolean = { true }
     ): APIResponse<BundlesQueryData> {
         val registry = host.equals(ExternalBundlesEndpoints.REGISTRY_HOST, true)
@@ -1270,12 +1311,13 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
         }
         if (source == null) return graphql<BundlesQueryData>(query,
             variables, host, forceRefresh, browse = browse, cacheIdentity = historyGeneration?.let { "history:$it" }.orEmpty(),
-            cacheResponse = cacheResponse,
+            cacheResponse = cacheResponse, cacheable = { cacheSource(it.bundle) },
             // A different generation triggers a restart, not an identity error or a cache write.
             cacheMatches = { historyGeneration == null || it.catalogGeneration == historyGeneration }
         ) { accepts(it.bundle) }
         return graphql<SourceBundlesQueryData>(SOURCE_BUNDLES_QUERY, variables, host, forceRefresh,
-            browse = browse, cacheResponse = cacheResponse) { data ->
+            browse = browse, cacheResponse = cacheResponse,
+            cacheable = { data -> cacheSource(data.source.flatMap { it.bundles }) }) { data ->
             // Alias parents with no qualifying release do not make a unique lookup ambiguous.
             // Exact paged reads still require the same single parent after the first page.
             data.source.size < sourceLimit && (offset == 0 || data.source.size == 1) &&
@@ -1343,6 +1385,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
         cacheResponse: Boolean = true,
         crossinline responseValid: (T) -> Boolean = { true },
         crossinline cacheMatches: (T) -> Boolean = { true },
+        crossinline cacheable: (T) -> Boolean = { true },
         crossinline accepts: (T) -> Boolean = { true }
     ): APIResponse<T> = withContext(Dispatchers.IO) {
         requestMutex.withLock {
@@ -1369,7 +1412,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                         client.json.decodeFromString<GraphqlResponse<T>>(raw).takeIf { it.errors.isNullOrEmpty() }?.data
                     }.getOrNull()
                     if (cached != null && validGeneration(host, cached) && responseValid(cached) &&
-                        cacheMatches(cached) && accepts(cached)) return@withLock APIResponse.Success(cached)
+                        cacheMatches(cached) && accepts(cached) && cacheable(cached)) return@withLock APIResponse.Success(cached)
                 }
             }
             val origin = host.lowercase()
@@ -1492,7 +1535,9 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                     // Check identity before overwriting either the raw reply or a complete snapshot.
                     if (!accepts(decoded.data)) return@withLock failure(app.getString(R.string.catalog_bundle_metadata_unavailable))
                     // Paginated indexes are cached only after every page passes the generation check.
-                    if (cacheResponse) runCatching {
+                    // A valid reply can still contradict the caller's publisher. Let the caller
+                    // report the conflict without caching it or replacing a previous good reply.
+                    if (cacheResponse && cacheable(decoded.data)) runCatching {
                         file.writeText(body)
                         cacheDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(128)
                             ?.forEach { it.delete() }
@@ -1719,10 +1764,14 @@ internal fun parseRetryAfterMillis(retry: String?, failedAt: Long): Long? {
     }.getOrNull()?.coerceIn(0L, MAX_RETRY_AFTER_SECONDS * 1000L)
 }
 
-internal fun BundleNode.matchesSnapshotIdentity(bundle: ExternalBundleSnapshot): Boolean? {
+internal fun BundleNode.matchesSnapshotIdentity(
+    bundle: ExternalBundleSnapshot, sourceAliases: JsonObject? = null
+): Boolean? {
     if (bundle.sourceUrl.isBlank() || bundle.version.isBlank()) return null
-    if (source?.url?.trim()?.trimEnd('/') != bundle.sourceUrl.trim().trimEnd('/') ||
-        version?.trim() != bundle.version.trim() || isPrerelease != bundle.isPrerelease) return false
+    // Only installed history has an alias allowlist. Check both rows against the same request.
+    val sameSource = sourceAliases?.acceptsSource(source?.url)
+        ?: (source?.url?.trim()?.trimEnd('/') == bundle.sourceUrl.trim().trimEnd('/'))
+    if (!sameSource || version?.trim() != bundle.version.trim() || isPrerelease != bundle.isPrerelease) return false
     if (!bundle.fileHash.isNullOrBlank()) {
         if (fileHash.isNullOrBlank()) return null
         if (fileHash != bundle.fileHash) return false

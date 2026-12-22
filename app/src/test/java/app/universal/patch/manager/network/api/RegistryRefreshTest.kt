@@ -2123,6 +2123,248 @@ class RegistryRefreshTest {
         assertEquals(4, requests.size)
     }
 
+    @Test fun pickerRejectsForeignHistoryPublisher() = runBlocking {
+        checkPickerHistory(url = "https://github.com/other/patches")
+    }
+
+    @Test fun pickerRejectsUnidentifiedHistoryPublisher() = runBlocking {
+        checkPickerHistory(url = "")
+    }
+
+    @Test fun pickerRejectsForeignHistoryForge() = runBlocking {
+        checkPickerHistory(url = "https://gitlab.com/example/patches")
+    }
+
+    @Test fun pickerRejectsConflictingHistoryOwner() = runBlocking {
+        checkPickerHistory(owner = "other")
+    }
+
+    @Test fun pickerRejectsConflictingHistoryRepo() = runBlocking {
+        checkPickerHistory(repo = "other")
+    }
+
+    @Test fun pickerRejectsWrongHistoryVersion() = runBlocking {
+        checkPickerHistory(version = "v2")
+    }
+
+    @Test fun pickerRejectsWrongHistoryChannel() = runBlocking {
+        checkPickerHistory(prerelease = true)
+    }
+
+    @Test fun pickerRechecksHistoryCachedByBrowse() = runBlocking {
+        checkPickerHistory(url = "https://github.com/other/patches", browseFirst = true)
+    }
+
+    @Test fun pickerRejectsForeignGitLabPort() = runBlocking {
+        checkPickerHistory(url = "https://gitlab.com:8443/Group/Patches", publisher = "https://gitlab.com/Group/Patches")
+    }
+
+    @Test fun pickerRechecksCachedGitLabPort() = runBlocking {
+        checkPickerHistory(url = "https://gitlab.com/Group/Patches", publisher = "https://gitlab.com:8443/Group/Patches",
+            browseFirst = true)
+    }
+
+    @Test fun pickerRejectsDifferentExplicitPorts() = runBlocking {
+        checkPickerHistory(url = "https://gitlab.com:8444/Group/Patches", publisher = "https://gitlab.com:8443/Group/Patches")
+    }
+
+    private suspend fun checkPickerHistory(
+        url: String = source, owner: String? = null, repo: String? = null,
+        version: String = "v1", prerelease: Boolean = false, browseFirst: Boolean = false,
+        publisher: String = source,
+    ) {
+        val release = HistoricalRelease(id = "selected", version = "v1", bundleIds = listOf("1"))
+        fun reply(publisher: String, ownerName: String?, repoName: String?, value: String, beta: Boolean): Reply {
+            val bundle = buildJsonObject {
+                row(1).forEach { (key, entry) -> put(key, entry) }
+                put("catalog_id", "1"); put("bundle_type", "rvp")
+                put("version", value); put("is_prerelease", beta)
+                put("source", buildJsonObject {
+                    put("url", publisher)
+                    put("source_metadatum", buildJsonObject {
+                        ownerName?.let { put("owner_name", it) }
+                        repoName?.let { put("repo_name", it) }
+                    })
+                })
+            }
+            return Reply("""{"data":{"catalog_generation":"g","historical_bundles":[$bundle]}}""")
+        }
+        val bad = reply(url, owner, repo, version, prerelease)
+        val alias = if (publisher == source) "https://github.com/Example/Patches.git/"
+            else publisher.replace("https://gitlab.com", "http://GitLab.COM") + ".git/"
+        val good = reply(alias, if (publisher == source) "Example" else "Group", null, "v1", false)
+        if (browseFirst) {
+            replies += bad
+            assertEquals(url, api.getHistoricalBundles(release, "g").getOrThrow().single().sourceUrl)
+        }
+        replies += bad
+        assertIs<APIResponse.Failure<*>>(api.getHistoricalBundles(release, "g", publisher))
+        val attempts = if (browseFirst) 2 else 1
+        assertEquals(attempts, requests.size)
+        // Save the rejected state before the warm retry can replace a stale disk entry.
+        val cold = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            assertTrue(temporary.root.copyRecursively(cold, overwrite = true))
+            replies += good
+            assertEquals(alias, api.getHistoricalBundles(release, "g", publisher).getOrThrow().single().sourceUrl)
+            assertEquals(attempts + 1, requests.size)
+            val reopened = ExternalBundlesApi(HttpService(json, client, guardedClient = client),
+                object : CatalogEnvironment by environment { override val cacheDir = cold })
+            replies += good
+            assertEquals(alias, reopened.getHistoricalBundles(release, "g", publisher).getOrThrow().single().sourceUrl)
+            assertEquals(attempts + 2, requests.size)
+            assertEquals(alias, newApi().getHistoricalBundles(release, "g", publisher).getOrThrow().single().sourceUrl)
+            assertEquals(attempts + 2, requests.size)
+        } finally {
+            cold.deleteRecursively()
+        }
+    }
+
+    private fun publisherRow(url: String) = JsonObject(row(1) +
+        ("source" to buildJsonObject { put("url", url) }))
+
+    private fun requestedAliases(request: JsonObject = requests.single()) = request.getValue("source").jsonObject
+        .getValue("url").jsonObject.getValue("_in").jsonArray.map { it.jsonPrimitive.content }
+
+    @Test fun latestRequestsCanonicalGitLabHost() = runBlocking {
+        val requested = "https://GITLAB.COM/group/patches"
+        val canonical = "https://gitlab.com/group/patches"
+        replies += sourcePage(listOf(publisherRow(canonical)))
+        val result = api.getLatestBundleForSource(requested, null, forceRefresh = true)
+        assertContains(requestedAliases(), canonical)
+        assertContains(requestedAliases(), requested)
+        assertEquals(canonical, result.getOrThrow()?.sourceUrl)
+        for (url in listOf(requested, canonical)) {
+            val filters = CatalogFilters(sourceUrl = url, release = "latest")
+            assertEquals(canonical, newApi().savedBundles(filters)?.single()?.sourceUrl)
+        }
+    }
+
+    @Test fun installedHistoryRequestsCanonicalGitLabHost() = runBlocking {
+        val canonical = "https://gitlab.com/Group/Patches"
+        val node = publisherRow(canonical)
+        replies += page(listOf(node))
+        replies += page(listOf(JsonObject(node + ("description" to JsonPrimitive("notes")))))
+        val result = api.getBundleHistory("Group", "Patches", false, sourceUrl = "HtTp://GitLab.Com/Group/Patches.git/")
+        val aliases = requestedAliases(requests.first().getValue("where").jsonObject)
+        assertContains(aliases, canonical)
+        assertContains(aliases, "http://gitlab.com/Group/Patches.git/")
+        assertTrue(aliases.all { it.substringAfter("://").substringAfter('/').trimEnd('/').removeSuffix(".git") == "Group/Patches" })
+        assertEquals("notes", result.getOrThrow().single().description)
+        assertEquals(2, requests.size)
+    }
+
+    @Test fun canonicalRefreshReplacesSavedGitLabHostAlias() = runBlocking {
+        val alias = "https://GITLAB.COM/group/patches"
+        val canonical = "https://gitlab.com/group/patches"
+        val filters = CatalogFilters(sourceUrl = alias, release = "latest")
+        replies += sourcePage(listOf(publisherRow(alias)), "before")
+        assertEquals(alias, api.getLatestBundleForSource(alias, null, forceRefresh = true).getOrThrow()?.sourceUrl)
+        assertEquals(alias, newApi().savedBundles(filters)?.single()?.sourceUrl)
+        replies += sourcePage(listOf(publisherRow(canonical)), "after")
+        assertEquals(canonical, api.getLatestBundleForSource(canonical, null, forceRefresh = true).getOrThrow()?.sourceUrl)
+        assertEquals(canonical, newApi().savedBundles(filters)?.single()?.sourceUrl)
+        assertEquals(2, requests.size)
+    }
+
+    @Test fun latestAcceptsMixedCaseGitLabReply() = runBlocking {
+        val reply = "HTTPS://GitLab.COM/Group/Patches.git/"
+        replies += sourcePage(listOf(publisherRow(reply)))
+        val result = api.getLatestBundleForSource("https://gitlab.com/Group/Patches", null, forceRefresh = true)
+        assertEquals(reply, result.getOrNull()?.sourceUrl)
+        val filters = CatalogFilters(sourceUrl = reply, release = "latest")
+        assertEquals(reply, newApi().savedBundles(filters)?.single()?.sourceUrl)
+        assertEquals(1, requests.size)
+    }
+
+    @Test fun installedHistoryAcceptsCanonicalDetailAfterMixedGitLabIndex() = runBlocking {
+        val index = "HTTPS://GitLab.COM/Group/Patches.git/"
+        val canonical = "https://gitlab.com/Group/Patches"
+        replies += page(listOf(publisherRow(index)))
+        replies += page(listOf(JsonObject(publisherRow(canonical) + ("description" to JsonPrimitive("notes")))))
+        val result = api.getBundleHistory("Group", "Patches", false, sourceUrl = canonical, includeReleaseNotes = true)
+        assertEquals(2, requests.size)
+        val release = result.getOrThrow().single()
+        assertEquals(index, release.sourceUrl)
+        assertEquals("notes", release.description)
+    }
+
+    @Test fun installedHistoryChecksDetailPublisherAndArtifactAfterMixedGitLabIndex() = runBlocking {
+        val canonical = "https://gitlab.com/Group/Patches"
+        val valid = publisherRow(canonical)
+        for (detail in listOf(
+            publisherRow(canonical.lowercase()), publisherRow("https://github.com/Group/Patches"),
+            publisherRow("https://user@gitlab.com/Group/Patches"),
+            JsonObject(valid + ("file_hash" to JsonPrimitive("sha256:" + "ab".repeat(32)))),
+            JsonObject(valid + ("download_url" to JsonPrimitive("https://example.org/other.rvp"))),
+            JsonObject(valid + ("version" to JsonPrimitive("v2"))),
+            JsonObject(valid + ("is_prerelease" to JsonPrimitive(true)))
+        )) {
+            replies += page(listOf(publisherRow("HTTPS://GitLab.COM/Group/Patches.git/")))
+            replies += page(listOf(detail))
+            val result = api.getBundleHistory("Group", "Patches", false, sourceUrl = canonical,
+                includeReleaseNotes = true, forceRefresh = true)
+            assertEquals(2, requests.size)
+            assertIs<APIResponse.Failure<*>>(result)
+            requests.clear()
+        }
+    }
+
+    @Test fun installedHistoryAcceptsMixedCaseGitLabReply() = runBlocking {
+        val reply = "https://GITLAB.COM/group/patches"
+        replies += page(listOf(publisherRow(reply)))
+        val result = api.getBundleHistory("group", "patches", false,
+            sourceUrl = "https://gitlab.com/group/patches", includeReleaseNotes = false)
+        assertEquals(reply, result.getOrNull()?.single()?.sourceUrl)
+        assertEquals(1, requests.size)
+    }
+
+    @Test fun gitLabSourceAliasesIgnoreOnlySchemeAndHostCase() {
+        val left = "HTTPS://GitLab.COM/Group/Patches.git/"
+        val right = "http://GITLAB.com/Group/Patches"
+        assertTrue(sourceUrlMatches(left, right))
+        assertTrue(sourceUrlMatches(right, left))
+        assertFalse(sourceUrlMatches(left, right.lowercase()))
+        assertFalse(sourceUrlMatches(left, "https://gitlab.com.example/Group/Patches"))
+    }
+
+    @Test fun gitLabLookupRejectsForeignHostsAndWrongPathCase() = runBlocking {
+        val url = "https://GITLAB.COM/Group/Patches"
+        for (other in listOf("gitlab.com/Group/patches", "gitlab.com/group/Patches", "github.com/Group/Patches",
+            "gitlab.com.example/Group/Patches", "gitlab.com@other.example/Group/Patches")) {
+            val node = publisherRow("https://$other")
+            replies += sourcePage(listOf(node))
+            assertIs<APIResponse.Failure<*>>(api.getLatestBundleForSource(url, false, forceRefresh = true))
+            replies += page(listOf(node))
+            assertIs<APIResponse.Failure<*>>(api.getBundleHistory("Group", "Patches", false,
+                sourceUrl = url, includeReleaseNotes = false, forceRefresh = true))
+            assertEquals(2, requests.size)
+            requests.clear()
+        }
+    }
+
+    @Test fun pickerKeepsGitLabPathCaseAndAcceptsCanonicalHost() = runBlocking {
+        val release = HistoricalRelease(id = "selected", version = "v1", bundleIds = listOf("1"))
+        val requested = "https://GITLAB.COM/Group/Patches"
+        val canonical = "https://gitlab.com/Group/Patches"
+        fun reply(url: String): Reply {
+            val node = JsonObject(publisherRow(url) + ("catalog_id" to JsonPrimitive("1")))
+            return Reply("""{"data":{"catalog_generation":"g","historical_bundles":[$node]}}""")
+        }
+        replies += reply(canonical.lowercase())
+        assertIs<APIResponse.Failure<*>>(api.getHistoricalBundles(release, "g", requested))
+        replies += reply(canonical)
+        assertEquals(canonical, api.getHistoricalBundles(release, "g", requested).getOrThrow().single().sourceUrl)
+        assertEquals(2, requests.size)
+    }
+
+    @Test fun githubLookupStillIncludesLowercasePathAliases() = runBlocking {
+        replies += sourcePage(listOf(row(1)))
+        val result = api.getLatestBundleForSource("HTTP://GitHub.Com/Example/Patches.git/", false)
+        assertContains(requestedAliases(), source)
+        assertEquals(source, result.getOrThrow()?.sourceUrl)
+    }
+
     @Test fun foreignHistoricalBundleIsNotCached() = runBlocking {
         rejectedHistoryRows(listOf(JsonObject(row(2) + ("catalog_id" to JsonPrimitive("b2")))))
     }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageInfo
 import android.os.Parcelable
 import android.util.Log
+import app.universal.patch.manager.data.platform.SharedApkFiles
 import app.universal.patch.manager.data.room.AppDatabase
 import app.universal.patch.manager.data.room.AppDatabase.Companion.generateUid
 import app.universal.patch.manager.data.room.apps.downloaded.DownloadedApp
@@ -14,6 +15,7 @@ import app.universal.patch.manager.network.downloader.LoadedDownloaderPlugin
 import app.universal.patch.manager.plugin.downloader.OutputDownloadScope
 import app.universal.patch.manager.util.PM
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -194,6 +196,17 @@ class DownloadedAppRepository(
     suspend fun get(packageName: String, version: String, markUsed: Boolean = false) =
         dao.get(packageName, version)?.also {
             if (markUsed) dao.markUsed(packageName, version)
+        }
+
+    // A fresh download gets a new directory even when package and version are unchanged.
+    suspend fun markUsedIfCurrent(download: DownloadedApp, approvedFile: File): Boolean =
+        withContext(Dispatchers.IO) {
+            CacheCleanupGuard.withCacheInUse {
+                val source = getApkFileForApp(download)
+                if (!SharedApkFiles.identical(source, approvedFile, coroutineContext::ensureActive)) return@withCacheInUse false
+                ensureActive()
+                dao.markUsedIfCurrent(download.packageName, download.version, download.directory) == 1
+            }
         }
 
     suspend fun getLatest(packageName: String, markUsed: Boolean = false) =

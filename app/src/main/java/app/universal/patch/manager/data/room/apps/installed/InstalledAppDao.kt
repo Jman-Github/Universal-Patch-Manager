@@ -16,6 +16,9 @@ interface InstalledAppDao {
     @Query("SELECT * FROM installed_app ORDER BY sort_order ASC, current_package_name ASC")
     fun getAll(): Flow<List<InstalledApp>>
 
+    @Query("SELECT * FROM applied_patch ORDER BY package_name, bundle, patch_name")
+    fun observeAppliedPatches(): Flow<List<AppliedPatch>>
+
     @Query("SELECT * FROM installed_app")
     suspend fun getAllSnapshot(): List<InstalledApp>
 
@@ -36,6 +39,24 @@ interface InstalledAppDao {
 
     @Query("UPDATE installed_app SET selection_payload = :payload WHERE current_package_name = :packageName")
     suspend fun updateSelectionPayload(packageName: String, payload: PatchProfilePayload)
+
+    // A repair may change only applied_patch while the archive is being read.
+    // Check the parent and write only archive metadata in the same transaction.
+    @Transaction
+    suspend fun reconcileSavedArchive(expected: InstalledApp, version: String, versionCode: Long?): Boolean {
+        if (expected.installType != InstallType.SAVED && expected.installType != InstallType.MOUNT) return false
+        val key = expected.currentPackageName
+        if (get(key)?.copy(sortOrder = expected.sortOrder) != expected) return false
+        return updateSavedArchive(key, version, versionCode) == 1
+    }
+
+    @Query(
+        """UPDATE installed_app SET version = :version, version_code = :versionCode,
+            install_type = 'SAVED',
+            custom_installer_package_name = CASE WHEN install_type = 'MOUNT' THEN NULL ELSE custom_installer_package_name END
+            WHERE current_package_name = :packageName"""
+    )
+    suspend fun updateSavedArchive(packageName: String, version: String, versionCode: Long?): Int
 
     @Query("UPDATE installed_app SET version_code = :versionCode WHERE current_package_name = :packageName AND version = :version AND version_code IS NULL")
     suspend fun rememberVersionCode(packageName: String, version: String, versionCode: Long)

@@ -5,7 +5,12 @@ import app.universal.patch.manager.data.room.apps.installed.InstalledApp
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
 import app.universal.patch.manager.data.room.options.Option.SerializedValue
 import app.universal.patch.manager.domain.bundles.JsonPatchBundle
+import app.universal.patch.manager.domain.repository.displacedRepairs
+import app.universal.patch.manager.domain.repository.repairSavedBundle
+import app.universal.patch.manager.domain.repository.resolveBatchSourceRows
+import app.universal.patch.manager.domain.repository.resolveSavedSelection
 import app.universal.patch.manager.domain.repository.restoreVisibleOptions
+import app.universal.patch.manager.domain.repository.toConfiguration
 import app.universal.patch.manager.domain.repository.toPayload
 import app.universal.patch.manager.patcher.patch.BundleMetadata
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo
@@ -15,6 +20,8 @@ import app.universal.patch.manager.patcher.patch.applyAvailability
 import app.universal.patch.manager.ui.model.DownloadPatchScope
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.ui.model.forPreflight
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
@@ -24,6 +31,104 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class BatchPlanResolverTest {
+    @Test
+    fun pickerChangesDoNotApproveProfileInputAndSurviveMissingApk() {
+        val pkg = "test.app"
+        val input = SelectedApp.Local(pkg, "1", File("profile.apk"), false, versionCode = 17L)
+        val defaults = mapOf(7 to setOf("Default"))
+        val chosen = mapOf(7 to setOf("Chosen"))
+        val options = mapOf(7 to mapOf("Chosen" to mapOf("choice" to "custom")))
+        val initial = BatchPatchItem(pkg, pkg, "1", 17L, input, defaults, emptyMap(),
+            bundles = listOf(BatchBundleRef(7, "Bundle", null, setOf("Default", "Chosen"))),
+            state = BatchItemState.READY)
+        val edited = initial.withPickerConfiguration(chosen, options)
+        val reset = edited.withPickerConfiguration(defaults, emptyMap(), followsDefaults = true)
+        val replacementDefaults = mapOf(7 to setOf("Replacement"))
+        for (item in listOf(edited, reset)) {
+            assertEquals(input, item.input)
+            assertFalse(item.hasExplicitInput)
+            val request = requireNotNull(item.heldBatchConfiguration())
+            val waiting = initial.copy(input = null, state = BatchItemState.NEEDS_APK)
+                .retainBatchRequest(request, item.useMount)
+            assertFalse(waiting.hasExplicitInput)
+            assertEquals(request, waiting.heldBatchConfiguration())
+            assertEquals(if (item === reset) replacementDefaults else chosen,
+                waiting.heldBatchConfiguration().selectionForInput { replacementDefaults })
+            assertEquals(if (item === reset) emptyMap() else options, waiting.requestOptions)
+        }
+        assertTrue(initial.copy(hasExplicitInput = true).withPickerConfiguration(chosen, options).hasExplicitInput)
+    }
+
+    @Test
+    fun plannedUnresolvedDefaultsFollowReplacementApk() {
+        val pkg = "test.app"
+        val rows = listOf("Phone" to "MOBILE", "TV" to "TV").map { (name, factor) ->
+            mapOf("name" to name, "compatiblePackages" to listOf(mapOf("packageName" to pkg, "formFactor" to factor)))
+        }
+        val bundle = PatchBundleInfo.Global("Bundle", null, 1, PatchBundleType.MORPHE, true,
+            BundleMetadata(PatchBundleType.MORPHE, rows).patches)
+        fun attach(item: BatchPatchItem, factor: String?, saved: BatchConfiguration? = null): BatchPatchItem {
+            val requested = item.heldBatchConfiguration()
+            val chosen = requested ?: saved
+            val scoped = bundle.forPackage(pkg, "1", apkFormFactor = factor)
+            val patches = scoped.forPreflight(false, null).patchSequence(false).associateBy { it.name }
+            val refs = listOf(BatchBundleRef(1, "Bundle", null, patches.keys))
+            val selection = chosen.selectionForInput(mapOf(1 to scoped)) {
+                mapOf(1 to patches.filterValues { it.defaultSelected(PatchInstallerType.STANDARD) }.keys)
+            }
+            val plan = resolveBatchApkConfiguration(pkg, mapOf(1 to scoped), refs, selection,
+                chosen?.options.orEmpty(), null, chosen?.preserveOnAttach == true)
+            return item.copy(selection = plan.selection, bundles = refs, apkRequiredPatchKeys = plan.apkRequiredKeys,
+                preserveOnAttach = plan.preserveOnAttach(requested, chosen), hasExplicitInput = true,
+                state = plan.stateForInput(true, false))
+        }
+        val initial = BatchPatchItem(pkg, pkg, "1", null, SelectedApp.Search(pkg, "1"), emptyMap(), emptyMap(),
+            bundles = emptyList(), state = BatchItemState.NEEDS_APK)
+        val waiting = attach(initial, null)
+        assertEquals(BatchItemState.NEEDS_APK, waiting.state)
+        assertEquals(mapOf(1 to setOf("Phone", "TV")), waiting.selection)
+        val tv = mapOf(1 to setOf("TV"))
+        val saved = attach(initial, null, BatchConfiguration(tv))
+        val edited = waiting.withPickerConfiguration(tv, emptyMap())
+        for (held in listOf(saved, edited)) {
+            val wrong = attach(held, "MOBILE")
+            assertEquals(BatchItemState.NEEDS_APK, wrong.state)
+            assertEquals(tv, wrong.selection)
+            assertEquals(BatchItemState.READY, attach(wrong, "TV").state)
+        }
+        val phone = attach(waiting, "MOBILE")
+        assertEquals(BatchItemState.READY, phone.state)
+        assertEquals(mapOf(1 to setOf("Phone")), phone.selection)
+        assertNull(waiting.heldBatchConfiguration())
+    }
+
+    @Test
+    fun plannedAttachmentIdentitySurvivesWithoutPinningPatches() {
+        val failed = restoredFailure(10 to "original")
+        val row = BatchResultItemSnapshot(
+            packageName = "pkg", appName = "App", version = "1", versionCode = null,
+            selectionPayload = failed.selectionPayload, state = BatchItemState.FAILED.name,
+            message = null, patchedFilePath = null, installOutcome = null, installMessage = null,
+            installedPackageName = null, hasExplicitInput = true,
+        )
+        fun reopen(item: BatchResultItemSnapshot): BatchPatchItem {
+            val snapshot = BatchResultSnapshot(1L, "SAVE_ONLY", false, listOf(item))
+            val decoded = Json.decodeFromString<BatchResultSnapshot>(Json.encodeToString(snapshot))
+            return restoreBatchRunState(decoded, false) { error("missing output") }.items.single()
+        }
+        val attached = reopen(row)
+        assertTrue(attached.hasExplicitInput)
+        assertNull(attached.input) // A result never owns the original file.
+        assertEquals(mapOf(10 to setOf("Ads")), attached.selection)
+        assertNull(attached.heldBatchConfiguration())
+        val defaults = mapOf(10 to setOf("Core", "Extra"))
+        assertEquals(defaults, attached.heldBatchConfiguration().selectionForInput { defaults })
+        val edited = reopen(row.copy(preserveOnAttach = true))
+        assertTrue(edited.hasExplicitInput)
+        assertEquals(edited.selection, edited.heldBatchConfiguration().selectionForInput { defaults })
+        assertFalse(reopen(row.copy(hasExplicitInput = false)).hasExplicitInput)
+    }
+
     @Test
     fun `editor publishes the matching engine in the same row update`() {
         val refs = listOf(false, true, true).mapIndexed { uid, v22 ->
@@ -1047,6 +1152,21 @@ class BatchPlanResolverTest {
         )
     }
 
+    private fun defaultProfileMatches(version: String?, code: Long?, sourceCode: Long? = 17L) =
+        automaticBatchSourceMatchesTarget(
+            selectedRecord = record("com.example.app", InstallType.DEFAULT, 100L),
+            targetVersion = version,
+            targetVersionCode = code,
+            sourceVersion = "1.0",
+            sourceVersionCode = sourceCode
+        )
+
+    @Test fun defaultProfileRejectsChangedVersion() = assertFalse(defaultProfileMatches("2.0", 17L))
+    @Test fun defaultProfileRejectsChangedCode() = assertFalse(defaultProfileMatches("1.0", 18L))
+    @Test fun defaultProfileRejectsMissingSourceCode() = assertFalse(defaultProfileMatches("1.0", 17L, null))
+    @Test fun defaultProfileAllowsUnknownTargetCode() = assertTrue(defaultProfileMatches("1.0", null))
+    @Test fun defaultProfileAllowsUnspecifiedTarget() = assertTrue(defaultProfileMatches(null, null))
+
     @Test
     fun `stale installed record uses the currently installed version`() {
         val staleRecord = record(
@@ -1118,6 +1238,176 @@ class BatchPlanResolverTest {
                 hasSelection = true
             )
         )
+    }
+
+    @Test
+    fun missingMarkerSourceBlocksDefaults() = withRetryBundles(9 to "b") { sources ->
+        val (saved, applied) = requireNotNull(PatchProfilePayload(emptyList()).repairSavedBundle(
+            mapOf(7 to setOf("Extra")), 7, sources.single(), sources, emptyMap(), null, allowIncompatible = true
+        ))
+        val (live, rows) = saved.resolveBatchSourceRows(applied, emptyList(), emptyMap())
+        val chosen = requireNotNull(saved.installedBatchConfiguration(
+            live, rows, emptyMap(), "pkg", emptyMap(), emptyMap()
+        ))
+        assertEquals(mapOf(9 to setOf("Extra")), chosen.missingSources)
+        assertTrue(chosen.selection.isEmpty())
+    }
+
+    @Test
+    fun reopenedDisplacedLegacyRepairPlan() = withRetryBundles(9 to "old") { old ->
+        val stored = mapOf(7 to setOf("Extra"), 9 to setOf("Regular"))
+        val saved = requireNotNull(null.repairSavedBundle(stored, 7, old.single(), old, emptyMap(), null, allowIncompatible = true)).first
+        val reopened = Json.decodeFromString<PatchProfilePayload>(Json.encodeToString(saved))
+        withRetryBundles(9 to "unrelated", 19 to "target") { sources ->
+            val (payload, selection) = reopened.resolveSavedSelection(emptyMap(), sources, emptyMap())
+            val action = payload.bundles.displacedRepairs().single()
+            val type = PatchBundleType.MORPHE
+            val metadata = BundleMetadata(type, listOf("Regular", "Extra").map { name ->
+                mapOf("name" to name, "options" to listOf(mapOf("key" to "color", "type" to "kotlin.String")))
+            })
+            val info = PatchBundleInfo.Global("Target", null, 19, type, true, metadata.patches)
+            val (fixed, applied) = requireNotNull(payload.repairSavedBundle(
+                selection, 9, sources.last(), sources, mapOf(19 to info), action, "pkg"
+            ))
+            val loaded = Json.decodeFromString<PatchProfilePayload>(Json.encodeToString(fixed))
+            val (live, rows) = loaded.resolveBatchSourceRows(applied, sources, emptyMap())
+            val scoped = mapOf(19 to info.forPackage("pkg", "1"))
+            val keys = setOf("Regular", "Extra")
+            val chosen = requireNotNull(loaded.installedBatchConfiguration(
+                live, rows, sources.associateBy { it.uid }, "pkg", scoped, mapOf(19 to keys)
+            ))
+            val colors = mapOf("Regular" to mapOf("color" to "blue"), "Extra" to mapOf("color" to "green"))
+            val room = PatchProfilePayload(listOf(PatchProfilePayload.Bundle(19, emptyList(), colors.mapValues {
+                mapOf("color" to SerializedValue.fromValue(it.value.getValue("color")))
+            }))).toConfiguration(scoped, emptyMap())
+            val plan = resolveBatchApkConfiguration(
+                "pkg", scoped, listOf(BatchBundleRef(19, "Target", null, keys, type)),
+                chosen.selectionForInput(scoped) { error("Unexpected defaults") }, chosen.options ?: room.options,
+                chosen.pendingOptions ?: room.pendingOptions, chosen.preserveOnAttach, chosen.missingSources,
+            )
+            assertEquals(mapOf(19 to keys), plan.selection)
+            assertEquals(mapOf(19 to colors), plan.options)
+            assertEquals(BatchItemState.READY, plan.stateForInput(true, false))
+        }
+    }
+
+    @Test
+    fun legacyRepairPlan() = checkMarkerPlan(legacy = true)
+
+    @Test
+    fun reopenedLegacyRepairPlan() = checkMarkerPlan(legacy = true, reopen = true)
+
+    @Test
+    fun reopenedGenuinePayloadKeepsItsOwnSelectionAndOptions() = checkMarkerPlan(genuine = true, reopen = true)
+
+    @Test
+    fun markerRepairPlan() = checkMarkerPlan()
+
+    @Test
+    fun reopenedMarkerRepairPlan() = checkMarkerPlan(reopen = true)
+
+    @Test
+    fun aliasRepairPlan() = checkMarkerPlan(regularId = "regular-id")
+
+    @Test
+    fun markerRepairOptions() = checkMarkerPlan(onlyExtra = true)
+
+    @Test
+    fun genuinePayloadKeepsItsOwnSelectionAndOptions() = checkMarkerPlan(genuine = true)
+
+    @Test
+    fun mixedMarkerRepairPlan() = checkMarkerPlan(removedPatches = true)
+
+    @Test
+    fun reopenedMixedMarkerRepairPlan() = checkMarkerPlan(removedPatches = true, reopen = true)
+
+    private fun checkMarkerPlan(
+        reopen: Boolean = false, regularId: String = "Regular", onlyExtra: Boolean = false, genuine: Boolean = false,
+        removedPatches: Boolean = false, legacy: Boolean = false,
+    ) = withRetryBundles(9 to "b") { sources ->
+        val stored = when {
+            removedPatches -> mapOf(7 to setOf("GoneA", "Extra"), 9 to setOf("GoneB", "Regular"))
+            onlyExtra -> mapOf(7 to setOf("Extra"))
+            else -> mapOf(7 to setOf("Extra"), 9 to setOf("Regular"))
+        }
+        fun color(value: String) = mapOf("color" to SerializedValue.fromValue(value))
+        val original = if (legacy) null else PatchProfilePayload(when {
+            removedPatches -> listOf(
+                PatchProfilePayload.Bundle(7, listOf("GoneA"), emptyMap()),
+                PatchProfilePayload.Bundle(9, listOf("GoneB"), emptyMap()),
+            )
+            genuine -> listOf(PatchProfilePayload.Bundle(9, listOf("Recorded"), mapOf("Recorded" to color("saved"))))
+            else -> emptyList()
+        })
+        val (saved, applied) = requireNotNull(original.repairSavedBundle(stored, 7, sources.single(), sources, emptyMap(), null, allowIncompatible = true))
+        assertEquals(listOf("Extra"), saved.bundles.single { it.repatchOnly }.patches)
+        val loaded = if (reopen) Json.decodeFromString<PatchProfilePayload>(Json.encodeToString(saved)) else saved
+        val (live, rows) = loaded.resolveBatchSourceRows(applied, sources, emptyMap())
+        assertEquals(mapOf(9 to stored.values.flatten().toSet()), rows)
+        val type = PatchBundleType.MORPHE
+        val metadata = BundleMetadata(type, listOf("Regular", "Extra", "Recorded").map { name ->
+            mapOf("name" to name, "selectionId" to if (name == "Regular") regularId else name,
+                "options" to listOf(mapOf("key" to "color", "type" to "kotlin.String")))
+        })
+        val scope = PatchBundleInfo.Global("Bundle", null, 9, type, true, metadata.patches).forPackage("pkg", "1")
+        val scoped = mapOf(9 to scope)
+        val available = scope.patchSequence(false).mapTo(mutableSetOf()) { it.name }
+        val chosen = requireNotNull(loaded.installedBatchConfiguration(
+            live, rows, sources.associateBy { it.uid }, "pkg", scoped, mapOf(9 to available)
+        ))
+        val room = PatchProfilePayload(listOf(PatchProfilePayload.Bundle(9, emptyList(), mapOf(
+            "Regular" to color("blue"), "Extra" to color("green"), "Recorded" to color("room")
+        )))).toConfiguration(scoped, emptyMap())
+        val plan = resolveBatchApkConfiguration(
+            "pkg", scoped, listOf(BatchBundleRef(9, "Bundle", null, available, type)),
+            chosen.selectionForInput(scoped) { error("Unexpected defaults") }, chosen.options ?: room.options,
+            chosen.pendingOptions ?: room.pendingOptions, chosen.preserveOnAttach, chosen.missingSources,
+        )
+        val key = if (genuine) "Recorded" else regularId
+        val expected = when {
+            genuine -> mapOf("Recorded" to mapOf("color" to "saved"))
+            onlyExtra -> mapOf("Extra" to mapOf("color" to "green"))
+            else -> mapOf(key to mapOf("color" to "blue"), "Extra" to mapOf("color" to "green"))
+        }
+        assertEquals(mapOf(9 to if (onlyExtra) setOf("Extra") else setOf(key, "Extra")), plan.selection)
+        assertEquals(mapOf(9 to expected), plan.options)
+        assertEquals(BatchItemState.READY, plan.stateForInput(true, false))
+    }
+
+    @Test
+    fun sameVersionRepair() = checkRepairEligibility(reopen = false)
+
+    @Test
+    fun reopenedSameVersionRepair() = checkRepairEligibility(reopen = true)
+
+    private fun checkRepairEligibility(reopen: Boolean) = withRetryBundles(7 to "a", 9 to "b") { sources ->
+        val stored = mapOf(7 to setOf("Patch", "Extra"))
+        val (saved, selection) = payload("1").resolveSavedSelection(stored, sources, emptyMap())
+        val (repaired, applied) = requireNotNull(
+            saved.repairSavedBundle(selection, 7, sources.last(), sources, emptyMap(), null, allowIncompatible = true)
+        )
+        val loaded = if (reopen) Json.decodeFromString<PatchProfilePayload>(Json.encodeToString(repaired)) else repaired
+        val (live, rows) = loaded.resolveBatchSourceRows(applied, sources, emptyMap())
+        assertEquals(mapOf(9 to setOf("Patch", "Extra")), rows)
+        assertEquals(listOf("Extra"), live.bundles.single { it.repatchOnly }.patches)
+        val tracked = live.bundles.single { !it.repatchOnly }
+        assertEquals("1", tracked.version)
+        assertTrue(isAutoPatchTargetOutdated(live, rows, mapOf(9 to "2")))
+        val legacy = live.copy(bundles = live.bundles + tracked.copy(version = null))
+        assertTrue(isAutoPatchTargetOutdated(legacy, rows, mapOf(9 to "1")))
+        assertFalse(isAutoPatchTargetOutdated(live, rows, mapOf(9 to "1")))
+    }
+
+    @Test
+    fun markerWithoutAppliedSelection() = withRetryBundles(9 to "b") { sources ->
+        val (repaired, applied) = requireNotNull(
+            PatchProfilePayload(emptyList()).repairSavedBundle(
+                mapOf(7 to setOf("Extra")), 7, sources.single(), sources, emptyMap(), null, allowIncompatible = true
+            )
+        )
+        assertTrue(repaired.bundles.single().repatchOnly)
+        assertTrue(isAutoPatchTargetOutdated(repaired, applied, mapOf(9 to "1")))
+        assertFalse(isAutoPatchTargetOutdated(repaired, emptyMap(), mapOf(9 to "1")))
     }
 
     @Test

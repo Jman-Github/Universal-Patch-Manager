@@ -22,10 +22,8 @@ object SplitApkPreparer {
     private const val SKIPPED_STEP_PREFIX = "[skipped]"
     private const val MAX_FLATTEN_RETRIES = 2
     internal const val MAX_ARCHIVE_ENTRIES = 100_000
-    internal const val MAX_EXTRACTED_ENTRY_BYTES = 2L * 1024L * 1024L * 1024L
-    internal const val MAX_TOTAL_EXTRACTED_BYTES = 4L * 1024L * 1024L * 1024L
-    private const val MAX_COMPRESSION_RATIO = 1_000L
-    private const val RATIO_CHECK_MIN_SIZE = 64L * 1024L * 1024L
+    internal const val MAX_EXTRACTED_ENTRY_BYTES = SplitApkFiles.MAX_ENTRY_BYTES
+    internal const val MAX_TOTAL_EXTRACTED_BYTES = SplitApkFiles.MAX_METADATA_BYTES
 
     private class SplitArchiveEntryLimitException(maxArchiveEntries: Int) :
         IllegalArgumentException(
@@ -89,8 +87,7 @@ object SplitApkPreparer {
             if (zip.getInputStream(manifest).use { SplitManifestInspector.hasReadableManifest(it, checkCancelled) }) {
                 return null
             }
-            names.forEach { name -> validateSplitEntry(requireNotNull(zip.getEntry(name))) }
-            SplitManifestInspector.archiveOrder(zip, names, checkCancelled)
+            checkedArchiveOrder(zip, names, checkCancelled)
         }
 
         // Keep the archive suffix through selection, display and the worker's independent detection.
@@ -314,9 +311,8 @@ object SplitApkPreparer {
         val mergeOrder = runInterruptible(Dispatchers.IO) {
             val names = splitApkEntryNames(source, checkCancelled = operationContext::ensureActive)
             ZipFile(source).use { zip ->
-                names.forEach { name -> validateSplitEntry(requireNotNull(zip.getEntry(name))) }
+                checkedArchiveOrder(zip, names, operationContext::ensureActive)
             }
-            SplitManifestInspector.archiveOrder(source, names, operationContext::ensureActive)
         }
         val inspection = inspectMergeOrder(mergeOrder)
         val modules = mergeOrder.map { moduleName ->
@@ -423,7 +419,7 @@ object SplitApkPreparer {
         if (candidates.isEmpty()) return emptySet()
 
         if (layout != "apk") return selectContainerEntries(layout, candidates) { names ->
-            SplitManifestInspector.archiveOrder(zip, names, checkCancelled).isNotEmpty()
+            checkedArchiveOrder(zip, names, checkCancelled, candidates.asSequence()).isNotEmpty()
         }
 
         if (candidates.size < 2 || candidates.none { isLikelySplitApkEntryName(it.name) }) {
@@ -433,6 +429,22 @@ object SplitApkPreparer {
         // so keep verifying those containers instead of rejecting them early.
         if (!isVerifiedSplitCandidateSet(zip, candidates)) return emptySet()
         return candidates.mapTo(LinkedHashSet()) { it.name }
+    }
+
+    internal fun checkedArchiveOrder(
+        zip: ZipFile,
+        names: Set<String>,
+        checkCancelled: () -> Unit,
+        entries: Sequence<ZipEntry> = names.asSequence().map { requireNotNull(zip.getEntry(it)) }
+    ): List<String> {
+        // Reaching a nested manifest can inflate a preceding DEX. Check the whole set first.
+        var total = 0L
+        for (entry in entries) {
+            checkCancelled()
+            validateSplitEntry(entry)
+            total = checkedSplitTotal(total, entry)
+        }
+        return SplitManifestInspector.archiveOrder(zip, names, checkCancelled)
     }
 
     private fun selectContainerEntries(
@@ -1100,20 +1112,10 @@ object SplitApkPreparer {
         }
     }
 
-    internal fun requireSupportedSplitEntry(entry: java.util.zip.ZipEntry) {
-        val name = entry.name
-        require(entry.size >= 0L && entry.compressedSize >= 0L) {
-            "Split archive contains unknown entry sizes."
-        }
-        require(entry.size <= MAX_EXTRACTED_ENTRY_BYTES) {
-            "Split APK entry exceeds the supported size limit: $name"
-        }
-        if (entry.size >= RATIO_CHECK_MIN_SIZE && entry.compressedSize > 0L) {
-            require(entry.size / entry.compressedSize <= MAX_COMPRESSION_RATIO) {
-                "Split archive contains a suspiciously compressed entry: $name"
-            }
-        }
-    }
+    internal fun checkedSplitTotal(previous: Long, entry: ZipEntry): Long =
+        SplitApkFiles.checkedSplitTotal(previous, entry, MAX_TOTAL_EXTRACTED_BYTES)
+
+    internal fun requireSupportedSplitEntry(entry: ZipEntry) = SplitApkFiles.requireSupportedSplitEntry(entry)
 
     private fun validateSplitEntry(entry: java.util.zip.ZipEntry) {
         requireSafeArchiveEntryName(entry.name)

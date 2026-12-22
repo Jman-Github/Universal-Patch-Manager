@@ -84,6 +84,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel as destinationViewModel
 import app.universal.patch.manager.R
 import app.universal.patch.manager.ui.component.patcher.PatchWarningNotice
 import app.universal.patch.manager.data.platform.Filesystem
@@ -104,6 +105,7 @@ import app.universal.patch.manager.ui.component.AppIcon
 import app.universal.patch.manager.ui.component.AppLabel
 import app.universal.patch.manager.ui.component.AppScaffold
 import app.universal.patch.manager.ui.component.AppTopBar
+import app.universal.patch.manager.ui.component.ApkArchitectureDialog
 import app.universal.patch.manager.ui.component.CenteredDialogTitle
 import app.universal.patch.manager.ui.component.LazyColumnWithScrollbar
 import app.universal.patch.manager.ui.component.appVersionLabel
@@ -144,12 +146,10 @@ fun BatchPatcherHostEffects(viewModel: BatchPatcherViewModel) {
     }
 
     viewModel.rootDowngradeRequest?.let { request ->
-        ConfirmDialog(
-            onDismiss = viewModel::dismissRootDowngrade,
-            onConfirm = viewModel::confirmRootDowngrade,
-            title = stringResource(R.string.root_mount_downgrade_title),
-            description = request.appName + "\n\n" + request.reason,
-            icon = Icons.Outlined.Warning
+        RootDowngradeDialog(
+            target = request.target,
+            onDismiss = { viewModel.dismissRootDowngrade(request) },
+            onConfirm = { viewModel.confirmRootDowngrade(request) }
         )
     }
 
@@ -212,6 +212,7 @@ fun BatchPatcherScreen(
     onEditPatches: (key: String, SelectedApplicationInfo.PatchesSelector.ViewModelParams) -> Unit,
     viewModel: BatchPatcherViewModel = koinViewModel()
 ) {
+    val attachmentOwner = destinationViewModel { BatchPatcherViewModel.AttachmentOwner(viewModel) }
     val state by viewModel.state.collectAsState()
     val plugins by viewModel.plugins.collectAsState(initial = emptyList())
     val downloadedApps by viewModel.downloadedApps.collectAsState(initial = emptyList())
@@ -278,6 +279,7 @@ fun BatchPatcherScreen(
     KeepScreenOn(state?.phase in setOf(BatchPhase.RUNNING, BatchPhase.INSTALLING, BatchPhase.CANCELLING))
 
     val phase = state?.phase
+    val resultOnly = phase == BatchPhase.PREFLIGHT && viewModel.staleManualReview
     val showLoadingOverlay = state == null ||
         phase == BatchPhase.PLANNING ||
         phase == BatchPhase.CANCELLING
@@ -341,7 +343,7 @@ fun BatchPatcherScreen(
                 actions = {
                     IconButton(
                         onClick = { showReorderDialog = true },
-                        enabled = state?.phase == BatchPhase.PREFLIGHT &&
+                        enabled = phase == BatchPhase.PREFLIGHT && !resultOnly &&
                             state?.items.orEmpty().size > 1
                     ) {
                         Icon(
@@ -369,6 +371,12 @@ fun BatchPatcherScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 item {
+                    if (resultOnly) {
+                        OutlinedButton(onClick = requestBack, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.save_patched_app_dialog_leave))
+                        }
+                        return@item
+                    }
                     BatchHeader(
                         state = current,
                         allowBulkInstall = shouldUseConfiguredInstallerWithoutPrompt(
@@ -392,13 +400,14 @@ fun BatchPatcherScreen(
                             it.packageName == item.packageName
                         } > 1,
                         phase = current.phase,
+                        resultOnly = resultOnly,
                         isActiveInstall = isActiveInstall,
                         canInstall = current.canInstallBatchItem(item),
                         resultActionOrder = batchResultActionOrder,
                         hiddenResultActions = batchResultHiddenActions,
                         onToggle = { viewModel.toggleExcluded(item.key) },
                         onAttach = {
-                            viewModel.requestAttach(item.key)
+                            viewModel.requestAttach(item.key, attachmentOwner)
                         },
                         onForce = { viewModel.forceVersion(item.key) },
                         onEdit = {
@@ -440,11 +449,18 @@ fun BatchPatcherScreen(
         }
     }
 
-    if (showLoadingOverlay) {
+    val architectureWarning by viewModel.architectureCheck.warning.collectAsState()
+    val warning = architectureWarning
+    if (showLoadingOverlay || viewModel.applyingAttachment) {
         TransparentLoadingDialog()
-    }
-
-    if (showStorageDialog && useCustomFilePicker) {
+    } else if (warning != null) {
+        ApkArchitectureDialog(warning)
+    } else if (viewModel.inspectingAttachment) {
+        TransparentLoadingDialog(
+            cancelButtonText = stringResource(R.string.cancel),
+            onCancel = viewModel::dismissAttachSelector
+        )
+    } else if (showStorageDialog && useCustomFilePicker) {
         PathSelectorDialog(
             roots = storageRoots,
             onSelect = { path ->
@@ -455,9 +471,7 @@ fun BatchPatcherScreen(
             allowDirectorySelection = false,
             lastDirectoryPreference = prefs.selectedAppApkInputLastDirectory
         )
-    }
-
-    viewModel.attachTarget?.let { key ->
+    } else viewModel.attachTarget?.let { key ->
         val targetItem = state?.items?.firstOrNull { it.key == key }
         val packageName = targetItem?.packageName ?: key
         AppSourceSelectorDialog(
@@ -480,7 +494,7 @@ fun BatchPatcherScreen(
         )
     }
 
-    if (showReorderDialog) {
+    if (showReorderDialog && !resultOnly) {
         state?.takeIf { it.phase == BatchPhase.PREFLIGHT }?.let { current ->
             BatchOrderDialog(
                 items = current.items,
@@ -817,6 +831,7 @@ private fun BatchItemCard(
     item: BatchPatchItem,
     showBundleNames: Boolean,
     phase: BatchPhase,
+    resultOnly: Boolean,
     isActiveInstall: Boolean,
     canInstall: Boolean,
     resultActionOrder: List<BatchResultActionKey>,
@@ -859,7 +874,7 @@ private fun BatchItemCard(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (phase == BatchPhase.PREFLIGHT && (item.canAttachInput || item.state == BatchItemState.EXCLUDED)) {
+                if (!resultOnly && phase == BatchPhase.PREFLIGHT && (item.canAttachInput || item.state == BatchItemState.EXCLUDED)) {
                     Checkbox(
                         checked = item.state != BatchItemState.EXCLUDED,
                         onCheckedChange = { onToggle() }
@@ -996,7 +1011,7 @@ private fun BatchItemCard(
                 )
             }
 
-            if (phase == BatchPhase.PREFLIGHT && item.canAttachInput) {
+            if (!resultOnly && phase == BatchPhase.PREFLIGHT && item.canAttachInput) {
                 BatchQuickActionRow {
                     if (item.state == BatchItemState.NEEDS_APK) {
                         BatchQuickActionButton(

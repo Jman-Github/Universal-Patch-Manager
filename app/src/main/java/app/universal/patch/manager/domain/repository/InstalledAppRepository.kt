@@ -18,7 +18,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -218,6 +221,13 @@ class InstalledAppRepository(
 
     fun getAll() = dao.getAll().distinctUntilChanged()
 
+    internal fun observeAppliedSelections(): Flow<Map<String, PatchSelection>> =
+        dao.observeAppliedPatches().map { rows ->
+            rows.groupBy(AppliedPatch::packageName).mapValues { (_, patches) ->
+                patches.groupBy(AppliedPatch::bundle, AppliedPatch::patchName).mapValues { it.value.toSet() }
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
     suspend fun get(packageName: String) = dao.get(packageName)
 
     /** Commit one already validated archive entry, preserving the old APK on a failed write. */
@@ -287,6 +297,9 @@ class InstalledAppRepository(
             if (!retainBackup) backup.delete()
         }
     }
+
+    internal suspend fun reconcileSavedArchive(app: InstalledApp, version: String, versionCode: Long?) =
+        dao.reconcileSavedArchive(app, version, versionCode)
 
     suspend fun rememberVersionCode(app: InstalledApp, versionCode: Long) =
         dao.rememberVersionCode(app.currentPackageName, app.version, versionCode)

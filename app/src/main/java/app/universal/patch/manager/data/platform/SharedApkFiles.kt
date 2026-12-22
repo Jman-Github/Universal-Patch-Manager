@@ -29,7 +29,7 @@ internal object SharedApkFiles {
         return blob
     }
 
-    fun identical(a: File, b: File): Boolean {
+    fun identical(a: File, b: File, checkCancelled: () -> Unit = {}): Boolean {
         val first = resolve(a)
         val second = resolve(b)
         if (!first.isFile || !second.isFile || first.length() != second.length()) return false
@@ -39,6 +39,7 @@ internal object SharedApkFiles {
                 val x = ByteArray(65536)
                 val y = ByteArray(65536)
                 while (true) {
+                    checkCancelled()
                     val n = input.read(x)
                     if (n != other.read(y)) return@secondUse false
                     if (n < 0) return@secondUse true

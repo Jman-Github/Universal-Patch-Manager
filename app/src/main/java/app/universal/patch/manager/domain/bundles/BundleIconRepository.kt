@@ -153,11 +153,7 @@ class BundleIconRepository internal constructor(
             // A temporary fallback must not bypass the next repository lookup.
             if (icon.hasImage && icon.issue == null) {
                 if (external != null && (external.iconUrl.isNullOrBlank() || external.ownerAvatarUrl.isNullOrBlank())) {
-                    val updated = external.copy(
-                        iconUrl = icon.url?.trim()?.takeIf(String::isNotBlank) ?: external.iconUrl?.trim()?.takeIf(String::isNotBlank),
-                        ownerAvatarUrl = icon.avatar?.trim()?.takeIf(String::isNotBlank) ?: external.ownerAvatarUrl?.trim()?.takeIf(String::isNotBlank)
-                    )
-                    ExternalBundleMetadataStore.write(source.bundleDirectory, updated)
+                    ExternalBundleMetadataStore.updateIcons(source.bundleDirectory, external, icon.url, icon.avatar)
                 }
             }
             memory[key] = icon

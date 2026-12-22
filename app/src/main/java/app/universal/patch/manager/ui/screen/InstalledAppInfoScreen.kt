@@ -89,11 +89,14 @@ import app.universal.patch.manager.domain.installer.InstallerManager
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.batch.batchOriginalPackageName
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
-import app.universal.patch.manager.domain.repository.profileSignature
+import app.universal.patch.manager.domain.repository.DisplacedRepair
+import app.universal.patch.manager.domain.repository.acceptsSavedRepair
+import app.universal.patch.manager.domain.repository.repairKeys
 import app.universal.patch.manager.domain.repository.recordedSourceTitle
-import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.ui.viewmodel.MainViewModel
 import app.universal.patch.manager.ui.component.AppInfo
 import app.universal.patch.manager.ui.component.bundle.AppBundleChangelogAction
+import app.universal.patch.manager.ui.component.AppliedBundleUpdateLabel
 import app.universal.patch.manager.ui.component.AppliedPatchBundleUi
 import app.universal.patch.manager.ui.component.AppliedPatchesDialog
 import app.universal.patch.manager.ui.component.AppTopBar
@@ -125,7 +128,6 @@ import app.universal.patch.manager.util.ExportNameFormatter
 import app.universal.patch.manager.util.FilenameUtils
 import app.universal.patch.manager.util.PatchBundleExportData
 import app.universal.patch.manager.util.PatchedAppExportData
-import app.universal.patch.manager.util.PatchSelection
 import app.universal.patch.manager.util.isAllowedApkFile
 import app.universal.patch.manager.util.longPressOnly
 import app.universal.patch.manager.util.savedAppBasePackage
@@ -146,13 +148,11 @@ import app.universal.patch.manager.ui.component.CenteredDialogTitle
 
 @Composable
 internal fun RootRestoreDowngradeDialog(viewModel: InstalledAppInfoViewModel) {
-    if (!viewModel.rootRestoreNeedsDowngradeConfirmation) return
-    ConfirmDialog(
-        title = stringResource(R.string.root_mount_downgrade_title),
-        description = stringResource(R.string.root_mount_downgrade_confirmation),
-        icon = Icons.Outlined.SettingsBackupRestore,
-        onDismiss = viewModel::dismissRootRestoreDowngrade,
-        onConfirm = viewModel::confirmRootRestoreDowngrade
+    val target = viewModel.rootRestorePrompt ?: return
+    RootDowngradeDialog(
+        target = target,
+        onDismiss = { viewModel.dismissRootRestoreDowngrade(target) },
+        onConfirm = { viewModel.confirmRootRestoreDowngrade(target) }
     )
 }
 
@@ -162,13 +162,7 @@ internal fun RootRestoreDowngradeDialog(viewModel: InstalledAppInfoViewModel) {
 )
 @Composable
 fun InstalledAppInfoScreen(
-    onPatchClick: (
-        packageName: String,
-        sourceEntryKey: String?,
-        selection: PatchSelection?,
-        selectionPayload: PatchProfilePayload?,
-        persistConfiguration: Boolean
-    ) -> Unit,
+    mainVm: MainViewModel,
     onBackClick: () -> Unit,
     viewModel: InstalledAppInfoViewModel,
     initialAction: InstalledAppAction? = null
@@ -185,11 +179,15 @@ fun InstalledAppInfoScreen(
             patchBundleRepository.sources,
             patchBundleRepository.allBundlesInfoFlow,
             patchBundleRepository.reloadInProgress
-        ) { sources, info, loading -> if (loading) null else sources to info }
+        ) { sources, info, loading ->
+            // Keep the open changelog keyed to its live source, but withhold details during reload.
+            sources to info.takeUnless { loading }
+        }
     }.collectAsStateWithLifecycle(null)
     val bundleSources = bundleState?.first.orEmpty()
     val bundleInfo = bundleState?.second.orEmpty()
     val allowUniversalPatches by prefs.disableUniversalPatchCheck.getAsState()
+    val allowIncompatible by prefs.disablePatchVersionCompatCheck.getAsState()
     val allowBundleOverride by prefs.allowPatchProfileBundleOverride.getAsState()
     val savedAppsEnabled by prefs.enableSavedApps.getAsState()
     val autoPatchEnabled by prefs.autoPatchEnabled.getAsState()
@@ -232,6 +230,7 @@ fun InstalledAppInfoScreen(
     val storedSelection = viewModel.appliedPatches
     val isInstalledOnDevice = viewModel.isInstalledOnDevice
     val installedAppState = viewModel.installedApp
+    val displayedApp = installedAppState?.withRecoveredVersion(viewModel.recoveredApp)
     var pendingRepatch by remember(
         viewModel, installedAppState?.currentPackageName, installedAppState?.originalPackageName
     ) { mutableStateOf<RepatchStep?>(null) }
@@ -311,39 +310,48 @@ fun InstalledAppInfoScreen(
     val defaultName = stringResource(R.string.patches_name_default)
     val fallbackName = stringResource(R.string.patches_name_fallback)
     // Do not let a queued Repatch use a previous app's metadata while the new snapshot loads.
-    val details = if (installedAppState == null || storedSelection == null || bundleState == null) null else key(
-        installedAppState, storedSelection, bundleState, defaultName, fallbackName
+    val details = if (displayedApp == null || storedSelection == null || bundleState?.second == null) null else key(
+        displayedApp, storedSelection, bundleState, defaultName, fallbackName
     ) {
         produceState<InstalledAppPatchDetails?>(null) {
             value = withContext(Dispatchers.IO) {
                 installedAppPatchDetails(
-                    installedAppState, storedSelection, bundleSources, bundleInfo, defaultName, fallbackName
+                    displayedApp, storedSelection, bundleSources, bundleInfo, defaultName, fallbackName
                 )
             }
         }.value
     }
     val appliedSelection = details?.selection
-    val appliedBundles = details?.history.orEmpty()
-    val displacedBundles = details?.displaced.orEmpty()
+    val historyRevision by patchBundleRepository.changelogRevision.collectAsStateWithLifecycle()
+    val labels by koinInject<app.universal.patch.manager.domain.repository.AppNameRepository>()
+        .names.collectAsStateWithLifecycle()
+    val currentLabel = viewModel.changelogLabel
+    val appliedBundles = if (details == null || displayedApp == null) emptyList() else key(
+        displayedApp, details, currentLabel, labels, historyRevision
+    ) {
+        produceState(details.history) {
+            value = withContext(Dispatchers.IO) {
+                details.updateRows(displayedApp, bundleInfo, currentLabel, labels, patchBundleRepository)
+            }
+        }.value
+    }
     data class SavedBundleTarget(
         val bundleUid: Int,
         val bundleName: String,
-        val requiredPatchesLowercase: Set<String>,
-        val displaced: PatchProfilePayload.Bundle? = null
+        val requiredPatches: Set<String>,
+        val displaced: DisplacedRepair? = null
     )
     data class SavedBundleOption(
         val uid: Int,
         val displayName: String,
         val version: String?,
         val patchCount: Int,
-        val patchNamesLowercase: Set<String>
     )
     data class SavedBundleOverrideTarget(
         val bundleUid: Int,
         val targetUid: Int,
         val displayName: String,
-        val requiredPatchesLowercase: Set<String>,
-        val displaced: PatchProfilePayload.Bundle?
+        val requiredPatches: Set<String>
     )
     var missingBundleTarget by remember { mutableStateOf<SavedBundleTarget?>(null) }
     var missingBundleSelectionUid by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -354,13 +362,11 @@ fun InstalledAppInfoScreen(
         bundleInfo.mapNotNull { (uid, info) ->
             val source = bundleSources.firstOrNull { it.uid == uid }
             val displayName = source?.displayTitle ?: info.name
-            val patchNamesLowercase = info.patches.profileSignature().acceptedKeys
             SavedBundleOption(
                 uid = uid,
                 displayName = displayName,
                 version = info.version,
                 patchCount = info.patches.size,
-                patchNamesLowercase = patchNamesLowercase
             )
         }.sortedBy { it.displayName.lowercase(Locale.ROOT) }
     }
@@ -371,32 +377,43 @@ fun InstalledAppInfoScreen(
 
     // A reload cancels the checks, not the request. Continue only skips the source warning.
     val step = pendingRepatch
-    LaunchedEffect(step, details, allowUniversalPatches) {
+    LaunchedEffect(step, details, allowUniversalPatches, allowIncompatible) {
         if (step == null || step == RepatchStep.SHOW_WARNING) return@LaunchedEffect
         val app = installedAppState ?: return@LaunchedEffect
         val snapshot = details ?: return@LaunchedEffect
         val selection = snapshot.selection
-        when {
-            selection.values.all { it.isEmpty() } -> context.toast(context.getString(R.string.no_patches_selected))
-            !allowUniversalPatches && snapshot.containsUniversalPatches -> showUniversalBlockedDialog = true
-            patchBundleRepository.selectionHasMixedBundleTypes(selection) -> showMixedBundleDialog = true
-            patchBundleRepository.selectionHasMixedRevancedPatcherVersions(selection) ->
-                showMixedRevancedPatcherDialog = true
-            else -> {
-                val sourceAvailable = step == RepatchStep.CONFIRMED || withContext(Dispatchers.IO) {
-                    app.repatchSourcePath?.takeIf(String::isNotBlank)?.let(::File)?.isFile == true
-                }
+        val target = mainVm.repatchTarget(displayedApp ?: app)
+        val block = withContext(Dispatchers.IO) {
+            repatchBlock(
+                displayedApp ?: app, selection, bundleSources, bundleInfo,
+                allowUniversalPatches, allowIncompatible,
+                patchBundleRepository::selectionHasMixedBundleTypes,
+                patchBundleRepository::selectionHasMixedRevancedPatcherVersions,
+                target = target.app,
+                rules = pickerInstallRules(app.useMount, viewModel.rootInstaller.hasRootAccess(), prefs, installerManager),
+            )
+        }
+        when (block) {
+            RepatchBlock.EMPTY -> context.toast(context.getString(R.string.no_patches_selected))
+            RepatchBlock.UNIVERSAL -> showUniversalBlockedDialog = true
+            RepatchBlock.MIXED -> showMixedBundleDialog = true
+            RepatchBlock.VERSIONS -> showMixedRevancedPatcherDialog = true
+            null -> {
+                val sourceAvailable = step == RepatchStep.CONFIRMED || target.remembered
                 if (viewModel.installedApp != app || viewModel.appliedPatches != storedSelection) return@LaunchedEffect
+                if (app.withRecoveredVersion(viewModel.recoveredApp) != displayedApp) return@LaunchedEffect
                 if (!sourceAvailable) {
                     pendingRepatch = RepatchStep.SHOW_WARNING
                     return@LaunchedEffect
                 }
-                onPatchClick(
-                    app.originalPackageName,
-                    app.currentPackageName,
-                    selection,
-                    app.selectionPayload,
-                    app.installType != InstallType.SAVED
+                mainVm.selectApp(
+                    app = target.app,
+                    resolvedRepatch = true,
+                    repatchDownload = target.download,
+                    sourceEntryKey = app.currentPackageName,
+                    patches = selection,
+                    selectionPayload = app.selectionPayload,
+                    persistConfiguration = app.installType != InstallType.SAVED,
                 )
             }
         }
@@ -471,27 +488,7 @@ fun InstalledAppInfoScreen(
         )
     }
 
-    if (showUniversalBlockedDialog) {
-        AlertDialog(
-            onDismissRequest = { showUniversalBlockedDialog = false },
-            confirmButton = {
-                TextButton(onClick = { showUniversalBlockedDialog = false }) {
-                    Text(stringResource(R.string.close))
-                }
-            },
-            title = { CenteredDialogTitle(stringResource(R.string.universal_patches_profile_blocked_title)) },
-            text = {
-                Text(
-                    text = stringResource(
-                        R.string.universal_patches_app_blocked_description,
-                        stringResource(R.string.universal_patches_safeguard)
-                    ),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            }
-        )
-    }
+    if (showUniversalBlockedDialog) RepatchUniversalBlockedDialog { showUniversalBlockedDialog = false }
 
     if (pendingRepatch == RepatchStep.SHOW_WARNING) {
         val sourcePath = installedAppState?.repatchSourcePath
@@ -536,7 +533,13 @@ fun InstalledAppInfoScreen(
     }
 
     missingBundleTarget?.let { target ->
-        val options = bundleOptions
+        val options = remember(target, displayedApp, bundleInfo, bundleOptions) {
+            if (target.displaced == null) return@remember bundleOptions
+            val packageName = displayedApp?.let { batchOriginalPackageName(it) } ?: return@remember emptyList()
+            bundleOptions.filter {
+                bundleInfo[it.uid]?.acceptsSavedRepair(target.requiredPatches, packageName) == true
+            }
+        }
         AlertDialog(
             onDismissRequest = {
                 if (missingBundleSaving) return@AlertDialog
@@ -548,16 +551,14 @@ fun InstalledAppInfoScreen(
                         val selectedId = missingBundleSelectionUid ?: return@TextButton
                         val selected = options.firstOrNull { it.uid == selectedId } ?: return@TextButton
                         if (missingBundleSaving) return@TextButton
-                        val isCompatible = target.requiredPatchesLowercase.all {
-                            it in selected.patchNamesLowercase
-                        }
+                        val packageName = displayedApp?.let { batchOriginalPackageName(it) } ?: return@TextButton
+                        val isCompatible = bundleInfo[selected.uid]?.acceptsSavedRepair(target.requiredPatches, packageName) == true
                         if (!isCompatible) {
                             missingBundleIncompatibleTarget = SavedBundleOverrideTarget(
                                 bundleUid = target.bundleUid,
                                 targetUid = selected.uid,
                                 displayName = selected.displayName,
-                                requiredPatchesLowercase = target.requiredPatchesLowercase,
-                                displaced = target.displaced
+                                requiredPatches = target.requiredPatches
                             )
                             return@TextButton
                         }
@@ -568,7 +569,7 @@ fun InstalledAppInfoScreen(
                                     viewModel.replaceSavedBundle(
                                         target.bundleUid,
                                         selected.uid,
-                                        target.requiredPatchesLowercase,
+                                        target.requiredPatches,
                                         false, target.displaced
                                     )
                                 ) {
@@ -583,8 +584,7 @@ fun InstalledAppInfoScreen(
                                             bundleUid = target.bundleUid,
                                             targetUid = selected.uid,
                                             displayName = selected.displayName,
-                                            requiredPatchesLowercase = target.requiredPatchesLowercase,
-                                            displaced = target.displaced
+                                            requiredPatches = target.requiredPatches
                                         )
                                     }
                                     ReplaceSavedBundleResult.APP_NOT_FOUND,
@@ -599,7 +599,7 @@ fun InstalledAppInfoScreen(
                             }
                         }
                     },
-                    enabled = !missingBundleSaving && missingBundleSelectionUid != null && options.isNotEmpty()
+                    enabled = !missingBundleSaving && options.any { it.uid == missingBundleSelectionUid }
                 ) {
                     Text(stringResource(R.string.confirm))
                 }
@@ -705,8 +705,8 @@ fun InstalledAppInfoScreen(
                                         viewModel.replaceSavedBundle(
                                             target.bundleUid,
                                             target.targetUid,
-                                            target.requiredPatchesLowercase,
-                                            true, target.displaced
+                                            target.requiredPatches,
+                                            true
                                         )
                                     ) {
                                         ReplaceSavedBundleResult.SUCCESS -> context.toast(
@@ -1026,7 +1026,7 @@ fun InstalledAppInfoScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
-            val installedApp = installedAppState ?: return@ColumnWithScrollbar
+            val installedApp = displayedApp ?: return@ColumnWithScrollbar
             val supportsRootMount = viewModel.supportsRootMount
             val displayInstallType = if (
                 installedApp.installType == InstallType.MOUNT && !supportsRootMount
@@ -1119,7 +1119,7 @@ fun InstalledAppInfoScreen(
                 AppVersion(
                     appInfo = viewModel.appInfo,
                     versionName = installedApp.version,
-                    versionCodeOverride = viewModel.displayedVersionCode,
+                    versionCodeOverride = installedApp.versionCode,
                     prefixVersion = true,
                     modifier = Modifier.longPressOnly(
                         label = stringResource(R.string.copy_to_clipboard),
@@ -1859,14 +1859,23 @@ fun InstalledAppInfoScreen(
                     }
                 )
 
-                AppBundleChangelogAction(details?.changelogs.orEmpty(), patchBundleRepository)
+                AppBundleChangelogAction(
+                    applied = details?.changelogs,
+                    bundleSources = bundleSources,
+                    repository = patchBundleRepository,
+                    app = installedApp,
+                    appLabel = currentLabel,
+                    bundleInfo = bundleInfo,
+                    appliedBundles = details?.bundles.orEmpty(),
+                )
 
-                val missingBundles = details?.bundles.orEmpty().filterNot { it.bundleAvailable }.map { bundle ->
-                    val patches = bundle.fallbackNames + bundle.patchInfos.map { it.name } + appliedSelection?.get(bundle.uid).orEmpty()
-                    SavedBundleTarget(bundle.uid, bundle.title, patches.map { it.trim().lowercase(Locale.ROOT) }.filter(String::isNotEmpty).toSet())
-                } + displacedBundles.filter { it.patches.any(String::isNotBlank) }.map { saved ->
+                val missingBundles = details?.missingBundles.orEmpty().map { bundle ->
+                    val keys = installedApp.selectionPayload.repairKeys(bundle.uid, appliedSelection.orEmpty(), bundleSources)
+                    SavedBundleTarget(bundle.uid, bundle.title, keys)
+                } + details?.displacedRepairs.orEmpty().map { repair ->
+                    val saved = repair.saved
                     SavedBundleTarget(saved.bundleUid, saved.recordedSourceTitle ?: "$fallbackName (#${saved.bundleUid})",
-                        saved.patches.map { it.trim().lowercase(Locale.ROOT) }.filter(String::isNotEmpty).toSet(), saved)
+                        repair.requiredKeys, repair)
                 }
                 if (installedApp.installType == InstallType.SAVED && missingBundles.isNotEmpty()) {
                     missingBundles.forEach { target ->
@@ -2098,6 +2107,29 @@ internal fun ExportRootDiagnosticsFileNameDialog(
     )
 }
 
+@Composable
+internal fun RepatchUniversalBlockedDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.close))
+            }
+        },
+        title = { CenteredDialogTitle(stringResource(R.string.universal_patches_profile_blocked_title)) },
+        text = {
+            Text(
+                text = stringResource(
+                    R.string.universal_patches_app_blocked_description,
+                    stringResource(R.string.universal_patches_safeguard)
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+    )
+}
+
 private enum class RepatchStep { CHECK_SOURCE, SHOW_WARNING, CONFIRMED }
 
 private data class RootDiagnosticsExportDialogState(
@@ -2137,8 +2169,6 @@ private fun AppliedBundleSummary(
     clipboard: ClipboardManager?,
     onCopied: () -> Unit
 ) {
-    val updateCount = bundles.count { it.hasUpdate }
-    val showIndividualUpdates = bundles.size > 1 && updateCount in 1 until bundles.size
     val copyToClipboardLabel = stringResource(R.string.copy_to_clipboard)
 
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2177,13 +2207,7 @@ private fun AppliedBundleSummary(
                             color = MaterialTheme.colorScheme.outline
                         )
                     }
-                if (showIndividualUpdates && bundle.hasUpdate) {
-                    Text(
-                        text = "(${stringResource(R.string.update)})",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
+                AppliedBundleUpdateLabel(bundle)
             }
         }
     }

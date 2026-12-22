@@ -366,6 +366,13 @@ class Filesystem(private val app: Application) {
         packageName: String,
         version: String? = null,
         versionCode: Long? = null
+    ): List<File> = originalAppCandidates(packageName, version, versionCode).map(SharedApkFiles::resolve)
+
+    // Keep the owners in priority order so batch planning can preview each reference independently.
+    internal fun originalAppCandidates(
+        packageName: String,
+        version: String? = null,
+        versionCode: Long? = null
     ): List<File> {
         val candidates = originalAppPackageDir(packageName).listFiles { file ->
             file.isFile &&
@@ -382,7 +389,7 @@ class Filesystem(private val app: Application) {
             compareByDescending<File> { candidate ->
                 if (exactStem != null && candidate.name.startsWith("$exactStem.")) 1 else 0
             }.thenByDescending { candidate -> candidate.lastModified() }
-        ).map(SharedApkFiles::resolve)
+        )
     }
 
     fun findOriginalAppFile(

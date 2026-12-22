@@ -686,21 +686,12 @@ fun SignatureMetadataInjectorSection(
         )
     }
 
-    if (state.rootDowngradeConfirmationPending) {
-        AlertDialog(
-            onDismissRequest = viewModel::dismissRootDowngradeConfirmation,
-            confirmButton = {
-                TextButton(onClick = viewModel::confirmRootDowngrade) {
-                    Text(stringResource(R.string.continue_))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = viewModel::dismissRootDowngradeConfirmation) {
-                    Text(stringResource(R.string.cancel))
-                }
-            },
-            title = { Text(stringResource(R.string.root_mount_downgrade_title)) },
-            text = { Text(stringResource(R.string.root_mount_downgrade_confirmation)) }
+    // A retry cannot start until the previous install has released its workspace.
+    state.rootDowngradeTarget?.takeUnless { state.working }?.let { target ->
+        RootDowngradeDialog(
+            target = target,
+            onDismiss = { viewModel.dismissRootDowngradeConfirmation(target) },
+            onConfirm = { viewModel.confirmRootDowngrade(target) }
         )
     }
 

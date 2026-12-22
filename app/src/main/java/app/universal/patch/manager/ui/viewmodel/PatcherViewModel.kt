@@ -69,6 +69,7 @@ import app.universal.patch.manager.domain.installer.root.AndroidPackageStateRead
 import app.universal.patch.manager.domain.installer.root.LibsuRootShellGateway
 import app.universal.patch.manager.domain.installer.root.RootMountOperation
 import app.universal.patch.manager.domain.installer.root.RootMountPhase
+import app.universal.patch.manager.domain.installer.root.RootDowngradeTarget
 import app.universal.patch.manager.domain.installer.root.RootMountRequest
 import app.universal.patch.manager.domain.installer.root.RootMountResult
 import app.universal.patch.manager.domain.installer.root.RootMountSuspension
@@ -445,7 +446,7 @@ class PatcherViewModel(
     private var pendingInstallFailureMessage: String? = null
     var keystoreMissingDialog by mutableStateOf(false)
         private set
-    var rootDowngradeConfirmationPending by mutableStateOf(false)
+    var rootDowngradeTarget by mutableStateOf<RootDowngradeTarget?>(null)
         private set
     private var rootDowngradePlayStoreSourcePending = false
     var rootMountPhase by mutableStateOf<RootMountPhase?>(null)
@@ -473,6 +474,7 @@ class PatcherViewModel(
             ?: installedAppRepository.get(packageName)
 
     private val selectedApp = input.selectedApp
+    private val approvedLocalInput = ApprovedLocalInputs.acquire(selectedApp)
     val packageName = selectedApp.packageName
     val version = selectedApp.version
     val versionCode = selectedApp.versionCode
@@ -829,7 +831,8 @@ class PatcherViewModel(
             // copy must not become the next run's input or trigger another metadata load.
             is SelectedApp.Local -> if (current.file.isFile) current else inputFile
                 ?.takeIf { it.isFile }
-                ?.let { current.copy(file = it) }
+                // Setup deletes temporary inputs on exit. Never transfer ownership of a pooled fallback.
+                ?.let { current.copy(file = it, temporary = current.temporary && it == privateWorkerCopy) }
                 ?: current
             else -> current
         }
@@ -2090,6 +2093,8 @@ class PatcherViewModel(
     }
 
     private var inputFile: File? by savedStateHandle.saveableVar()
+    // Split preparation can point inputFile at a shared archive. Only the worker copy is ours.
+    private var privateWorkerCopy: File? by savedStateHandle.saveableVar()
     // The worker may delete a temporary download before the user saves or installs the result.
     private var downloadedFormFactor: String? by savedStateHandle.saveableVar()
     private var downloadedVersion: String? by savedStateHandle.saveableVar()
@@ -2772,30 +2777,16 @@ class PatcherViewModel(
     private fun hasTemporaryLocalInput() =
         input.selectedApp is SelectedApp.Local && input.selectedApp.temporary
 
-    private fun originalTemporaryLocalInputFile(): File? =
-        (input.selectedApp as? SelectedApp.Local)?.takeIf { it.temporary }?.file
-
-    private fun redundantTemporaryLocalInputSourceFile(): File? {
-        val original = originalTemporaryLocalInputFile() ?: return null
-        val preserved = inputFile
-        return original.takeUnless { preserved?.absolutePath == original.absolutePath }
-    }
-
-    private fun clearTemporaryLocalInputState() {
-        inputFile = null
-    }
-
-    private fun deleteTemporaryLocalInput(file: File?) {
-        file?.takeIf { it.exists() }?.delete()
-    }
-
-    private fun cleanupTemporaryLocalInput() {
+    private fun cleanupTemporaryLocalInput(returnedInput: File?) {
         if (!hasTemporaryLocalInput()) return
-        val preservedFileToDelete = inputFile
-        val originalFileToDelete = redundantTemporaryLocalInputSourceFile()
-        clearTemporaryLocalInputState()
-        deleteTemporaryLocalInput(preservedFileToDelete)
-        deleteTemporaryLocalInput(originalFileToDelete)
+        val original = (input.selectedApp as SelectedApp.Local).file
+        val ownedCopy = privateWorkerCopy
+        privateWorkerCopy = null
+        inputFile = null
+        if (ownedCopy != null && ownedCopy != returnedInput) ownedCopy.delete()
+        if (approvedLocalInput != null) {
+            ApprovedLocalInputs.release(approvedLocalInput)
+        } else if (returnedInput == null) original.delete()
     }
 
     private suspend fun awaitWorkToFinish(workId: UUID) = suspendCancellableCoroutine<Unit> { continuation ->
@@ -3320,6 +3311,17 @@ class PatcherViewModel(
     @OptIn(DelicateCoroutinesApi::class)
     override fun onCleared() {
         super.onCleared()
+        // A background worker may outlive the navigation graph without an explicit Back.
+        if (!leavingScreen && approvedLocalInput != null) {
+            CoroutineScope(Dispatchers.Main.immediate).launch {
+                prePatchPreparationJob?.join()
+                workerLaunchJob?.join()
+                signatureWorkflowJob?.join()
+                installPreparationJob?.join()
+                patcherWorkerId?.uuid?.let { awaitWorkToFinish(it) }
+                PatcherWorkspaceGate.withWorkspace { cleanupTemporaryLocalInput(returnedInput = null) }
+            }
+        }
         app.unregisterReceiver(packageChangeReceiver)
         dismissSignatureMismatchPrompt()
         val rootInstallerStillOpen =
@@ -3362,6 +3364,8 @@ class PatcherViewModel(
     fun onBack(cleanupLocalInput: Boolean) {
         if (leavingScreen) return
         leavingScreen = true
+        // Back and Review hand this file to setup before asynchronous cleanup finishes.
+        val returnedInput = if (cleanupLocalInput) null else (currentSelectedApp as? SelectedApp.Local)?.file
         val preparation = prePatchPreparationJob
         val startup = workerLaunchJob
         val injection = signatureWorkflowJob
@@ -3391,7 +3395,7 @@ class PatcherViewModel(
             // Wait for the actual workspace owner before removing any of its inputs.
             PatcherWorkspaceGate.withWorkspace {
                 cleanupPreparedInput()
-                if (cleanupLocalInput) cleanupTemporaryLocalInput()
+                cleanupTemporaryLocalInput(returnedInput)
                 val repatchSourcePath = patchedRepatchSourcePath
                 patchedRepatchSourcePath = null
                 // Each screen owns its directory; cleanup cannot delete a retry's output.
@@ -3954,12 +3958,14 @@ class PatcherViewModel(
 
     private suspend fun performInstall(
         installType: InstallType,
-        downgradeFallbackConfirmed: Boolean = false,
+        downgradeConsent: RootDowngradeTarget? = null,
         installAsPlayStore: Boolean = false
     ) {
         val operationJob = currentCoroutineContext()[Job]
         activeInstallJob = operationJob
         try {
+            rootDowngradeTarget = null
+            rootDowngradePlayStoreSourcePending = false
             rootMountRecoveryMessage = null
             if (installType == InstallType.MOUNT) {
                 rootMountDiagnosticsContext = null
@@ -4081,7 +4087,7 @@ class PatcherViewModel(
 
                 InstallType.MOUNT -> performRootMount(
                     currentPackageInfo,
-                    downgradeFallbackConfirmed,
+                    downgradeConsent,
                     installAsPlayStore
                 )
                 InstallType.PLAY_STORE,
@@ -4114,7 +4120,7 @@ class PatcherViewModel(
 
     private suspend fun performRootMount(
         packageInfo: PackageInfo,
-        downgradeFallbackConfirmed: Boolean,
+        downgradeConsent: RootDowngradeTarget?,
         installAsPlayStore: Boolean
     ) {
         check(packageInfo.packageName == packageName) {
@@ -4215,7 +4221,7 @@ class PatcherViewModel(
                     expectedVersionCode = pm.getVersionCode(packageInfo),
                     expectedStockVersionCode = targetVersionCode,
                     label = with(pm) { packageInfo.label() },
-                    downgradeFallbackConfirmed = downgradeFallbackConfirmed
+                    downgradeConsent = downgradeConsent
                 )
             }
         } catch (failure: Throwable) {
@@ -4233,7 +4239,7 @@ class PatcherViewModel(
         }
         when (result) {
             is RootMountResult.Success -> {
-                rootDowngradeConfirmationPending = false
+                rootDowngradeTarget = null
                 rootDowngradePlayStoreSourcePending = false
                 val sourceAttributionError = if (installAsPlayStore) {
                     reinstallMountedStockAsPlayStore(
@@ -4279,7 +4285,7 @@ class PatcherViewModel(
             }
 
             is RootMountResult.RequiresDowngradeConfirmation -> {
-                rootDowngradeConfirmationPending = true
+                rootDowngradeTarget = result.target
                 rootDowngradePlayStoreSourcePending = installAsPlayStore
                 installStatus = null
                 updateInstallingState(false)
@@ -4318,21 +4324,23 @@ class PatcherViewModel(
         }
     }
 
-    fun confirmRootDowngrade() {
+    fun confirmRootDowngrade(prompt: RootDowngradeTarget) {
+        if (rootDowngradeTarget !== prompt) return
         val installAsPlayStore = rootDowngradePlayStoreSourcePending
-        rootDowngradeConfirmationPending = false
+        rootDowngradeTarget = null
         rootDowngradePlayStoreSourcePending = false
         viewModelScope.launch {
             performInstall(
                 InstallType.MOUNT,
-                downgradeFallbackConfirmed = true,
+                downgradeConsent = prompt,
                 installAsPlayStore = installAsPlayStore
             )
         }
     }
 
-    fun dismissRootDowngradeConfirmation() {
-        rootDowngradeConfirmationPending = false
+    fun dismissRootDowngradeConfirmation(prompt: RootDowngradeTarget) {
+        if (rootDowngradeTarget !== prompt) return
+        rootDowngradeTarget = null
         rootDowngradePlayStoreSourcePending = false
         installStatus = null
         activeInstallType = null
@@ -4823,6 +4831,10 @@ class PatcherViewModel(
     }
 
     fun cancelInstall() {
+        rootDowngradeTarget?.let { prompt ->
+            dismissRootDowngradeConfirmation(prompt)
+            return
+        }
         if (!isInstalling) return
         installPreparationJob?.let {
             it.cancel(CancellationException("Installation cancelled"))
@@ -5619,7 +5631,7 @@ class PatcherViewModel(
     ): PatcherWorker.Args {
         val selectedForRun = when (val selected = input.selectedApp) {
             is SelectedApp.Local -> {
-                val reuseFile = inputFile ?: selected.file
+                val reuseFile = inputFile?.takeIf { it.isFile } ?: selected.file
                 val temporary = if (forceKeepLocalInput) false else selected.temporary
                 selected.copy(file = reuseFile, temporary = temporary)
             }
@@ -5653,20 +5665,26 @@ class PatcherViewModel(
                 input.injectSignatureMetadata
             },
             setInputFile = { file, needsSplit, merged ->
-                val storedFile = if (shouldPreserveInput) {
-                    val existing = inputFile
-                    if (existing?.exists() == true) {
-                        existing
-                    } else withContext(Dispatchers.IO) {
-                        val destination = File(fs.tempDir, "input-${System.currentTimeMillis()}.apk")
-                        file.copyTo(destination, overwrite = true)
-                        destination
-                    }
-                } else file
+                var unpublished: File? = null
+                try {
+                    // Reuse only the approved bytes, never a different resolved or merged path.
+                    val storedFile = if (shouldPreserveInput && file != approvedLocalInput) {
+                        inputFile?.takeIf { it.exists() } ?: withContext(Dispatchers.IO) {
+                            val destination = File.createTempFile("input-", ".apk", fs.tempDir)
+                            unpublished = destination
+                            file.copyTo(destination, overwrite = true)
+                        }
+                    } else file
 
-                withContext(Dispatchers.Main) {
-                    inputFile = storedFile
-                    updateSplitStepRequirement(storedFile, needsSplit, merged)
+                    withContext(Dispatchers.Main) {
+                        inputFile = storedFile
+                        unpublished?.let { privateWorkerCopy = it }
+                        unpublished = null
+                        updateSplitStepRequirement(storedFile, needsSplit, merged)
+                    }
+                } finally {
+                    // Cancellation can discard the IO result before Main receives it.
+                    unpublished?.delete()
                 }
             },
             handleStartActivityRequest = ::handleDownloaderActivityRequest,

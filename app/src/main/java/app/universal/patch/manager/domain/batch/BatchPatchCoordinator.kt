@@ -40,6 +40,7 @@ import app.universal.patch.manager.domain.installer.ShizukuInstaller
 import app.universal.patch.manager.domain.installer.root.AndroidPackageStateReader
 import app.universal.patch.manager.domain.installer.root.LibsuRootShellGateway
 import app.universal.patch.manager.domain.installer.root.RootMountOperation
+import app.universal.patch.manager.domain.installer.root.RootDowngradeTarget
 import app.universal.patch.manager.domain.installer.root.RootMountRequest
 import app.universal.patch.manager.domain.installer.root.RootMountResult
 import app.universal.patch.manager.domain.installer.root.RootMountSuspension
@@ -135,8 +136,7 @@ internal data class BatchActivityRequest(
 )
 
 internal data class BatchRootDowngradeRequest(
-    val appName: String,
-    val reason: String,
+    val target: RootDowngradeTarget,
     val completion: CompletableDeferred<Boolean>
 )
 
@@ -283,6 +283,7 @@ class BatchPatchCoordinator(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val executionOwner = Any()
     private val optionInputs = patchOptionInputManager.pendingInputOwnership()
+    private val profileInputs = BatchProfileInputs(fs.tempDir)
     private val closed = AtomicBoolean(false)
     private val mutableState = MutableStateFlow<BatchRunState?>(null)
     val state = mutableState.asStateFlow()
@@ -321,6 +322,7 @@ class BatchPatchCoordinator(
             installJob?.isActive == true ||
             !tryAcquireExecution()
         ) return false
+        profileInputs.retainOnly(emptySet())
         liveScheduledExecution = scheduled
         mutableState.value = BatchRunState(
             items = emptyList(),
@@ -329,12 +331,12 @@ class BatchPatchCoordinator(
             scheduled = scheduled,
             requestId = requestId
         )
-        job = scope.launch {
+        job = launchPlanning {
             var nextPhase = BatchPhase.PREFLIGHT
             val items = try {
                 val forcedMount = batchForcedUseMount(scheduled, prefs.autoPatchInstallWithShizuku.get())
                 val enabled = prefs.downloadMissingBatchApks.get()
-                resolver.resolve(packageNames, forcedUseMount = forcedMount, planDownloads = enabled)
+                resolver.resolve(packageNames, profileInputs, forcedUseMount = forcedMount, planDownloads = enabled)
                     .fillMissingBatchApks(enabled) { item ->
                         apkDownloader.fetch(item) { file ->
                             resolver.resolve(item.key, attachedFile = file, forcedUseMount = forcedMount)
@@ -387,6 +389,7 @@ class BatchPatchCoordinator(
             installJob?.isActive == true ||
             !tryAcquireExecution()
         ) return false
+        profileInputs.retainOnly(emptySet())
         liveScheduledExecution = false
         mutableState.value = BatchRunState(
             items = emptyList(),
@@ -422,6 +425,19 @@ class BatchPatchCoordinator(
         return true
     }
 
+    // Join all resolver children before reclaiming unpublished copies, including on cancellation.
+    private fun launchPlanning(block: suspend () -> Unit): Job = scope.launch {
+        try {
+            block()
+        } finally {
+            synchronized(this@BatchPatchCoordinator) {
+                val state = mutableState.value
+                val rows = state?.items.orEmpty() + state?.resultBeforeRetry?.items.orEmpty()
+                profileInputs.retainOnly(rows.mapNotNullTo(hashSetOf()) { (it.input as? SelectedApp.Local)?.file })
+            }
+        }
+    }
+
     @Synchronized
     private fun publishPlan(state: BatchRunState) {
         if (cancellation == null) mutableState.value = state
@@ -437,12 +453,13 @@ class BatchPatchCoordinator(
             it.state == BatchItemState.FAILED || it.state == BatchItemState.CANCELLED
         }.mapTo(mutableSetOf()) { it.key }
 
-        job = scope.launch {
+        job = launchPlanning {
             val replacements = try {
                 if (snapshot.queueOrigin == BatchQueueOrigin.PLANNED) {
                     // Keep the exact planned target, including a saved variant identifier.
                     resolver.resolveRetry(
                         snapshot.items.filter { it.key in retryKeys },
+                        profileInputs = profileInputs,
                         retry = snapshot,
                         forcedUseMount = batchForcedUseMount(
                             snapshot.scheduled,
@@ -471,7 +488,7 @@ class BatchPatchCoordinator(
             // A retry that never reached preflight must not overwrite the completed result.
             if (retryKeys.none { replacements[it]?.canAttachInput == true }) {
                 publishFinished(snapshot)
-                return@launch
+                return@launchPlanning
             }
 
             val items = snapshot.items.map { item ->
@@ -2410,9 +2427,10 @@ class BatchPatchCoordinator(
             )
 
             var mountResult = executeRootMount(request, item)
-            val downgradeRequest =
-                mountResult as? RootMountResult.RequiresDowngradeConfirmation
-            if (downgradeRequest != null) {
+            // In-place downgrade and keep-data reinstall need separate approval.
+            for (stage in 0..1) {
+                val downgradeRequest = mountResult as? RootMountResult.RequiresDowngradeConfirmation ?: break
+                if ((downgradeRequest.target.fallbackStock != null) != (stage == 1)) break
                 val reason = downgradeRequest.reason
                 val completion = CompletableDeferred<Boolean>()
                 val confirmed = awaitBatchRequest(
@@ -2422,8 +2440,7 @@ class BatchPatchCoordinator(
                 ) {
                     rootDowngradeRequestChannel.send(
                         BatchRootDowngradeRequest(
-                            appName = item.appName,
-                            reason = reason,
+                            target = downgradeRequest.target,
                             completion = completion
                         )
                     )
@@ -2435,7 +2452,7 @@ class BatchPatchCoordinator(
                     )
                 }
                 mountResult = executeRootMount(
-                    request.copy(downgradeFallbackConfirmed = true),
+                    request.copy(downgradeConsent = downgradeRequest.target),
                     item
                 )
             }
@@ -2749,7 +2766,7 @@ class BatchPatchCoordinator(
         item: BatchPatchItem, output: File?, preflight: Boolean = false,
     ): PatchProfilePayload? {
         val selection = if (preflight) item.preflightSelection else item.selection
-        val payload = item.selectionPayload ?: patchBundleRepository.snapshotSelection(selection, item.options)
+        val payload = (item.selectionPayload ?: patchBundleRepository.snapshotSelection(selection, item.options))
             ?.let { if (output == null) it else it.forOutputWithoutRevisionRecord(output) }
         return payload?.withPatchTimeIfMissing(output?.lastModified() ?: 0L)
             ?.copy(signatureWorkflow = item.signatureWorkflow)
@@ -3151,6 +3168,7 @@ class BatchPatchCoordinator(
         }
         mutableState.value = null
         apkDownloader.clear()
+        profileInputs.retainOnly(emptySet())
         optionInputs.releaseAll()
         liveScheduledExecution = false
         releaseExecution()
@@ -3186,6 +3204,7 @@ class BatchPatchCoordinator(
         }
         if (!restored.matchesRequest(request)) return false
         liveScheduledExecution = false
+        profileInputs.retainOnly(emptySet())
         mutableState.value = restored
         return true
     }
@@ -3194,6 +3213,7 @@ class BatchPatchCoordinator(
     fun showUnavailableResult(packageNames: List<String>, message: String) {
         if (cancellation != null) return
         liveScheduledExecution = false
+        profileInputs.retainOnly(emptySet())
         mutableState.value = unavailableBatchResult(packageNames, message)
     }
 
@@ -3247,6 +3267,7 @@ class BatchPatchCoordinator(
                     state = item.state.name,
                     preserveOnAttach = item.preserveOnAttach,
                     followsPickerDefaults = item.followsPickerDefaults,
+                    hasExplicitInput = item.hasExplicitInput,
                     downloadScope = item.downloadScope,
                     message = item.message?.take(MAX_RESULT_MESSAGE_LENGTH),
                     patchedFilePath = item.patchedFile?.absolutePath,
@@ -3395,6 +3416,7 @@ class BatchPatchCoordinator(
                 }
             }
             apkDownloader.clear()
+            profileInputs.retainOnly(emptySet())
             synchronized(this) { optionInputs.releaseAll() }
             activityRequestChannel.close()
             rootDowngradeRequestChannel.close()
@@ -3457,6 +3479,7 @@ internal fun restoreBatchRunState(
             pendingMorpheOptions = item.selectionPayload.takeIf { !restoredState.isTerminal || item.preserveOnAttach || item.followsPickerDefaults },
             preserveOnAttach = item.preserveOnAttach,
             followsPickerDefaults = item.followsPickerDefaults,
+            hasExplicitInput = item.hasExplicitInput,
             downloadScope = item.downloadScope,
             selectionPayload = item.selectionPayload,
             signatureWorkflow = item.selectionPayload?.signatureWorkflow

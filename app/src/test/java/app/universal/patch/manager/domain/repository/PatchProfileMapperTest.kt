@@ -19,6 +19,7 @@ import app.universal.patch.manager.patcher.patch.BundleMetadata
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo
 import app.universal.patch.manager.patcher.patch.PatchBundleType
 import app.universal.patch.manager.patcher.patch.PatchInfo
+import app.universal.patch.manager.patcher.worker.forOutputWithoutRevisionRecord
 import app.universal.patch.manager.ui.viewmodel.BundleSourceType
 import app.universal.patch.manager.ui.viewmodel.EverythingExportFile
 import app.universal.patch.manager.ui.viewmodel.ManagerSettingsExportFile
@@ -35,6 +36,9 @@ import kotlinx.serialization.json.Json
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class PatchProfileMapperTest {
     @Test
@@ -1193,4 +1197,98 @@ class PatchProfileMapperTest {
         options = emptyMap(),
         sourceEndpoint = endpoint
     )
+
+    @Test
+    fun `withoutRevision clears marker flags and revision without dropping provenance`() {
+        for (repatch in listOf(false, true)) for (applied in listOf(false, true)) {
+            val row = PatchProfilePayload.Bundle(
+                bundleUid = 9,
+                patches = listOf("Regular"),
+                options = mapOf("Regular" to mapOf("color" to Option.SerializedValue.fromValue("blue"))),
+                displayName = "Saved title",
+                sourceEndpoint = "https://example.test/9",
+                sourceName = "Saved source",
+                version = "1.2.3",
+                optionDisplayInfo = mapOf("Regular" to mapOf(
+                    "color" to PatchProfilePayload.OptionDisplayInfo("Color", "Blue"))),
+                patchDisplayInfo = mapOf("Regular" to PatchProfilePayload.PatchDisplayInfo("Regular label", "Description")),
+                archiveSha256 = "old-sha",
+                releaseTag = "v1.2.3",
+                revisionFromOtherSource = true,
+                repatchOnly = repatch,
+                appliedOnly = applied,
+            )
+            val normalized = row.withoutRevision()
+            assertEquals(row.copy(
+                version = null, archiveSha256 = null, releaseTag = null, revisionFromOtherSource = false,
+                repatchOnly = false, appliedOnly = false,
+            ), normalized)
+            assertFalse(normalized.repatchOnly)
+            assertFalse(normalized.appliedOnly)
+            assertNull(normalized.version)
+            assertNull(normalized.archiveSha256)
+            assertNull(normalized.releaseTag)
+            assertFalse(normalized.revisionFromOtherSource)
+            assertEquals("https://example.test/9", normalized.sourceEndpoint)
+            assertEquals("Saved source", normalized.sourceName)
+            assertEquals("Saved title", normalized.displayName)
+            assertEquals(row.options, normalized.options)
+            assertEquals(row.patchDisplayInfo, normalized.patchDisplayInfo)
+            assertEquals(row.optionDisplayInfo, normalized.optionDisplayInfo)
+        }
+    }
+
+    @Test
+    fun `output fallback normalizes marker combinations and preserves input before apply`() {
+        val dir = Files.createTempDirectory("output-fallback").toFile()
+        try {
+            val output = dir.resolve("patched.apk").apply {
+                writeText("apk")
+                setLastModified(123456L)
+            }
+            val rows = listOf(
+                PatchProfilePayload.Bundle(
+                    bundleUid = 9, patches = listOf("Clean"),
+                    options = mapOf("Clean" to mapOf("color" to Option.SerializedValue.fromValue("blue"))),
+                    displayName = "Bundle", sourceEndpoint = "https://example.test/9", sourceName = "Bundle",
+                    version = "1.0", archiveSha256 = "old", releaseTag = "v1", revisionFromOtherSource = true,
+                    patchDisplayInfo = mapOf("Clean" to PatchProfilePayload.PatchDisplayInfo("Clean label")),
+                ),
+                PatchProfilePayload.Bundle(9, listOf("Repatch"), emptyMap(), displayName = "Bundle",
+                    sourceEndpoint = "https://example.test/9", sourceName = "Bundle", repatchOnly = true),
+                PatchProfilePayload.Bundle(9, listOf("Applied"), emptyMap(), displayName = "Bundle",
+                    sourceEndpoint = "https://example.test/9", sourceName = "Bundle", appliedOnly = true),
+                PatchProfilePayload.Bundle(9, listOf("Both"), emptyMap(), displayName = "Bundle",
+                    sourceEndpoint = "https://example.test/9", sourceName = "Bundle", repatchOnly = true, appliedOnly = true),
+            )
+            val workflow = PatchProfilePayload.SignatureWorkflow(enabled = true, remembered = true, injected = true)
+            val payload = PatchProfilePayload(rows, workflow, patchedAt = 5L)
+            val normalized = payload.forOutputWithoutRevisionRecord(output)
+            assertEquals(rows, payload.bundles)
+            assertEquals(workflow, payload.signatureWorkflow)
+            assertEquals(5L, payload.patchedAt)
+            assertEquals(123456L, normalized.patchedAt)
+            assertEquals(workflow, normalized.signatureWorkflow)
+            assertEquals(rows.size, normalized.bundles.size)
+            normalized.bundles.forEachIndexed { index, bundle ->
+                assertFalse(bundle.repatchOnly, "repatchOnly row $index")
+                assertFalse(bundle.appliedOnly, "appliedOnly row $index")
+                assertEquals(rows[index].copy(
+                    version = null, archiveSha256 = null, releaseTag = null, revisionFromOtherSource = false,
+                    repatchOnly = false, appliedOnly = false,
+                ), bundle)
+            }
+            val clean = normalized.bundles.first()
+            assertEquals("https://example.test/9", clean.sourceEndpoint)
+            assertEquals("Bundle", clean.sourceName)
+            assertEquals("Bundle", clean.displayName)
+            assertEquals(rows.first().options, clean.options)
+            assertEquals("Clean label", clean.patchDisplayInfo?.get("Clean")?.label)
+            assertEquals("1.0", payload.bundles.first().version)
+            assertEquals("old", payload.bundles.first().archiveSha256)
+            assertEquals("v1", payload.bundles.first().releaseTag)
+            assertTrue(payload.bundles.first().revisionFromOtherSource)
+            assertEquals(listOf(false, true, true, true), payload.bundles.map { it.repatchOnly || it.appliedOnly })
+        } finally { dir.deleteRecursively() }
+    }
 }

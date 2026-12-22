@@ -21,6 +21,43 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class InstalledAppDaoTest {
+    @Test fun archiveReconciliationKeepsOverlapRepairAndReorderButRejectsReplacements() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        try {
+            val dao = db.installedAppDao()
+            val pkg = "saved.app"
+            val payload = PatchProfilePayload(listOf(PatchProfilePayload.Bundle(9, listOf("X"), emptyMap())))
+            val app = InstalledApp(pkg, pkg, "1", InstallType.SAVED, 0, payload, versionCode = 100L)
+            val stored = mapOf(7 to setOf("X"), 9 to setOf("X"))
+            for (uid in stored.keys) {
+                db.patchBundleDao().upsert(PatchBundleEntity(
+                    uid = uid, name = "Source $uid", source = Source.Local, autoUpdate = false, sortOrder = uid
+                ))
+            }
+            dao.upsertApp(app, stored.keys.map { AppliedPatch(pkg, it, "X") })
+            assertTrue(dao.repairSavedSelection(app, stored, payload, mapOf(9 to setOf("X"))))
+            dao.updateSortOrder(pkg, 3)
+            assertTrue(dao.reconcileSavedArchive(app, "1", 200L))
+            val corrected = app.copy(sortOrder = 3, versionCode = 200L)
+            assertEquals(corrected, dao.get(pkg))
+            assertEquals(mapOf(9 to listOf("X")), dao.getPatchesSelection(pkg))
+
+            assertFalse(dao.reconcileSavedArchive(app, "2", null))
+            val replacement = corrected.copy(createdAt = corrected.createdAt + 1)
+            dao.upsertApp(replacement)
+            assertFalse(dao.reconcileSavedArchive(corrected, "2", null))
+            assertEquals(replacement, dao.get(pkg))
+            val mount = replacement.copy(installType = InstallType.MOUNT, customInstallerPackageName = "installer")
+            dao.upsertApp(mount)
+            assertTrue(dao.reconcileSavedArchive(mount, "2", null))
+            assertEquals(replacement.copy(version = "2", versionCode = null), dao.get(pkg))
+            assertEquals(mapOf(9 to listOf("X")), dao.getPatchesSelection(pkg))
+        } finally {
+            db.close()
+        }
+    }
+
     @Test fun repairAfterInputCleanupOnlyUpdatesAnUnchangedSavedSelection() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()

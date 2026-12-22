@@ -16,6 +16,7 @@ import app.universal.patch.manager.domain.bundles.RemotePatchBundle
 import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
 import app.universal.patch.manager.network.service.bundleEndpointForExport
 import app.universal.patch.manager.domain.bundles.bundleEndpointIdentity
+import app.universal.patch.manager.domain.bundles.changelogVersion
 import app.universal.patch.manager.patcher.morphe.MorpheRuntimeBridge
 import app.universal.patch.manager.patcher.revanced.Revanced21RuntimeBridge
 import app.universal.patch.manager.patcher.revanced.Revanced22RuntimeBridge
@@ -161,7 +162,8 @@ fun PatchSelection.toPayload(
                 sourceName = source?.patchBundle?.manifestAttributes?.name ?: source?.name ?: info?.name,
                 version = if (includeRevision) info?.version ?: source?.version else null,
                 optionDisplayInfo = emptyMap(),
-                archiveSha256 = if (includeRevision) info?.archiveSha256 else null
+                archiveSha256 = if (includeRevision) info?.archiveSha256 else null,
+                releaseTag = if (includeRevision) (source as? RemotePatchBundle)?.changelogVersion(null) else null
             )
         }
     )
@@ -378,48 +380,177 @@ internal val PatchProfilePayload.Bundle.recordedSourceTitle: String?
 
 /** Keep records whose numeric slot was reused out of the live map, but available for explicit repair. */
 internal class RecordedSourceRows(
-    val byId: Map<Int, PatchProfilePayload.Bundle>,
+    val resolved: Map<Int, List<PatchProfilePayload.Bundle>>,
     val displaced: List<PatchProfilePayload.Bundle>,
     val sourcesForAppliedRows: Map<Int, PatchBundleSource>,
-)
+) {
+    // Preserve the display row, but keep every revision when saved UIDs converge.
+    val byId = resolved.mapValues { (_, rows) -> rows.last() }
+
+    fun groupedRepairs(): List<DisplacedRepair> {
+        // Vacant IDs still appear in the applied list. A remote origin split across slots
+        // must be repaired together, whether or not another source reused any of them.
+        val vacant = resolved.filterKeys { it !in sourcesForAppliedRows }
+        val remote = vacant.values.flatten().filter { it.sourceEndpoint?.normalizedBundleEndpoint() != null }
+        return (displaced + remote).displacedRepairs().mapNotNull { repair ->
+            val ids = repair.rows.mapTo(mutableSetOf()) { it.bundleUid }
+            // A single vacant slot keeps the ordinary repair and developer override.
+            if (ids.size == 1 && ids.first() in vacant) null
+            else repair.copy(vacantUids = ids.intersect(vacant.keys))
+        }
+    }
+}
 
 internal fun PatchProfilePayload?.recordedSourceRows(sources: List<PatchBundleSource>): RecordedSourceRows {
     val sourcesById = sources.associateBy { it.uid }
     val index = ProfileSourceIndex(sourcesById, this?.bundles.orEmpty())
-    val byId = mutableMapOf<Int, PatchProfilePayload.Bundle>()
+    val resolved = mutableMapOf<Int, MutableList<PatchProfilePayload.Bundle>>()
     val displaced = mutableListOf<PatchProfilePayload.Bundle>()
     for (bundle in this?.bundles.orEmpty()) {
         val id = index.resolve(bundle)
-        if (id == null) displaced += bundle else byId[id] = bundle
+        if (id == null) displaced += bundle else resolved.getOrPut(id) { mutableListOf() }.add(bundle)
     }
     // A UID-only record may use a live remote, just like a legacy selection with no snapshot.
     // Hide a reused ID only when no recorded row actually resolved to that ID.
-    val displacedOnly = displaced.mapTo(mutableSetOf()) { it.bundleUid } - byId.keys
-    return RecordedSourceRows(byId, displaced, sourcesById - displacedOnly)
+    val displacedOnly = displaced.mapTo(mutableSetOf()) { it.bundleUid } - resolved.keys
+    return RecordedSourceRows(resolved, displaced, sourcesById - displacedOnly)
 }
+
+// Keep the original rows for stale-dialog checks and for moving each row's own options and evidence.
+internal data class DisplacedRepair(
+    val rows: List<PatchProfilePayload.Bundle>,
+    val vacantUids: Set<Int> = emptySet(),
+) {
+    val saved = rows.first()
+    val patches = rows.flatMap { it.patches }.map { it.trim() }.filter(String::isNotEmpty).toSet()
+    // Reopening looks up the raw keys, including those used to deserialize options.
+    val requiredKeys = rows.flatMapTo(mutableSetOf()) { it.patches }
+    val coveredUids: Set<Int> = rows.mapTo(mutableSetOf()) { it.bundleUid } + vacantUids
+}
+
+internal fun List<PatchProfilePayload.Bundle>.displacedRepairs(): List<DisplacedRepair> =
+    groupBy { row ->
+        // Remote names may change between revisions. Local names alone cannot identify an archive.
+        val endpoint = row.sourceEndpoint?.normalizedBundleEndpoint()
+        if (endpoint != null) null to endpoint
+        else row.bundleUid to (row.sourceName?.takeIf(String::isNotBlank) ?: row.displayName)?.trim()?.lowercase()
+    }.values.map(::DisplacedRepair).filter { it.patches.isNotEmpty() }
 
 private fun PatchProfilePayload.Bundle.withSource(target: PatchBundleSource) = copy(
     bundleUid = target.uid,
     displayName = target.displayTitle,
     sourceName = target.patchBundle?.manifestAttributes?.name ?: target.name,
     sourceEndpoint = target.asRemoteOrNull?.endpoint,
+    revisionFromOtherSource = revisionFromOtherSource ||
+        ((!releaseTag.isNullOrBlank() || !version.isNullOrBlank()) &&
+            sourceEndpoint?.normalizedBundleEndpoint() != target.asRemoteOrNull?.endpoint?.normalizedBundleEndpoint()),
 )
+
+// A marker follows only keys that the repair adds. The target keeps its own origins,
+// including any markers it already had for the same keys.
+private fun PatchProfilePayload.Bundle.moveTo(
+    target: PatchBundleSource, existing: Set<String>,
+): PatchProfilePayload.Bundle? {
+    if (!repatchOnly && !appliedOnly) return withSource(target)
+    // A legacy snapshot proves application at its original source only.
+    val added = patches.filterNot { it.trim() in existing }
+    return if (added.isEmpty()) null else copy(patches = added, repatchOnly = true, appliedOnly = false).withSource(target)
+}
+
+internal fun PatchProfilePayload?.repairKeys(
+    currentUid: Int, selection: PatchSelection, sources: List<PatchBundleSource>,
+): Set<String> = buildSet {
+    addAll(selection[currentUid].orEmpty())
+    // Applied rows are trimmed. Option restoration also needs the original keys.
+    recordedSourceRows(sources).resolved[currentUid].orEmpty().forEach { addAll(it.patches) }
+}
+
+internal fun PatchBundleInfo.Global.acceptsSavedRepair(
+    required: Set<String>, packageName: String,
+): Boolean {
+    if (!enabled || required.isEmpty()) return false
+    val index = forPackage(packageName, null).storedPatchIndex
+    return required.all { it.isNotBlank() && it in index }
+}
+
+/** Repair the resolved pair together so applied-only keys retain their origin after reopening. */
+internal fun PatchProfilePayload?.repairSavedBundle(
+    selection: PatchSelection,
+    currentUid: Int,
+    target: PatchBundleSource,
+    sources: List<PatchBundleSource>,
+    bundleInfo: Map<Int, PatchBundleInfo.Global>,
+    displaced: DisplacedRepair?,
+    packageName: String? = null,
+    allowIncompatible: Boolean = false,
+): Pair<PatchProfilePayload, PatchSelection>? {
+    val recorded = recordedSourceRows(sources)
+    // An old single-slot dialog cannot split a grouped origin, even with an override.
+    val grouped = recorded.groupedRepairs()
+    if (displaced == null && grouped.any { currentUid in it.coveredUids }) return null
+    val updated = selection.toMutableMap()
+    // Never remove the applied row belonging to a recycled ID's live owner.
+    displaced?.vacantUids?.forEach { uid ->
+        if (!displaced.patches.containsAll(updated[uid].orEmpty())) return null
+        updated.remove(uid)
+    }
+    val moved = displaced?.patches ?: updated.remove(currentUid).orEmpty()
+    if (moved.isEmpty()) return null
+    val existing = updated[target.uid].orEmpty()
+    updated[target.uid] = existing + moved
+    val payload = if (displaced != null) {
+        if (allowIncompatible || this == null || packageName == null || displaced.saved.bundleUid != currentUid) return null
+        if (bundleInfo[target.uid]?.acceptsSavedRepair(displaced.requiredKeys, packageName) != true) return null
+        repairDisplacedSource(displaced.saved, target, sources, existing, displaced) ?: return null
+    } else {
+        if (!allowIncompatible) {
+            if (packageName == null) return null
+            val required = repairKeys(currentUid, selection, sources)
+            if (bundleInfo[target.uid]?.acceptsSavedRepair(required, packageName) != true) return null
+        }
+        val added = moved - existing
+        val original = this ?: PatchProfilePayload(emptyList())
+        original.repairAppliedSource(currentUid, target, sources, added, existing)
+    }
+    // Deleting a source cascades its applied rows. Snapshot only independent keys not
+    // already represented by a live record, never the keys this repair just moved.
+    val independent = selection.mapValues { (uid, keys) ->
+        val saved = recorded.resolved[uid].orEmpty().flatMapTo(mutableSetOf()) { row -> row.patches.map(String::trim) }
+        keys - saved
+    }.filter { (uid, keys) ->
+        keys.isNotEmpty() && uid in recorded.sourcesForAppliedRows && (displaced != null || uid != currentUid)
+    }
+    val snapshots = independent.toPayload(sources, bundleInfo)?.bundles.orEmpty().map { it.copy(appliedOnly = true) }
+    return payload.copy(bundles = snapshots + payload.bundles) to updated
+}
 
 internal fun PatchProfilePayload.repairAppliedSource(
     currentUid: Int, target: PatchBundleSource, sources: List<PatchBundleSource>,
+    addedKeys: Set<String> = emptySet(), existing: Set<String> = emptySet(),
 ): PatchProfilePayload {
     val index = ProfileSourceIndex(sources.associateBy { it.uid }, bundles)
+    val unrecorded = addedKeys.toMutableSet()
     // Applied patches are the union of resolved rows, not every row with the historical UID.
-    return copy(bundles = bundles.map { row ->
-        if (index.resolve(row) == currentUid) row.withSource(target) else row
-    })
+    val repaired = bundles.mapNotNull { row ->
+        if (index.resolve(row) != currentUid) return@mapNotNull row
+        row.patches.forEach { unrecorded.remove(it.trim()) }
+        if (currentUid == target.uid) row.withSource(target) else row.moveTo(target, existing)
+    }
+    if (unrecorded.isEmpty() || currentUid == target.uid) return copy(bundles = repaired)
+    // Keep the genuine target record last for its display version and archived labels.
+    val extra = PatchProfilePayload.Bundle(target.uid, unrecorded.sorted(), emptyMap(), repatchOnly = true)
+    return copy(bundles = listOf(extra.withSource(target)) + repaired)
 }
 
 internal fun PatchProfilePayload.repairDisplacedSource(
     saved: PatchProfilePayload.Bundle, target: PatchBundleSource, sources: List<PatchBundleSource>,
+    existing: Set<String> = emptySet(),
+    expected: DisplacedRepair? = null,
 ): PatchProfilePayload? {
-    if (saved !in recordedSourceRows(sources).displaced || saved !in bundles) return null
-    return copy(bundles = bundles.map { row -> if (row == saved) row.withSource(target) else row })
+    val current = recordedSourceRows(sources).groupedRepairs().singleOrNull { saved in it.rows }
+        ?: return null
+    if (expected != null && current != expected) return null
+    return copy(bundles = bundles.mapNotNull { row -> if (row in current.rows) row.moveTo(target, existing) else row })
 }
 
 /** Scheduled version checks and the stored-row fallback must see the same live source IDs. */
@@ -431,6 +562,15 @@ internal fun PatchProfilePayload.resolveBatchSourceRows(
     val index = ProfileSourceIndex(byId)
     val live = mapped.bundles.filter { it.bundleUid in byId && index.resolve(it) == it.bundleUid }
     val storedRows = stored.mergeWithRemappedSelection(this, mapped, emptyMap(), sources).filterKeys(byId::containsKey)
+    // Independent snapshots back up Room, not the user's explicit patch configuration.
+    // Keep them in the fallback even after a cascade, without expanding a genuine request.
+    if (live.any { it.appliedOnly } && live.any { !it.appliedOnly && !it.repatchOnly }) {
+        val (snapshots, request) = live.partition { it.appliedOnly }
+        val fallback = snapshots.groupBy { it.bundleUid }.mapValues { (_, rows) ->
+            rows.flatMapTo(mutableSetOf()) { it.patches }
+        }
+        return mapped.copy(bundles = request) to storedRows.mergeWith(fallback)
+    }
     return mapped.copy(bundles = live) to storedRows
 }
 

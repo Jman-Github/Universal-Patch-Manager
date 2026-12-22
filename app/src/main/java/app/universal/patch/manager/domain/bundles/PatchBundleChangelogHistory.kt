@@ -2,6 +2,8 @@ package app.universal.patch.manager.domain.bundles
 
 import app.universal.patch.manager.network.dto.GitHubRelease
 import kotlinx.datetime.Instant
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 internal fun PatchBundleChangelogEntry.isSameRelease(other: PatchBundleChangelogEntry): Boolean {
     val left = version.normalizedChangelogVersion()
@@ -37,11 +39,16 @@ internal fun mergePatchBundleChangelogs(
             val notes = if (useIncomingDescription) candidate else previous
             val other = if (useIncomingDescription) previous else candidate
             merged[index] = when {
-                previous.gitLabNotesPublic == candidate.gitLabNotesPublic -> notes.copy(
-                    version = candidate.version.ifBlank { previous.version },
-                    publishedAtMillis = candidate.publishedAtMillis ?: previous.publishedAtMillis,
-                    pageUrl = candidate.pageUrl?.takeIf { it.isNotBlank() } ?: previous.pageUrl
-                )
+                previous.gitLabNotesPublic == candidate.gitLabNotesPublic -> {
+                    // Migration checks the exact tag and page together. Neither can come from a different row.
+                    val published = candidate.publishedAtMillis ?: previous.publishedAtMillis
+                    if (notes.hasReleaseBody) notes.copy(publishedAtMillis = published)
+                    else notes.copy(
+                        version = candidate.version.ifBlank { previous.version },
+                        publishedAtMillis = published,
+                        pageUrl = candidate.pageUrl?.takeIf { it.isNotBlank() } ?: previous.pageUrl
+                    )
+                }
                 notes.matchesPublicEntry(other) -> other
                 else -> notes
             }
@@ -67,7 +74,12 @@ internal fun GitHubRelease.toChangelogEntry(repoUrl: String): PatchBundleChangel
         publishedAtMillis = (publishedAt ?: createdAt)?.let {
             runCatching { Instant.parse(it).toEpochMilliseconds() }.getOrNull()
         },
-        pageUrl = "${repoUrl.removeSuffix("/")}/releases/tag/$tagName",
+        pageUrl = gitHubReleasePage(repoUrl, tagName),
         hasReleaseBody = notes.isNotEmpty()
     )
+}
+
+internal fun gitHubReleasePage(repoUrl: String, tag: String): String {
+    val encoded = URLEncoder.encode(tag, StandardCharsets.UTF_8.name()).replace("+", "%20")
+    return "${repoUrl.removeSuffix("/")}/releases/tag/$encoded"
 }

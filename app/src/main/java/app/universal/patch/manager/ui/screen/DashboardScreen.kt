@@ -151,6 +151,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -160,8 +162,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.universal.patch.manager.R
+import app.universal.patch.manager.ui.component.ApkArchitectureDialog
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.installer.InstallerManager
+import app.universal.patch.manager.domain.installer.RootInstaller
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.batch.selectedBatchTargetIdentifiers
 import app.universal.patch.manager.patcher.aapt.Aapt
@@ -240,6 +244,10 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Locale
+import app.universal.patch.manager.util.PatchSelection
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -352,6 +360,7 @@ fun DashboardScreen(
     val bundleImportBannerCollapsed by prefs.dashboardBundleImportBannerCollapsed.getAsState()
     val bundleUpdateBannerCollapsed by prefs.dashboardBundleUpdateBannerCollapsed.getAsState()
     val installerManager: InstallerManager = koinInject()
+    val rootInstaller: RootInstaller = koinInject()
     val bundlesSelectable by remember { derivedStateOf { selectedSourceCount > 0 } }
     val selectedProfileCount by remember { derivedStateOf { patchProfilesViewModel.selectedProfiles.size } }
     val profilesSelectable = showPatchProfilesTab && selectedProfileCount > 0
@@ -363,7 +372,7 @@ fun DashboardScreen(
             installedApps.count { app ->
                 installedAppsViewModel.bundleSummaries[app.currentPackageName]
                     .orEmpty()
-                    .any { it.hasUpdate }
+                    .any { it.hasAppPatchUpdate }
             }
         }
     }
@@ -395,11 +404,12 @@ fun DashboardScreen(
         if (uri != null) {
             pickerScope.launch {
                 prefs.dashboardApkInputLastDirectory.update(uri.toPickerDirectoryUri().toString())
-                storageVm.handleStorageResult(uri)
             }
+            storageVm.handleStorageResult(uri)
         }
     }
     val openStoragePicker = {
+        storageVm.cancelBrowserDownload()
         if (useCustomFilePicker) {
             if (fs.hasStoragePermission()) {
                 showStorageDialog = true
@@ -532,22 +542,55 @@ fun DashboardScreen(
     }
     var quickRootDiagnosticsExportInProgress by rememberSaveable { mutableStateOf(false) }
     var pendingQuickRootDiagnosticsFileName by rememberSaveable { mutableStateOf<String?>(null) }
+    var showQuickUniversalBlockedDialog by remember { mutableStateOf(false) }
     var showQuickMixedBundleDialog by remember { mutableStateOf(false) }
     var showQuickMixedRevancedPatcherDialog by remember { mutableStateOf(false) }
     var pendingRepatchSourceWarning by remember {
         mutableStateOf<Pair<String?, () -> Unit>?>(null)
     }
 
-    fun runRepatchOrWarn(app: InstalledApp, action: () -> Unit) {
-        val sourcePath = app.repatchSourcePath
-        val sourceAvailable = sourcePath
-            ?.takeIf(String::isNotBlank)
-            ?.let(::File)
-            ?.isFile == true
-        if (sourceAvailable) {
-            action()
-        } else {
-            pendingRepatchSourceWarning = sourcePath to action
+    fun runRepatchOrWarn(
+        app: InstalledApp,
+        sourceAvailable: Boolean,
+        onConfirm: () -> Unit,
+        action: () -> Unit,
+    ) {
+        if (sourceAvailable) action() else pendingRepatchSourceWarning = app.repatchSourcePath to onConfirm
+    }
+
+    suspend fun launchRepatch(app: InstalledApp, selection: PatchSelection, confirmed: Boolean = false) {
+        val target = mainVm.repatchTarget(app)
+        val block = withContext(Dispatchers.IO) {
+            patchBundleRepository.awaitReady()
+            repatchBlock(
+                app, selection, patchBundleRepository.sources.first(), patchBundleRepository.allBundlesInfoFlow.first(),
+                prefs.disableUniversalPatchCheck.get(), prefs.disablePatchVersionCompatCheck.get(),
+                patchBundleRepository::selectionHasMixedBundleTypes,
+                patchBundleRepository::selectionHasMixedRevancedPatcherVersions,
+                target = target.app,
+                rules = pickerInstallRules(app.useMount, rootInstaller.hasRootAccess(), prefs, installerManager),
+            )
+        }
+        when (block) {
+            RepatchBlock.EMPTY -> androidContext.toast(androidContext.getString(R.string.no_patches_selected))
+            RepatchBlock.UNIVERSAL -> showQuickUniversalBlockedDialog = true
+            RepatchBlock.MIXED -> showQuickMixedBundleDialog = true
+            RepatchBlock.VERSIONS -> showQuickMixedRevancedPatcherDialog = true
+            null -> runRepatchOrWarn(app, target.remembered || confirmed, onConfirm = {
+                // Continue skips only this warning. The cached APK may have changed.
+                composableScope.launch { launchRepatch(app, selection, confirmed = true) }
+            }) {
+                mainVm.selectApp(
+                    app = target.app,
+                    resolvedRepatch = true,
+                    repatchDownload = target.download,
+                    patches = selection,
+                    selectionPayload = app.selectionPayload,
+                    persistConfiguration = app.installType != InstallType.SAVED,
+                    returnToDashboard = true,
+                    sourceEntryKey = app.currentPackageName
+                )
+            }
         }
     }
 
@@ -1603,28 +1646,7 @@ fun DashboardScreen(
                     }
                     return@LaunchedEffect
                 }
-                if (patchBundleRepository.selectionHasMixedBundleTypes(selection)) {
-                    showQuickMixedBundleDialog = true
-                    pendingQuickAction = null
-                    return@LaunchedEffect
-                }
-                if (patchBundleRepository.selectionHasMixedRevancedPatcherVersions(selection)) {
-                    showQuickMixedRevancedPatcherDialog = true
-                    pendingQuickAction = null
-                    return@LaunchedEffect
-                }
-                val payload = actionApp.selectionPayload
-                val persistConfiguration = actionApp.installType != InstallType.SAVED
-                runRepatchOrWarn(actionApp) {
-                    mainVm.selectApp(
-                        packageName = actionApp.originalPackageName,
-                        patches = selection,
-                        selectionPayload = payload,
-                        persistConfiguration = persistConfiguration,
-                        returnToDashboard = true,
-                        sourceEntryKey = actionApp.currentPackageName
-                    )
-                }
+                launchRepatch(actionApp, selection)
                 pendingQuickAction = null
             }
         }
@@ -1647,6 +1669,9 @@ fun DashboardScreen(
             lastDirectoryPreference = prefs.dashboardApkInputLastDirectory
         )
     }
+    val architectureWarning by storageVm.architectureCheck.warning.collectAsStateWithLifecycle()
+    architectureWarning?.let { ApkArchitectureDialog(it) }
+
     storageVm.universalFallbackDialogSubject?.let {
         UniversalFallbackVersionDialog(
             onContinue = storageVm::continueWithUniversalFallback,
@@ -2274,6 +2299,8 @@ fun DashboardScreen(
         )
     }
 
+    if (showQuickUniversalBlockedDialog) RepatchUniversalBlockedDialog { showQuickUniversalBlockedDialog = false }
+
     if (showQuickMixedBundleDialog) {
         AlertDialog(
             onDismissRequest = { showQuickMixedBundleDialog = false },
@@ -2747,6 +2774,9 @@ fun DashboardScreen(
                         }
                         else -> null
                     }
+                    val updateDescription = if (page == DashboardPage.DASHBOARD && updateCount != null) {
+                        pluralStringResource(R.plurals.apps_with_patch_changes, updateCount, updateCount)
+                    } else null
                     DashboardTab(
                         selected = selected,
                         onClick = {
@@ -2762,7 +2792,8 @@ fun DashboardScreen(
                                 DashboardTabLabel(
                                     text = stringResource(page.titleResId),
                                     selected = selected,
-                                    updateCount = updateCount
+                                    updateCount = updateCount,
+                                    updateDescription = updateDescription
                                 )
                             }
                         },
@@ -2770,7 +2801,7 @@ fun DashboardScreen(
                             val description = if (hideMainTabLabels) stringResource(page.titleResId) else null
                             if (hideMainTabLabels && updateCount != null) {
                                 BadgedBox(
-                                    badge = { DashboardTabUpdateBadge(updateCount) }
+                                    badge = { DashboardTabUpdateBadge(updateCount, updateDescription) }
                                 ) {
                                     Icon(page.icon, description)
                                 }
@@ -2992,26 +3023,7 @@ fun DashboardScreen(
                                                 )
                                                 return@launch
                                             }
-                                            if (patchBundleRepository.selectionHasMixedBundleTypes(selection)) {
-                                                showQuickMixedBundleDialog = true
-                                                return@launch
-                                            }
-                                            if (patchBundleRepository.selectionHasMixedRevancedPatcherVersions(selection)) {
-                                                showQuickMixedRevancedPatcherDialog = true
-                                                return@launch
-                                            }
-                                            val payload = app.selectionPayload
-                                            val persistConfiguration = app.installType != InstallType.SAVED
-                                            runRepatchOrWarn(app) {
-                                                mainVm.selectApp(
-                                                    packageName = app.originalPackageName,
-                                                    patches = selection,
-                                                    selectionPayload = payload,
-                                                    persistConfiguration = persistConfiguration,
-                                                    returnToDashboard = true,
-                                                    sourceEntryKey = app.currentPackageName
-                                                )
-                                            }
+                                            launchRepatch(app, selection)
                                         }
                                         return@InstalledAppsScreen
                                     }
@@ -3076,7 +3088,7 @@ fun DashboardScreen(
             }
         }
 
-        if (storageVm.storageSelectionInProgress) {
+        if (storageVm.storageSelectionInProgress && architectureWarning == null) {
             TransparentLoadingDialog()
         }
     }
@@ -3950,7 +3962,8 @@ private fun DashboardTab(
 private fun DashboardTabLabel(
     text: String,
     selected: Boolean,
-    updateCount: Int?
+    updateCount: Int?,
+    updateDescription: String?
 ) {
     val compactTabLabelStyle = MaterialTheme.typography.labelSmall.copy(
         letterSpacing = 0.sp,
@@ -3982,7 +3995,7 @@ private fun DashboardTabLabel(
             )
             updateCount?.let {
                 Box(if (baselineAligned) Modifier.alignByBaseline() else Modifier) {
-                    DashboardTabUpdateBadge(it)
+                    DashboardTabUpdateBadge(it, updateDescription)
                 }
             }
         }
@@ -4012,8 +4025,11 @@ private fun DashboardTabLabel(
 }
 
 @Composable
-private fun DashboardTabUpdateBadge(updateCount: Int) {
+private fun DashboardTabUpdateBadge(updateCount: Int, description: String?) {
     Badge(
+        modifier = if (description != null) {
+            Modifier.clearAndSetSemantics { contentDescription = description }
+        } else Modifier,
         containerColor = MaterialTheme.colorScheme.primary,
         contentColor = MaterialTheme.colorScheme.onPrimary
     ) {

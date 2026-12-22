@@ -483,6 +483,15 @@ private fun ReVancedManager(
                 } else {
                     navController.navigateComplex(Patcher, params)
                 }
+            } catch (_: SelectedAppInfoViewModel.ProfileSourceRequired) {
+                // The setup screen owns the chooser. Its graph-scoped VM already holds the option edits.
+                preparing = false
+                if (submission.isActive && isStillInSetup() &&
+                    entry.destination.hasRoute<SelectedApplicationInfo.RequiredOptions>() &&
+                    navController.previousBackStackEntry?.destination?.hasRoute<SelectedApplicationInfo.Main>() == true
+                ) {
+                    navController.popCurrentEntry(entry)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -737,7 +746,7 @@ private fun ReVancedManager(
                             version = resolvedVersion,
                             file = apkFile,
                             temporary = false,
-                            resolved = true
+                            resolved = false
                         )
                     } else {
                         SelectedApp.Search(
@@ -824,20 +833,7 @@ private fun ReVancedManager(
             val data = it.toRoute<InstalledApplicationInfo>()
 
             InstalledAppInfoScreen(
-                onPatchClick = {
-                    packageName,
-                    sourceEntryKey,
-                    selection,
-                    selectionPayload,
-                    persistConfiguration ->
-                    vm.selectApp(
-                        packageName = packageName,
-                        patches = selection,
-                        selectionPayload = selectionPayload,
-                        persistConfiguration = persistConfiguration,
-                        sourceEntryKey = sourceEntryKey
-                    )
-                },
+                mainVm = vm,
                 onBackClick = navController::popBackStack,
                 viewModel = koinViewModel { parametersOf(data.packageName) },
                 initialAction = data.action

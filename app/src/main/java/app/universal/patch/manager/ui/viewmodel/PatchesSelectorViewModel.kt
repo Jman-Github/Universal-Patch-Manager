@@ -44,8 +44,7 @@ import app.universal.patch.manager.patcher.patch.applyAvailability
 import app.universal.patch.manager.patcher.patch.installerTypeFor
 import app.universal.patch.manager.patcher.patch.removeGmsCoreSupport
 import app.universal.patch.manager.patcher.patch.hasRequiredValue
-import app.universal.patch.manager.patcher.split.SplitApkInspector
-import app.universal.patch.manager.patcher.split.SplitApkPreparer
+import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.ui.model.SupportedVersionInfo
 import app.universal.patch.manager.ui.model.versionChoices
@@ -64,9 +63,11 @@ import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toPersistentMap
 import kotlinx.collections.immutable.toPersistentSet
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -1291,27 +1292,15 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
     private suspend fun resolveSelectedAppInfo(): PackageInfo? = runCatching {
         withContext(Dispatchers.IO) {
             when (val source = selectedApp) {
-                is SelectedApp.Local -> {
-                    if (SplitApkPreparer.isSplitArchive(source.file)) {
-                        val extracted = SplitApkInspector.extractRepresentativeApk(
-                            source.file,
-                            filesystem.tempDir
-                        ) ?: return@withContext null
-                        try {
-                            pm.getPatchInputInfo(extracted.file)
-                        } finally {
-                            extracted.cleanup()
-                        }
-                    } else {
-                        pm.getPatchInputInfo(source.file)
-                    }
-                }
-
+                is SelectedApp.Local -> SplitArchiveDisplayResolver.resolvePackageInfo(
+                    source.file, filesystem.tempDir, pm, coroutineContext::ensureActive
+                )
                 is SelectedApp.Installed -> pm.getPackageInfo(source.packageName)
                 is SelectedApp.Download, is SelectedApp.Search -> null
             }
         }
     }.onFailure { error ->
+        if (error is CancellationException) throw error
         Log.w(tag, "Failed to resolve selected app package info", error)
     }.getOrNull()
 

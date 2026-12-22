@@ -51,12 +51,10 @@ import app.universal.patch.manager.domain.repository.InstalledAppRepository
 import app.universal.patch.manager.domain.repository.PendingHistoricalSavedEntry
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.domain.repository.resolveSavedSelection
-import app.universal.patch.manager.data.room.profile.PatchProfilePayload
-import app.universal.patch.manager.domain.repository.repairDisplacedSource
-import app.universal.patch.manager.domain.repository.repairAppliedSource
-import app.universal.patch.manager.domain.repository.toPayload
+import app.universal.patch.manager.domain.repository.DisplacedRepair
+import app.universal.patch.manager.domain.repository.repairSavedBundle
 import app.universal.patch.manager.domain.repository.toSignatureMap
-import app.universal.patch.manager.domain.repository.profileSignature
+import app.universal.patch.manager.domain.repository.repairKeys
 import app.universal.patch.manager.domain.batch.batchOriginalPackageName
 import app.universal.patch.manager.domain.batch.hasBatchShortcutTarget
 import app.universal.patch.manager.util.PM
@@ -72,10 +70,15 @@ import app.universal.patch.manager.util.supportsRootMount
 import app.universal.patch.manager.util.simpleMessage
 import app.universal.patch.manager.util.tag
 import app.universal.patch.manager.util.awaitUserConfirmation
+import app.universal.patch.manager.domain.installer.root.RootDowngradeTarget
 import app.universal.patch.manager.domain.installer.root.RootRestoreDowngradeTarget
 import app.universal.patch.manager.domain.storage.CacheCleanupGuard
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.showInstallProgressToast
+import app.universal.patch.manager.ui.screen.ObservedBuild
+import app.universal.patch.manager.ui.screen.acceptsLabelFrom
+import app.universal.patch.manager.ui.screen.installedAppLabel
+import app.universal.patch.manager.ui.screen.outputPackage
 import app.universal.patch.manager.util.versionCodeFor
 import app.universal.patch.manager.util.withRepeatingInstallToast
 import kotlinx.coroutines.CancellationException
@@ -168,6 +171,8 @@ class InstalledAppInfoViewModel(
         private set
     var appLabel: String? by mutableStateOf(null)
         private set
+    var changelogLabel: String? by mutableStateOf(null)
+        private set
     var customInstallerLabel: String? by mutableStateOf(null)
         private set
     var appliedPatches: PatchSelection? by mutableStateOf(null)
@@ -181,7 +186,7 @@ class InstalledAppInfoViewModel(
         private set
     var savedFileExtension by mutableStateOf("apk")
         private set
-    var displayedVersionCode by mutableStateOf<Long?>(null)
+    internal var recoveredApp by mutableStateOf<ObservedBuild?>(null)
         private set
     var savedApkAbiLabel by mutableStateOf<String?>(null)
         private set
@@ -381,8 +386,11 @@ class InstalledAppInfoViewModel(
         val targetPackage = packageNameOverride ?: resolveDevicePackageName(app)
         val installedInfo = pm.getPackageInfo(targetPackage)
         val resolvedVersion = versionName ?: installedInfo?.versionName ?: app.version
-        val resolvedVersionCode = app.versionCode?.takeIf { resolvedVersion == app.version }
-            ?: savedApkFile(app)?.let(pm::getPackageInfo)?.versionCodeFor(resolvedVersion)
+        val knownCode = app.versionCode?.takeIf { resolvedVersion == app.version }
+        val resolvedVersionCode = knownCode?.takeUnless { sourceInstallType == InstallType.SAVED }
+            ?: savedApkFile(app)?.let(pm::getPackageInfo)?.takeIf { it.packageName == app.outputPackage }
+                ?.versionCodeFor(resolvedVersion)
+            ?: knownCode
             ?: installedInfo?.versionCodeFor(resolvedVersion)
         val newVariantIdentity = buildSavedAppVariantIdentity(
             appVersion = resolvedVersion,
@@ -492,6 +500,7 @@ class InstalledAppInfoViewModel(
         val updatedApp = installedAppRepository.get(targetPackage) ?: app.copy(
             currentPackageName = targetPackage,
             version = resolvedVersion,
+            versionCode = resolvedVersionCode,
             installType = installType
         )
         installedApp = updatedApp
@@ -1629,15 +1638,17 @@ class InstalledAppInfoViewModel(
     }
 
     private var rootRestoreDowngradeTarget by mutableStateOf<RootRestoreDowngradeTarget?>(null)
-    val rootRestoreNeedsDowngradeConfirmation: Boolean get() = rootRestoreDowngradeTarget != null
+    internal val rootRestorePrompt get() = rootRestoreDowngradeTarget?.consent
 
-    fun dismissRootRestoreDowngrade() {
+    fun dismissRootRestoreDowngrade(prompt: RootDowngradeTarget) {
+        if (rootRestorePrompt !== prompt) return
         rootRestoreDowngradeTarget = null
     }
 
-    fun confirmRootRestoreDowngrade() {
+    fun confirmRootRestoreDowngrade(prompt: RootDowngradeTarget) {
+        if (rootRestorePrompt !== prompt) return
         val target = rootRestoreDowngradeTarget ?: return
-        dismissRootRestoreDowngrade()
+        dismissRootRestoreDowngrade(prompt)
         repairRootMount(confirmation = target)
     }
 
@@ -1646,6 +1657,7 @@ class InstalledAppInfoViewModel(
     private fun repairRootMount(confirmation: RootRestoreDowngradeTarget?) = viewModelScope.launch {
         if (isRootMountBusy) return@launch
         val app = installedApp ?: return@launch
+        rootRestoreDowngradeTarget = null
         mountOperation = MountOperation.REPAIRING
         try {
             val progressMessage = context.getString(R.string.root_mount_repair_progress)
@@ -2058,7 +2070,9 @@ class InstalledAppInfoViewModel(
             if (SplitApkPreparer.isSplitArchive(savedFile)) "apks" else "apk"
         }
         val archiveLabel = withContext(Dispatchers.IO) {
-            savedFile?.let { pm.getArchiveLabel(it, savedInfo) }
+            savedFile
+                ?.takeIf { app.acceptsLabelFrom(savedInfo?.packageName) }
+                ?.let { pm.resolveArchiveLabel(it, savedInfo) }
         }
         val displayInfo = if (app.installType == InstallType.SAVED) {
             savedInfo
@@ -2068,21 +2082,21 @@ class InstalledAppInfoViewModel(
         val installedInfo = withContext(Dispatchers.IO) {
             pm.getPackageInfo(devicePackageName)
         }
-        displayedVersionCode = withContext(Dispatchers.IO) {
-            app.versionCode
-                ?: installedAppRepository.get(app.currentPackageName)
-                    ?.takeIf { it.version == app.version }?.versionCode
-                ?: savedInfo?.versionCodeFor(app.version)
-                ?: installedInfo?.versionCodeFor(app.version)
-                ?: app.repatchSourcePath?.let(::File)?.takeIf(File::isFile)
-                    ?.let(pm::getPackageInfo)
-                    ?.takeIf { info ->
-                        info.packageName == app.originalPackageName ||
-                            info.packageName == devicePackageName
-                    }?.versionCodeFor(app.version)
+        val observed = withContext(Dispatchers.IO) {
+            val local = app.resolveLocalBuild(pm, savedInfo, installedInfo)
+            if (app.versionCode != null && local.versionCode == app.versionCode) return@withContext null
+            val current = installedAppRepository.get(app.currentPackageName) ?: return@withContext null
+            when {
+                local.matches(current) -> local
+                local.matches(current.copy(versionCode = app.versionCode)) && current.versionCode != null ->
+                    ObservedBuild(app, current.versionCode)
+                else -> null
+            }
         }
-        displayedVersionCode?.let { code ->
-            installedAppRepository.rememberVersionCode(app, code)
+        if (installedApp?.copy(selectionPayload = app.selectionPayload) != app) return
+        recoveredApp = observed
+        if (app.versionCode == null && observed?.versionCode != null) {
+            installedAppRepository.rememberVersionCode(app, observed.versionCode)
         }
         customInstallerLabel = if (
             app.installType == InstallType.CUSTOM && installedInfo != null
@@ -2111,10 +2125,10 @@ class InstalledAppInfoViewModel(
             savedFile?.savedApkAbiLabel(context)
         }
 
-        val installedLabel = if (!mountedNow) {
-            installedInfo?.let { info ->
-                runCatching { with(pm) { info.label() } }.getOrNull()
-            }
+        val installedLabel = if (!mountedNow && archiveLabel?.evidence == null) {
+            installedInfo
+                ?.takeIf { app.acceptsLabelFrom(it.packageName, allowOriginal = true) }
+                ?.let { info -> runCatching { with(pm) { info.resolvedLabel() } }.getOrNull() }
         } else {
             null
         }
@@ -2124,13 +2138,9 @@ class InstalledAppInfoViewModel(
         } else {
             app.currentPackageName
         }
-        appLabel = archiveLabel
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: installedLabel
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-            ?: fallbackPackageName
+        val label = installedAppLabel(archiveLabel, installedLabel, fallbackPackageName)
+        appLabel = label.display
+        changelogLabel = label.evidence
 
         if (installedInfo != null) {
             isInstalledOnDevice = true
@@ -2218,27 +2228,21 @@ class InstalledAppInfoViewModel(
         FAILED
     }
 
-    suspend fun replaceSavedBundle(
+    internal suspend fun replaceSavedBundle(
         currentUid: Int,
         targetUid: Int,
-        requiredPatchesLowercase: Set<String>,
+        requiredPatches: Set<String>,
         allowIncompatible: Boolean = false,
-        displaced: PatchProfilePayload.Bundle? = null,
+        displaced: DisplacedRepair? = null,
     ): ReplaceSavedBundleResult = withContext(Dispatchers.Default) {
-        val entryKey = installedApp?.takeIf { it.installType == InstallType.SAVED }?.currentPackageName
+        val entry = installedApp?.takeIf { it.installType == InstallType.SAVED }
             ?: return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
-        if (requiredPatchesLowercase.isEmpty() && !allowIncompatible) {
-            return@withContext ReplaceSavedBundleResult.INCOMPATIBLE
+        val entryKey = entry.currentPackageName
+        if (displaced != null && (allowIncompatible || requiredPatches != displaced.requiredKeys)) {
+            return@withContext ReplaceSavedBundleResult.FAILED
         }
-
-        if (!allowIncompatible) {
-            val bundleInfoSnapshot = patchBundleRepository.bundleInfoFlow.first()
-            val targetInfo = bundleInfoSnapshot[targetUid]
-                ?: return@withContext ReplaceSavedBundleResult.INCOMPATIBLE
-            val availablePatches = targetInfo.patches.profileSignature().acceptedKeys
-            if (!requiredPatchesLowercase.all { it in availablePatches }) {
-                return@withContext ReplaceSavedBundleResult.INCOMPATIBLE
-            }
+        if (requiredPatches.isEmpty() && !allowIncompatible) {
+            return@withContext ReplaceSavedBundleResult.INCOMPATIBLE
         }
 
         val sourcesList = patchBundleRepository.sources.first()
@@ -2253,27 +2257,15 @@ class InstalledAppInfoViewModel(
         val (payload, selection) = app.selectionPayload?.resolveSavedSelection(
             stored, sourcesList, bundleInfoSnapshot.toSignatureMap()
         ) ?: (null to stored)
-        val updatedSelection = selection.toMutableMap()
-        // A displaced record does not own its old UID. Another live bundle may now own that row.
-        val repairedPayload = if (displaced == null) null else {
-            payload?.repairDisplacedSource(displaced, targetSource, sourcesList)
-                ?: return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
+        if (displaced == null && requiredPatches != payload.repairKeys(currentUid, selection, sourcesList)) {
+            return@withContext ReplaceSavedBundleResult.FAILED
         }
-        val removedPatches = displaced?.patches?.toSet() ?: updatedSelection.remove(currentUid).orEmpty()
-        if (removedPatches.isEmpty()) {
-            return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
-        }
-        val merged = updatedSelection[targetUid]?.toMutableSet() ?: mutableSetOf()
-        merged.addAll(removedPatches)
-        if (merged.isNotEmpty()) {
-            updatedSelection[targetUid] = merged
-        } else {
-            updatedSelection.remove(targetUid)
-        }
-
-        val updatedPayload = repairedPayload ?: payload?.repairAppliedSource(currentUid, targetSource, sourcesList)
-            ?: updatedSelection.toPayload(sourcesList, bundleInfoSnapshot)
-            ?: return@withContext ReplaceSavedBundleResult.APP_NOT_FOUND
+        val (updatedPayload, updatedSelection) = payload.repairSavedBundle(
+            selection, currentUid, targetSource, sourcesList, bundleInfoSnapshot, displaced,
+            batchOriginalPackageName(app), allowIncompatible,
+        ) ?: return@withContext if (displaced == null && !allowIncompatible) {
+            ReplaceSavedBundleResult.INCOMPATIBLE
+        } else ReplaceSavedBundleResult.FAILED
         val sourceIds = sourcesList.mapTo(mutableSetOf()) { it.uid }
         val saved = installedAppRepository.repairSavedSelection(
             app, stored, updatedPayload, updatedSelection.filterKeys { it in sourceIds }

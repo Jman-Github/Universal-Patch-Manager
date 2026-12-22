@@ -29,6 +29,7 @@ import app.universal.patch.manager.domain.installer.completeFromSessionFinished
 import app.universal.patch.manager.domain.installer.copyInstallPayloadTo
 import app.universal.patch.manager.domain.installer.launchInstallConfirmation
 import app.universal.patch.manager.domain.installer.root.RootMountOperation
+import app.universal.patch.manager.domain.installer.root.RootDowngradeTarget
 import app.universal.patch.manager.domain.installer.root.RootMountRequest
 import app.universal.patch.manager.domain.installer.root.RootMountResult
 import app.universal.patch.manager.domain.installer.root.RootMountSuspension
@@ -124,7 +125,7 @@ data class SignatureMetadataInjectorUiState(
     val progress: SignatureMetadataInjectorProgress? = null,
     val result: SignatureMetadataInjectorResult? = null,
     val installStatus: String? = null,
-    val rootDowngradeConfirmationPending: Boolean = false,
+    val rootDowngradeTarget: RootDowngradeTarget? = null,
     val logEntries: List<String> = emptyList(),
     val logRevision: Long = 0L,
     val logSessionId: Long = 0L,
@@ -759,12 +760,12 @@ class SignatureMetadataInjectorViewModel(
     fun openShizuku(): Boolean = installerManager.openShizukuApp()
 
     fun install(installerToken: InstallerManager.Token? = null) {
-        startInstall(installerToken, downgradeFallbackConfirmed = false)
+        startInstall(installerToken, downgradeConsent = null)
     }
 
     private fun startInstall(
         installerToken: InstallerManager.Token?,
-        downgradeFallbackConfirmed: Boolean
+        downgradeConsent: RootDowngradeTarget?
     ) {
         val currentState = stateFlow.value
         val result = currentState.result ?: return
@@ -780,7 +781,7 @@ class SignatureMetadataInjectorViewModel(
             it.copy(
                 installing = true,
                 installStatus = null,
-                rootDowngradeConfirmationPending = false,
+                rootDowngradeTarget = null,
                 error = null
             )
         }
@@ -850,6 +851,9 @@ class SignatureMetadataInjectorViewModel(
                     } else {
                         requestedPlan
                     }
+                    check(downgradeConsent == null || plan is InstallerManager.InstallPlan.Mount) {
+                        "The selected installer changed. Start the install again."
+                    }
                     appendLog("Installer plan: ${plan::class.java.simpleName}")
                     when (plan) {
                         is InstallerManager.InstallPlan.Internal -> {
@@ -873,7 +877,7 @@ class SignatureMetadataInjectorViewModel(
                                     expectedVersionCode = pm.getVersionCode(packageInfo),
                                     expectedStockVersionCode = pm.getVersionCode(stockInfo),
                                     label = label,
-                                    downgradeFallbackConfirmed = downgradeFallbackConfirmed
+                                    downgradeConsent = downgradeConsent
                                 )
                             )
                             when (mountResult) {
@@ -901,7 +905,7 @@ class SignatureMetadataInjectorViewModel(
                                 is RootMountResult.RequiresDowngradeConfirmation -> {
                                     pendingRootMountInstallerToken = installerToken
                                     stateFlow.update {
-                                        it.copy(rootDowngradeConfirmationPending = true)
+                                        it.copy(rootDowngradeTarget = mountResult.target)
                                     }
                                 }
                                 else -> mountResult.requireSuccess()
@@ -969,19 +973,25 @@ class SignatureMetadataInjectorViewModel(
         }
     }
 
-    fun confirmRootDowngrade() {
-        if (!stateFlow.value.rootDowngradeConfirmationPending) return
+    fun confirmRootDowngrade(prompt: RootDowngradeTarget) {
+        val state = stateFlow.value
+        if (state.working || state.rootDowngradeTarget !== prompt) return
         val installerToken = pendingRootMountInstallerToken
-        pendingRootMountInstallerToken = null
-        startInstall(installerToken, downgradeFallbackConfirmed = true)
+        dismissRootDowngradeConfirmation(prompt)
+        startInstall(installerToken, downgradeConsent = prompt)
     }
 
-    fun dismissRootDowngradeConfirmation() {
+    fun dismissRootDowngradeConfirmation(prompt: RootDowngradeTarget) {
+        if (stateFlow.value.rootDowngradeTarget !== prompt) return
         pendingRootMountInstallerToken = null
-        stateFlow.update { it.copy(rootDowngradeConfirmationPending = false) }
+        stateFlow.update { it.copy(rootDowngradeTarget = null) }
     }
 
     fun cancelInstall() {
+        stateFlow.value.rootDowngradeTarget?.let { prompt ->
+            dismissRootDowngradeConfirmation(prompt)
+            return
+        }
         if (
             pendingExternalInstall?.token == InstallerManager.Token.PlayStore &&
             pendingExternalMountSuspension != null

@@ -31,4 +31,12 @@
         <item quantity="one">%d core</item>
         <item quantity="other">%d cores</item>
     </plurals>
+    <plurals name="saved_app_patch_changes">
+        <item quantity="one">Patch changes for this app</item>
+        <item quantity="other">Patch changes for this app in %1$d bundles</item>
+    </plurals>
+    <plurals name="apps_with_patch_changes">
+        <item quantity="one">%1$d app with patch changes</item>
+        <item quantity="other">%1$d apps with patch changes</item>
+    </plurals>
 </resources>

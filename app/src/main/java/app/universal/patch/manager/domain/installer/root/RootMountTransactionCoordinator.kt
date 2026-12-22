@@ -59,7 +59,7 @@ internal data class RootRestoreDowngradeTarget(
     val savedTransactionId: String,
     val savedStockSha256: String,
     val savedPatchedSha256: String,
-    val installedStock: RootPackageState
+    val consent: RootDowngradeTarget
 )
 
 internal data class RootPayloadRestoreAttempt(
@@ -121,10 +121,12 @@ class RootMountTransactionCoordinator(
                 return@withLock null
             }
             val current = packageStateReader.read(packageName, userId)
-            val target = RootRestoreDowngradeTarget(
-                state.transactionId, state.stockSha256, state.patchedSha256, current.downgradeIdentity()
-            )
-            check(confirmation == null || confirmation == target) {
+            check(confirmation == null || (
+                confirmation.savedTransactionId == state.transactionId &&
+                    confirmation.savedStockSha256 == state.stockSha256 &&
+                    confirmation.savedPatchedSha256 == state.patchedSha256 &&
+                    confirmation.consent.installed == current.downgradeIdentity()
+                )) {
                 "The saved root mount or installed stock APK changed. Start repair again."
             }
             val installedStockMatches = matchesCommittedStock(state, current)
@@ -159,14 +161,17 @@ class RootMountTransactionCoordinator(
                         stockApks = files.drop(1),
                         expectedVersionName = state.versionName,
                         expectedStockVersionCode = state.versionCode,
-                        downgradeFallbackConfirmed = confirmation != null,
-                        downgradeFallbackStock = confirmation?.installedStock
+                        downgradeConsent = confirmation?.consent
                     ),
                     {}
                 )
                 RootPayloadRestoreAttempt(
                     result,
-                    target.takeIf { result is RootMountResult.RequiresDowngradeConfirmation }
+                    if (result is RootMountResult.RequiresDowngradeConfirmation) {
+                        RootRestoreDowngradeTarget(
+                            state.transactionId, state.stockSha256, state.patchedSha256, result.target
+                        )
+                    } else null
                 )
             } finally {
                 directory.deleteRecursively()
@@ -178,7 +183,7 @@ class RootMountTransactionCoordinator(
         copy(launcherResolvable = false, splitPaths = splitPaths.sorted())
 
     private fun verifyDowngradeFallbackStock(request: RootMountRequest, current: RootPackageState) {
-        val expected = request.downgradeFallbackStock ?: return
+        val expected = request.downgradeConsent?.fallbackStock ?: return
         check(current.downgradeIdentity() == expected) {
             "The installed stock APK changed after downgrade confirmation. Start repair again."
         }
@@ -963,6 +968,7 @@ class RootMountTransactionCoordinator(
             val legacyMigration = preparation.legacyMigration
             val journalPatchedArtifact = preparation.journalPatchedArtifact
             val reusableModuleState = preparation.reusableModuleState
+            downgradePrompt(request, preparation)?.let { return it }
             reconciliationScheduler.ensureScheduled(request.userId, request.packageName)
 
             journal = createJournal(
@@ -1167,6 +1173,24 @@ class RootMountTransactionCoordinator(
             }
 
             val initial = packageStateReader.read(request.packageName, request.userId)
+            request.downgradeConsent?.let { consent ->
+                val approved = consent.installed
+                val previous = previousCommitted
+                // Only a verified bind at this base can explain a change from patched to stock bytes.
+                val expected = if (previous != null && previous.active &&
+                    previous.stockPath == approved.basePath &&
+                    previous.patchedSha256 == approved.baseSha256 &&
+                    preflightMounts.any { it.mountPoint == approved.basePath }
+                ) {
+                    approved.copy(baseSha256 = previous.stockSha256)
+                } else {
+                    approved
+                }
+                check(initial.downgradeIdentity() == expected) {
+                    "The installed app changed after downgrade confirmation. Start the mount again."
+                }
+                verifyDowngradeFallbackStock(request, initial)
+            }
             check(initial.matchesSplits(initialMountedState.verifiedSplits())) {
                 "Installed split APKs changed after preflight; retry with the current package"
             }
@@ -1227,21 +1251,7 @@ class RootMountTransactionCoordinator(
                 if (!replacementProven) {
                     val afterRejectedReplacement = packageStateReader.read(request.packageName, request.userId)
                     stockChanged = packageRegistrationChanged(initial, afterRejectedReplacement)
-                    if (matchesRequestedStock(afterRejectedReplacement, requiredStock)) {
-                        val expectedAfterAmbiguousCommit = afterRejectedReplacement.copy(
-                            installed = true,
-                            versionName = requiredStock.versionName,
-                            versionCode = requiredStock.versionCode,
-                            signerSha256 = requiredStock.signerSha256,
-                            baseSha256 = requiredStock.sha256
-                        )
-                        val stableAfterAmbiguousCommit = runCatching {
-                            packageStateReader.waitForStable(expectedAfterAmbiguousCommit)
-                        }.getOrNull()
-                        replacementProven = stableAfterAmbiguousCommit?.let {
-                            matchesRequestedStock(it, requiredStock)
-                        } == true
-                    }
+                    replacementProven = verifyAmbiguousReplacement(afterRejectedReplacement, requiredStock)
                     if (!replacementProven && replacement is RootPackageReplaceResult.DowngradeRejected) {
                         verifyDowngradeFallbackStock(request, afterRejectedReplacement)
                     }
@@ -1254,7 +1264,7 @@ class RootMountTransactionCoordinator(
                     check(!initial.systemApp) {
                         "Automatic per-user removal is disabled for system-app downgrade recovery"
                     }
-                    if (!request.downgradeFallbackConfirmed) {
+                    if (request.downgradeConsent?.fallbackStock == null) {
                         val diagnosticId = "downgrade-${transactionId.take(8)}"
                         transactionStore.appendDiagnostic(
                             request.packageName,
@@ -1271,7 +1281,8 @@ class RootMountTransactionCoordinator(
                         )
                         if (recovery is RootMountResult.Failure) return recovery
                         return RootMountResult.RequiresDowngradeConfirmation(
-                            "Android rejected the in-place downgrade. Confirm keep-data uninstall/reinstall to continue."
+                            "Android rejected the in-place downgrade. Confirm keep-data uninstall/reinstall to continue.",
+                            requireNotNull(request.downgradeConsent).copy(fallbackStock = initial.downgradeIdentity())
                         )
                     }
                     persist { it.copy(registrationGap = true) }
@@ -1600,6 +1611,56 @@ class RootMountTransactionCoordinator(
         }
     }
 
+    private fun downgradePrompt(
+        request: RootMountRequest,
+        preparation: RootMountPreparation
+    ): RootMountResult.RequiresDowngradeConfirmation? {
+        val stock = preparation.stockArtifacts.singleOrNull()
+        val installed = preparation.initialMountedState
+        val consent = request.downgradeConsent
+        if (stock == null || request.operation !in MOUNTING_OPERATIONS || preparation.reusableModuleState != null ||
+            RootMountPolicy.classifyStockTransition(installed, stock) != RootMountPolicy.StockTransition.DOWNGRADE
+        ) {
+            check(consent == null) { "The stock transition changed. Start the mount again." }
+            return null
+        }
+        check(installed.packageName == request.packageName && installed.userId == request.userId) {
+            "The installed app does not match the requested package and user."
+        }
+        val target = RootDowngradeTarget(
+            installed.downgradeIdentity(),
+            stock.copy(path = ""),
+            requireNotNull(preparation.patchedArtifact).sha256
+        )
+        if (consent == null) {
+            return RootMountResult.RequiresDowngradeConfirmation(
+                "Mounting ${request.packageName} replaces ${target.installedVersion} with older stock " +
+                    "${target.stockVersion}. The older app may crash until you clear its data.",
+                target
+            )
+        }
+        check(consent.copy(fallbackStock = null) == target) {
+            "The installed app or selected APKs changed. Start the mount again."
+        }
+        return null
+    }
+
+    private suspend fun verifyAmbiguousReplacement(
+        observed: RootPackageState,
+        stock: RootArtifactState
+    ): Boolean {
+        if (!matchesRequestedStock(observed, stock)) return false
+        val expected = observed.copy(
+            installed = true,
+            versionName = stock.versionName,
+            versionCode = stock.versionCode,
+            signerSha256 = stock.signerSha256,
+            baseSha256 = stock.sha256
+        )
+        val stable = runCatchingPreservingCancellation { packageStateReader.waitForStable(expected) }.getOrNull()
+        return stable != null && matchesRequestedStock(stable, stock)
+    }
+
     private fun verifyStockTransition(
         request: RootMountRequest,
         initial: RootPackageState,
@@ -1608,8 +1669,10 @@ class RootMountTransactionCoordinator(
         previousCommitted: RootCommittedState?,
         legacyMigration: Boolean
     ): RootMountPolicy.StockTransition {
-        verifyDowngradeFallbackStock(request, initial)
         val stockTransition = RootMountPolicy.classifyStockTransition(initial, stock)
+        check((stockTransition == RootMountPolicy.StockTransition.DOWNGRADE) == (request.downgradeConsent != null)) {
+            "The stock transition changed. Start the mount again."
+        }
         if (stockTransition == RootMountPolicy.StockTransition.NONE && stock != null) {
             check(initial.baseSha256 == stock.sha256) {
                 "Same-version stock input does not match the unmounted installed stock APK"

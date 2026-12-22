@@ -145,6 +145,8 @@ data class BatchPatchItem(
     val optionDraft: Options? = null,
     // Preflight handled this missing input. Only ready items will run.
     val batchDownloadHandled: Boolean = false,
+    // A manual attachment pins the input for retry, not the patches resolved for that APK.
+    val hasExplicitInput: Boolean = false,
 ) {
     val batchDownloadFailed get() = batchDownloadHandled && input == null && state == BatchItemState.NEEDS_APK
     internal val canReviewBatchDownload get() = state == BatchItemState.MISSING_PATCHES && canEditPatches &&
@@ -349,7 +351,7 @@ internal fun interruptBatchItemInstall(
     }
 )
 
-private fun BatchRunState.installedDuringBatch(packageName: String): Boolean = items.any {
+internal fun BatchRunState.installedDuringBatch(packageName: String): Boolean = items.any {
     it.installOutcome == BatchInstallOutcome.INSTALLED &&
         (it.installedPackageName?.takeIf(String::isNotBlank) ?: it.packageName) == packageName
 }
@@ -509,6 +511,7 @@ data class BatchResultItemSnapshot(
     val preserveOnAttach: Boolean = false,
     val followsPickerDefaults: Boolean = false,
     val downloadScope: DownloadPatchScope? = null,
+    val hasExplicitInput: Boolean = false,
 )
 
 // Include source identities for options-only bundles without selecting any of their patches.

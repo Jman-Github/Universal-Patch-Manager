@@ -73,10 +73,11 @@
     <string name="bundle_version_suggested_label">Suggested version: %1$s</string>
     <string name="bundle_update_manual_available">Update available</string>
     <string name="bundle_update_manual_available_with_version">Update available: %1$s</string>
+    <string name="saved_app_patch_update">Patch changes for this app</string>
     <string name="saved_app_bundle_update_badge">Bundle update</string>
     <plurals name="saved_app_bundle_update_badge_quantity">
         <item quantity="one">Bundle update</item>
-        <item quantity="other">Bundle updates</item>
+        <item quantity="other">%1$d bundle updates</item>
     </plurals>
     <string name="patch_bundle_force_redownload_title">Force redownload</string>
     <string name="patch_bundle_force_redownload_description">Redownload %1$s and overwrite the local copy?</string>
@@ -377,7 +378,7 @@
     <string name="hide_main_tab_labels">Hide main tab labels</string>
     <string name="hide_main_tab_labels_description">Hide the text labels under the Apps, Patch Bundles, Patch Profiles, and Tools tab icons on the main screen</string>
     <string name="show_apps_tab_update_count">Show Apps tab update count</string>
-    <string name="show_apps_tab_update_count_description">Show the number of apps with patch bundle updates on the Apps tab</string>
+    <string name="show_apps_tab_update_count_description">Count only apps with patch changes on the Apps tab</string>
     <string name="show_bundles_tab_update_count">Show Patch Bundles tab update count</string>
     <string name="show_bundles_tab_update_count_description">Show the number of patch bundles with updates on the Patch Bundles tab</string>
     <string name="disable_main_tab_swipe">Disable main screen tab swipe gesture</string>
@@ -1037,7 +1038,7 @@ Patch profiles are not affected.</string>
     <string name="saved_apps_disable_overwrite_title">Always create a new saved app entry when patching</string>
     <string name="saved_apps_disable_overwrite_description">Prevent newly patched apps saved from the patcher from overwriting existing saved entries. When enabled, each new saved app created from the patcher gets a separate Apps tab entry</string>
     <string name="saved_apps_show_bundle_update_badges_title">Show saved app bundle update badges</string>
-    <string name="saved_apps_show_bundle_update_badges_description">Show a Bundle update badge on saved Apps cards when any applied patch bundle has a newer version</string>
+    <string name="saved_apps_show_bundle_update_badges_description">Highlight patch changes for each app and show other bundle updates separately</string>
     <plurals name="saved_app_patch_bundles_applied_quantity">
         <item quantity="one">%1$d patch bundle applied</item>
         <item quantity="other">%1$d patch bundles applied</item>
@@ -2917,4 +2918,9 @@ Details: %2$s</string>
     <string name="installer_conflict_system">%1$s is a system app. Removing it for this user leaves the system copy installed. Use a different package name or a supported root mount.</string>
     <string name="installer_conflict_profile">Android still has a record of %1$s outside this profile or has retained its data. Check other profiles and retained app data before retrying.</string>
     <string name="installer_conflict_permission">Another package already owns a permission declared by this APK. The Android installation details identify the conflicting permission or package.</string>
+    <string name="app_changes_since_version">%1$s changes since %2$s</string>
+    <string name="root_stock_downgrade_title">Install an older version?</string>
+    <string name="root_stock_downgrade_message">%1$s %2$s is installed. Mounting this patch will install the older stock version %3$s and keep your app data. The older version may not recognize that data and could crash until you clear it.</string>
+    <string name="apk_architecture_title">APK for another device</string>
+    <string name="apk_architecture_message">This APK contains native code for %1$s. This device supports %2$s. The patched app may not install or run here. Continue if you plan to use it on another device.</string>
 </resources>

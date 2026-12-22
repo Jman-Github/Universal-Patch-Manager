@@ -63,8 +63,35 @@ object SplitApkFiles {
         return names
     }
 
-    private const val MAX_ENTRY_BYTES = 2L * 1024 * 1024 * 1024
+    internal const val MAX_ENTRY_BYTES = 2L * 1024 * 1024 * 1024
     private const val MAX_TOTAL_BYTES = 8L * 1024 * 1024 * 1024
+
+    internal const val MAX_METADATA_BYTES = 4L * 1024L * 1024L * 1024L
+
+    private const val MAX_COMPRESSION_RATIO = 1_000L
+    private const val RATIO_CHECK_MIN_SIZE = 64L * 1024L * 1024L
+
+    internal fun requireSupportedSplitEntry(entry: ZipEntry) {
+        val name = entry.name
+        require(entry.size >= 0L && entry.compressedSize >= 0L) {
+            "Split archive contains unknown entry sizes."
+        }
+        require(entry.size <= MAX_ENTRY_BYTES) {
+            "Split APK entry exceeds the supported size limit: $name"
+        }
+        if (entry.size >= RATIO_CHECK_MIN_SIZE && entry.compressedSize > 0L) {
+            require(entry.size / entry.compressedSize <= MAX_COMPRESSION_RATIO) {
+                "Split archive contains a suspiciously compressed entry: $name"
+            }
+        }
+    }
+
+    internal fun checkedSplitTotal(previous: Long, entry: ZipEntry, limit: Long): Long {
+        require(entry.size in 0L..(limit - previous)) {
+            "Split archive exceeds the supported total size."
+        }
+        return previous + entry.size
+    }
 
     fun extract(
         source: File,
@@ -190,7 +217,12 @@ object SplitApkFiles {
             // Fingerprint the selected ZIP directory so cache hits need no nested reads. The
             // new marker also invalidates bases previously guessed from a module's filename.
             val digest = MessageDigest.getInstance("SHA-256")
+            // Even an unselected config may have DEX before its manifest. Bound the full
+            // module set before reading any of them or reusing a previously cached base.
+            var total = 0L
             for (entry in entries) {
+                requireSupportedSplitEntry(entry)
+                total = checkedSplitTotal(total, entry, MAX_METADATA_BYTES)
                 digest.update("${entry.name.length}:${entry.name}:${entry.size}:${entry.crc};".toByteArray(Charsets.UTF_8))
             }
             val identity = "manifest:" + digest.digest().joinToString("") { "%02x".format(it) }

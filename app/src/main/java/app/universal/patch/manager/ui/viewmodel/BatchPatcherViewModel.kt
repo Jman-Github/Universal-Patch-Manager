@@ -26,7 +26,6 @@ import app.universal.patch.manager.data.room.apps.downloaded.DownloadedApp
 import app.universal.patch.manager.domain.batch.BatchActivityRequest
 import app.universal.patch.manager.domain.batch.BatchFallbackInstallRequest
 import app.universal.patch.manager.domain.batch.BatchInstallPolicy
-import app.universal.patch.manager.domain.batch.BatchItemState
 import app.universal.patch.manager.domain.batch.BatchPatchCoordinator
 import app.universal.patch.manager.domain.batch.BatchPatchItem
 import app.universal.patch.manager.domain.batch.BatchPatchReview
@@ -34,6 +33,7 @@ import app.universal.patch.manager.domain.batch.BatchPlanRequestKey
 import app.universal.patch.manager.domain.batch.BatchRootDowngradeRequest
 import app.universal.patch.manager.domain.batch.BatchPhase
 import app.universal.patch.manager.domain.batch.BatchQueueOrigin
+import app.universal.patch.manager.domain.batch.ManualBatchPatchEntry
 import app.universal.patch.manager.domain.batch.ManualBatchPatchQueue
 import app.universal.patch.manager.domain.batch.PendingRequestRegistry
 import app.universal.patch.manager.domain.batch.batchPlanRequestKey
@@ -46,6 +46,7 @@ import app.universal.patch.manager.domain.installer.InstallerManager
 import app.universal.patch.manager.domain.installer.copyInstallPayloadTo
 import app.universal.patch.manager.domain.repository.DownloadedAppRepository
 import app.universal.patch.manager.domain.repository.DownloaderPluginRepository
+import app.universal.patch.manager.domain.storage.CacheCleanupGuard
 import app.universal.patch.manager.network.downloader.LoadedDownloaderPlugin
 import app.universal.patch.manager.network.downloader.ParceledDownloaderData
 import app.universal.patch.manager.patcher.logger.isVerbosePatcherExportLog
@@ -199,6 +200,7 @@ class BatchPatcherViewModel(
     pluginsRepository: DownloaderPluginRepository,
     private val downloadedAppRepository: DownloadedAppRepository
 ) : ViewModel() {
+    internal val architectureCheck = ApkArchitectureCheck(app.cacheDir)
     val state = coordinator.state
     val plugins = pluginsRepository.loadedPluginsFlow
     val downloadedApps = downloadedAppRepository.getAll()
@@ -226,21 +228,22 @@ class BatchPatcherViewModel(
     val requestStorageSelection = storageSelectionChannel.receiveAsFlow()
     private var initialized = false
     private var manualPlan = false
+    private val manualInputOwner = Any()
+    private var manualReviewRevision: Long? = null
     private val ownsManualQueue get() = manualPlan && state.value?.queueOrigin == BatchQueueOrigin.LIVE_MANUAL
+    internal val staleManualReview: Boolean
+        get() {
+            val current = state.value ?: return false
+            return current.queueOrigin == BatchQueueOrigin.LIVE_MANUAL &&
+                (current.phase == BatchPhase.PLANNING || current.phase == BatchPhase.PREFLIGHT) &&
+                manualQueue.withCurrentReview(manualReviewRevision) { true } != true
+        }
     private var activeRequestKey: BatchPlanRequestKey? = null
+    // Root Mount can still need the approved input after patching. Release it with the result.
     private val ownedWorkspacePaths = mutableSetOf<String>()
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     init {
-        viewModelScope.launch {
-            state.collect { snapshot ->
-                if (snapshot?.phase == BatchPhase.FINISHED) {
-                    snapshot.items
-                        .filter { it.state == BatchItemState.SUCCEEDED }
-                        .forEach { deleteOwnedInput(it.input) }
-                }
-            }
-        }
         viewModelScope.launch {
             coordinator.activityRequests.collect(::registerActivityRequest)
         }
@@ -368,7 +371,9 @@ class BatchPatcherViewModel(
             requestId = requestId
         )
         val current = state.value
-        val canOpen = current?.items?.none { it.saving } != false && canOpenBatchPlan(
+        val canOpen = if (manualQueue && staleManualReview) {
+            prepareStaleManualReview(allowResultOnly = true)
+        } else current?.items?.none { it.saving } != false && canOpenBatchPlan(
             current = current,
             currentRequestKey = activeRequestKey,
             requestedKey = requestedKey
@@ -394,7 +399,7 @@ class BatchPatcherViewModel(
         val current = state.value
         return activeRequestKey
             ?.takeIf {
-                current?.phase?.blocksBatchReplacement == true &&
+                current?.phase?.blocksBatchReplacement == true && !staleManualReview &&
                     it.matchesBatchPlanRequest(requestedKey)
             }
             ?.requestId
@@ -422,7 +427,7 @@ class BatchPatcherViewModel(
             state.value != null
         ) {
             if (startImmediately && state.value?.phase == BatchPhase.PREFLIGHT) {
-                coordinator.start()
+                start()
             }
             return
         }
@@ -437,7 +442,7 @@ class BatchPatcherViewModel(
             manualPlan = false
             activeRequestKey = requestKey
             if (startImmediately && existingState.phase == BatchPhase.PREFLIGHT) {
-                coordinator.start()
+                start()
             }
             return
         }
@@ -491,7 +496,7 @@ class BatchPatcherViewModel(
                 val planned = state.first {
                     it != null && it.phase != BatchPhase.PLANNING
                 }
-                if (planned?.phase == BatchPhase.PREFLIGHT) coordinator.start()
+                if (planned?.phase == BatchPhase.PREFLIGHT) start()
             }
         }
     }
@@ -501,7 +506,9 @@ class BatchPatcherViewModel(
         startImmediately: Boolean = false,
         requestId: String? = null
     ) {
-        val entries = manualQueue.snapshot()
+        // An earlier route cannot authorize starting a replacement queue.
+        if (staleManualReview && (startImmediately || !prepareStaleManualReview(allowResultOnly = false))) return
+        val (revision, entries) = manualQueue.reviewSnapshot()
         val entryPackages = entries.map { it.input.packageName }.distinct()
         // A restored navigation entry denotes its original queue, not whichever queue is live now.
         val packages = packageNames.ifEmpty { entryPackages }.distinct()
@@ -517,7 +524,7 @@ class BatchPatcherViewModel(
             state.value != null
         ) {
             if (startImmediately && state.value?.phase == BatchPhase.PREFLIGHT) {
-                coordinator.start()
+                start()
             }
             return
         }
@@ -531,7 +538,7 @@ class BatchPatcherViewModel(
             manualPlan = true
             activeRequestKey = requestKey
             if (startImmediately && existingState.phase == BatchPhase.PREFLIGHT) {
-                coordinator.start()
+                start()
             }
             return
         }
@@ -554,6 +561,7 @@ class BatchPatcherViewModel(
             )
             return
         }
+        manualReviewRevision = revision
         val accepted = handleBatchPlanRequestResult(
             coordinator.planManual(entries, requestId = requestId)
         ) {
@@ -566,26 +574,73 @@ class BatchPatcherViewModel(
                 val planned = state.first {
                     it != null && it.phase != BatchPhase.PLANNING
                 }
-                if (planned?.phase == BatchPhase.PREFLIGHT) coordinator.start()
+                if (planned?.phase == BatchPhase.PREFLIGHT && manualReviewRevision == revision &&
+                    activeRequestKey == requestKey
+                ) start()
             }
         }
     }
 
-    private fun attachmentItem(key: String?): BatchPatchItem? = state.value?.takeIf { it.phase == BatchPhase.PREFLIGHT }
+    private fun prepareStaleManualReview(allowResultOnly: Boolean): Boolean {
+        val current = state.value ?: return false
+        if (current.phase != BatchPhase.PREFLIGHT || current.items.any { it.saving } || pluginAction != null) return false
+        // A retry still owns the prior result. Allow navigation back to Save/Leave, not replacement.
+        if (current.resultBeforeRetry != null || current.unsavedPatchedItems.isNotEmpty()) {
+            return allowResultOnly && localAttachment == null
+        }
+        if (!clearPlan()) return false
+        dismissAttachSelector()
+        return true
+    }
+
+    private fun attachmentItem(key: String?): BatchPatchItem? = state.value
+        ?.takeIf { it.phase == BatchPhase.PREFLIGHT && !staleManualReview }
         ?.items?.firstOrNull { it.key == key && it.canAttachInput }
 
-    fun requestAttach(key: String) {
-        if (attachmentItem(key) == null) return
+    private var localAttachment by mutableStateOf<Job?>(null)
+    internal val inspectingAttachment: Boolean
+        get() = localAttachment != null && !applyingAttachment
+
+    internal var applyingAttachment by mutableStateOf(false)
+        private set
+
+    // The batch outlives its navigation entry. Only the entry that opened the picker
+    // can abandon an inspection, and only before the commit interlock takes over.
+    internal class AttachmentOwner(private val batch: BatchPatcherViewModel) : ViewModel() {
+        override fun onCleared() {
+            if (batch.attachmentOwner !== this) return
+            batch.attachmentOwner = null
+            // Close the selector too, so a late picker result cannot start ownerless work.
+            if (batch.pluginAction == null) batch.dismissAttachSelector()
+        }
+    }
+
+    private var attachmentOwner: AttachmentOwner? = null
+    private var attachmentEntry: ManualBatchPatchEntry? = null
+
+    internal fun requestAttach(key: String, owner: AttachmentOwner) {
+        if (localAttachment != null || attachmentItem(key) == null) return
         cancelPluginAction()
+        attachmentEntry = if (ownsManualQueue) {
+            manualQueue.withCurrentReview(manualReviewRevision) { entries ->
+                entries.firstOrNull { it.key == key }
+            } ?: return
+        } else null
+        attachmentOwner = owner
         attachTarget = key
     }
 
     fun dismissAttachSelector() {
+        if (applyingAttachment) return
+        attachmentOwner = null
+        attachmentEntry = null
+        localAttachment?.cancel()
         cancelPluginAction()
         attachTarget = null
     }
 
     fun requestLocalSelection() {
+        if (localAttachment != null) return
         storageSelectionChannel.trySend(Unit)
     }
 
@@ -599,38 +654,40 @@ class BatchPatcherViewModel(
 
     private fun attachPickedApk(copy: suspend () -> File) {
         val target = attachmentItem(attachTarget) ?: return
-        attachLocalApk(target, moveStagedCopy = true, resolveInput = copy)
+        attachLocalApk(target, stageInput = copy)
     }
 
     private fun attachLocalApk(
         target: BatchPatchItem,
-        moveStagedCopy: Boolean,
-        fallbackVersion: String? = null,
-        resolveInput: suspend () -> File
+        download: DownloadedApp? = null,
+        stageInput: suspend () -> File
     ) {
+        // A browser result can arrive while another pick is still being inspected.
+        if (localAttachment != null) return
+        val expectedEntry = attachmentEntry
+        cancelPluginAction()
         viewModelScope.launch {
+            localAttachment = coroutineContext[Job]
             var pending: File? = null
             try {
-                val local = withContext(Dispatchers.IO) {
-                    val source = resolveInput()
+                val staged = withContext(Dispatchers.IO) {
+                    val source = stageInput()
                     val checkCancelled = coroutineContext::ensureActive
                     val input = try {
                         SplitApkPreparer.prepareLocalInput(
                             source = source,
-                            workspace = fs.uiTempDir,
+                            workspace = fs.tempDir,
                             checkCancelled = checkCancelled,
-                            moveStagedCopy = moveStagedCopy,
+                            moveStagedCopy = true,
                             readPackage = pm::getPatchInputInfo
                         ) ?: throw IOException("Could not read selected APK")
                     } catch (error: Throwable) {
-                        if (moveStagedCopy) source.delete()
+                        source.delete()
                         throw error
                     }
                     // Register the final path before cancellation can discard the IO result.
-                    if (moveStagedCopy || input.file != source) {
-                        ownWorkspaceFile(input.file)
-                        pending = input.file
-                    }
+                    ownWorkspaceFile(input.file)
+                    pending = input.file
                     val info = input.standalonePackage ?: SplitArchiveDisplayResolver.resolvePackageInfo(
                         input.file, fs.tempDir, pm, checkCancelled
                     ) ?: throw IOException("Could not read split APK metadata")
@@ -638,12 +695,30 @@ class BatchPatcherViewModel(
                     if (info.packageName != target.packageName) throw IOException("APK does not match the batch app")
                     SelectedApp.Local(
                         packageName = info.packageName,
-                        version = info.versionName?.takeIf(String::isNotBlank) ?: fallbackVersion.orEmpty(),
+                        version = info.versionName?.takeIf(String::isNotBlank) ?: download?.version.orEmpty(),
                         file = input.file,
                         temporary = false,
                         versionCode = pm.getVersionCode(info)
                     )
                 }
+                if (attachmentItem(attachTarget) !== target || !architectureCheck.confirm(staged.file)) return@launch
+                coroutineContext.ensureActive()
+                if (attachmentItem(attachTarget) !== target) return@launch
+                // Room can commit usage before the caller resumes. Block dismissal through queue sync.
+                applyingAttachment = true
+                val approved = staged.file.promoteApprovedInput(fs.uiTempDir, "batch_input_") {
+                    ownWorkspaceFile(it, replacing = staged.file)
+                    pending = it
+                }
+                if (attachmentItem(attachTarget) !== target) return@launch
+                val local = staged.copy(file = approved)
+                if (download != null) {
+                    check(downloadedAppRepository.markUsedIfCurrent(download, local.file)) {
+                        "Downloaded APK changed during selection"
+                    }
+                    if (attachmentItem(attachTarget) !== target) return@launch
+                }
+                if (expectedEntry != null && manualQueue.entries.value.none { it === expectedEntry }) return@launch
                 val resolved = coordinator.attachSource(target, local)
                 if (resolved != null && resolved.input == null && target.input != null) {
                     if (coordinator.replacePreflightAttachment(resolved, target)) {
@@ -653,14 +728,19 @@ class BatchPatcherViewModel(
                 }
                 val owned = pending
                 pending = null // finishAttachment owns stale results and queue rollbacks.
-                finishAttachment(target, resolved, owned)
-                dismissAttachSelector()
+                finishAttachment(target, resolved, expectedEntry, owned)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 Log.e(TAG, "Failed to attach selected APK", error)
                 app.toast(app.getString(R.string.failed_to_load_apk))
             } finally {
+                if (applyingAttachment) {
+                    attachmentEntry = null
+                    attachTarget = null
+                    applyingAttachment = false
+                }
+                localAttachment = null
                 // The coordinator can fail while reconciling an already published row.
                 pending?.let { file ->
                     if (state.value?.items.orEmpty().none { (it.input as? SelectedApp.Local)?.file == file }) {
@@ -674,11 +754,10 @@ class BatchPatcherViewModel(
     fun selectDownloadedApp(downloadedApp: DownloadedApp) {
         val target = attachmentItem(attachTarget) ?: return
         if (downloadedApp.packageName != target.packageName) return
-        cancelPluginAction()
-        attachLocalApk(target, moveStagedCopy = false, fallbackVersion = downloadedApp.version) {
-            val file = downloadedAppRepository.getApkFileForApp(downloadedApp)
-            downloadedAppRepository.get(downloadedApp.packageName, downloadedApp.version, markUsed = true)
-            file
+        attachLocalApk(target, download = downloadedApp) {
+            CacheCleanupGuard.withCacheInUse {
+                copyToWorkspace(downloadedAppRepository.getApkFileForApp(downloadedApp))
+            }
         }
     }
 
@@ -695,8 +774,10 @@ class BatchPatcherViewModel(
     }
 
     fun searchUsingPlugin(plugin: LoadedDownloaderPlugin) {
+        if (localAttachment != null) return
         val target = attachmentItem(attachTarget)?.takeIf { it.canAttachDownloader } ?: return
         val packageName = target.packageName
+        val expectedEntry = attachmentEntry
         val requestedVersion = target.version
         cancelPluginAction()
         val actionToken = Any()
@@ -745,7 +826,7 @@ class BatchPatcherViewModel(
                     app.toast(app.getString(R.string.batch_patch_attach_build_apk))
                     return@launch
                 }
-                finishAttachment(target, resolved)
+                finishAttachment(target, resolved, expectedEntry)
             } catch (error: UserInteractionException.Activity) {
                 app.toast(error.message!!)
             } catch (error: CancellationException) {
@@ -756,6 +837,7 @@ class BatchPatcherViewModel(
             } finally {
                 if (isCurrentBatchPluginAction(pluginAction?.token, actionToken)) {
                     pluginAction = null
+                    attachmentEntry = null
                     attachTarget = null
                 }
             }
@@ -776,14 +858,14 @@ class BatchPatcherViewModel(
         pendingActivityRequests.fail(requestId, error)
     }
 
-    fun confirmRootDowngrade() {
-        val request = rootDowngradeRequest ?: return
+    internal fun confirmRootDowngrade(request: BatchRootDowngradeRequest) {
+        if (rootDowngradeRequest !== request) return
         rootDowngradeRequest = null
         request.completion.complete(true)
     }
 
-    fun dismissRootDowngrade() {
-        val request = rootDowngradeRequest ?: return
+    internal fun dismissRootDowngrade(request: BatchRootDowngradeRequest) {
+        if (rootDowngradeRequest !== request) return
         rootDowngradeRequest = null
         request.completion.complete(false)
     }
@@ -806,9 +888,17 @@ class BatchPatcherViewModel(
     fun setPolicy(policy: BatchInstallPolicy) = coordinator.setPolicy(policy)
     fun reorder(keys: List<String>) {
         coordinator.reorder(keys)
-        if (ownsManualQueue) manualQueue.reorder(keys)
+        if (ownsManualQueue) manualQueue.withCurrentReview(manualReviewRevision) { manualQueue.reorder(keys) }
     }
-    fun start() = coordinator.start()
+    fun start() {
+        if (localAttachment != null) return
+        if (state.value?.queueOrigin == BatchQueueOrigin.LIVE_MANUAL) {
+            manualQueue.withCurrentReview(manualReviewRevision) {
+                if (state.value?.phase == BatchPhase.PREFLIGHT) manualQueue.retainReviewInputs(manualInputOwner)
+                coordinator.start()
+            }
+        } else coordinator.start()
+    }
     fun install(key: String) = coordinator.install(key)
     fun installWithToken(key: String, token: InstallerManager.Token) =
         coordinator.install(key, token)
@@ -1046,19 +1136,26 @@ class BatchPatcherViewModel(
         val plan = state.value ?: return
         val item = plan.items.firstOrNull { it.key == key } ?: return
         if (plan.phase != BatchPhase.PREFLIGHT || !item.canEditPatches) return
-        if (editingReview !== item.patchReview) return
+        if (editingReview !== item.patchReview || staleManualReview) return
         coordinator.updateConfiguration(key, selection, options, followsDefaults,
             edit.remainingPendingOptions(item.pendingMorpheOptions), editingReview, allowUniversal)
         if (ownsManualQueue) {
             val updated = state.value?.items?.firstOrNull { it.key == key } ?: return
-            manualQueue.updateConfiguration(key, updated.selection, updated.requestOptions, updated.preserveOnAttach,
-                updated.pendingMorpheOptions, updated.downloadScope)
+            manualQueue.withCurrentReview(manualReviewRevision) {
+                manualQueue.updateConfiguration(key, updated.selection, updated.requestOptions, updated.preserveOnAttach,
+                    updated.pendingMorpheOptions, updated.downloadScope)
+            }
         }
     }
 
     fun retryFailed() {
         coordinator.retryFailed(
-            manualEntries = if (ownsManualQueue) manualQueue.snapshot() else null
+            manualEntries = if (ownsManualQueue) {
+                manualQueue.withCurrentReview(manualReviewRevision) {
+                    manualQueue.retainReviewInputs(manualInputOwner)
+                    it.toList()
+                }
+            } else null
         )
     }
 
@@ -1078,7 +1175,7 @@ class BatchPatcherViewModel(
     }
 
     fun leave(onLeave: () -> Unit) {
-        if (!clearPlan()) return
+        if (!clearPlan(explicitLeave = true)) return
         cancelPluginAction()
         attachTarget = null
         onLeave()
@@ -1086,16 +1183,23 @@ class BatchPatcherViewModel(
 
     fun clear() { clearPlan() }
 
-    private fun clearPlan(): Boolean {
-        if (!coordinator.clear()) return false
+    private fun clearPlan(explicitLeave: Boolean = false): Boolean {
+        // A new route may show the previous result, but only Save or Leave can discard it.
+        val current = state.value
+        if (!explicitLeave && current?.phase == BatchPhase.FINISHED &&
+            !current.scheduled && current.unsavedPatchedItems.isNotEmpty()
+        ) return false
+        if (localAttachment != null || !coordinator.clear()) return false
         resetPlanState()
         cleanupOwnedWorkspaceFiles()
         return true
     }
 
     private fun resetPlanState() {
+        manualQueue.releaseReviewInputs(manualInputOwner)
         initialized = false
         manualPlan = false
+        manualReviewRevision = null
         activeRequestKey = null
     }
 
@@ -1115,30 +1219,38 @@ class BatchPatcherViewModel(
 
     private suspend fun copyToWorkspace(extension: String?, open: () -> InputStream?): File {
         val suffix = extension?.lowercase()?.takeIf { it in APK_FILE_EXTENSIONS } ?: "apk"
-        val target = File.createTempFile("batch_input_", ".$suffix", fs.uiTempDir)
+        val target = File.createTempFile("batch_input_", ".$suffix", fs.tempDir)
         try {
             val stream = open() ?: throw IOException("Could not open selected APK")
             stream.use { input -> target.outputStream().use { input.copyInstallPayloadTo(it) } }
             if (target.length() == 0L) throw IOException("Selected APK is empty")
-            return target
+            return target.materializeStagedInput(fs.tempDir)
         } catch (error: Throwable) {
             target.delete()
             throw error
         }
     }
 
-    private suspend fun finishAttachment(target: BatchPatchItem, resolved: BatchPatchItem?, copied: File? = null) {
+    private suspend fun finishAttachment(
+        target: BatchPatchItem,
+        resolved: BatchPatchItem?,
+        expectedEntry: ManualBatchPatchEntry?,
+        copied: File? = null,
+    ) {
         if (copied != null && resolved?.input == null) deleteOwnedFile(copied)
         if (resolved == null) return // Stale result: the old input can still be needed by a worker.
-        try {
-            syncManualQueueEntry(resolved, copied)
+        val retained = try {
+            syncManualQueueEntry(resolved, expectedEntry, copied)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            // Restore only our own update. A worker or a newer attachment may already use the file.
-            if (coordinator.replacePreflightAttachment(resolved, target)) copied?.let(::deleteOwnedFile)
             Log.e(TAG, "Could not retain batch attachment", error)
             app.toast(app.getString(R.string.failed_to_load_apk))
+            false
+        }
+        if (!retained) {
+            // Restore only our own update. A worker or a newer attachment may already use the file.
+            if (coordinator.replacePreflightAttachment(resolved, target)) copied?.let(::deleteOwnedFile)
             return
         }
         deleteOwnedInput(target.input, except = (resolved.input as? SelectedApp.Local)?.file)
@@ -1146,10 +1258,12 @@ class BatchPatcherViewModel(
 
     private suspend fun syncManualQueueEntry(
         item: BatchPatchItem,
-        ownedFile: File? = null
-    ) {
-        if (!ownsManualQueue) return
-        val input = item.input ?: return
+        expectedEntry: ManualBatchPatchEntry?,
+        ownedFile: File?,
+    ): Boolean {
+        if (expectedEntry == null) return !ownsManualQueue
+        if (!ownsManualQueue || staleManualReview) return false
+        val input = item.input ?: return true
         val queueInput = if (
             input is SelectedApp.Local &&
             ownedFile != null &&
@@ -1160,7 +1274,8 @@ class BatchPatcherViewModel(
             input
         }
         // Replace this item's own entry, keeping its signature workflow and saved-app source.
-        manualQueue.upsert(
+        return manualQueue.upsert(
+            expectedEntry = expectedEntry,
             input = queueInput,
             selection = item.selection,
             options = item.requestOptions,
@@ -1174,8 +1289,9 @@ class BatchPatcherViewModel(
         )
     }
 
-    private fun ownWorkspaceFile(file: File) {
+    private fun ownWorkspaceFile(file: File, replacing: File? = null) {
         synchronized(ownedWorkspacePaths) {
+            if (replacing != null) ownedWorkspacePaths.remove(canonicalPath(replacing))
             ownedWorkspacePaths += canonicalPath(file)
         }
     }
@@ -1213,10 +1329,13 @@ class BatchPatcherViewModel(
         pendingActivityRequests.cancelAll(
             ActivityResult(Activity.RESULT_CANCELED, null)
         )
+        val pendingAttachment = localAttachment
         cleanupScope.launch {
             try {
+                pendingAttachment?.join()
                 coordinator.shutdown()
             } finally {
+                manualQueue.releaseReviewInputs(manualInputOwner)
                 cleanupOwnedWorkspaceFiles()
             }
         }

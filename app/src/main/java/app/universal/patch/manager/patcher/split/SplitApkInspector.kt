@@ -19,6 +19,7 @@ object SplitApkInspector {
         validateEntryName: (String) -> Unit = {},
         validateEntry: (ZipEntry) -> Unit = {},
         requireBase: Boolean = true,
+        checkTotalSize: Boolean = false,
         checkCancelled: () -> Unit = {}
     ): ExtractedApk? {
         require(maxExtractedBytes >= 0L) { "Invalid extracted APK size limit." }
@@ -47,6 +48,7 @@ object SplitApkInspector {
                     ZipFile(source).use { zip ->
                         validateArchiveEntries(
                             entries = zip.entries().asSequence(),
+                            checkTotalSize = checkTotalSize,
                             selectedEntries = selectedEntries,
                             maxArchiveEntries = maxArchiveEntries,
                             validateEntryName = validateEntryName,
@@ -278,6 +280,7 @@ object SplitApkInspector {
 
     private fun validateArchiveEntries(
         entries: Sequence<ZipEntry>,
+        checkTotalSize: Boolean,
         selectedEntries: Set<String>,
         maxArchiveEntries: Int,
         validateEntryName: (String) -> Unit,
@@ -287,6 +290,7 @@ object SplitApkInspector {
         val exactNames = HashSet<String>()
         val apkNames = HashSet<String>()
         var entryCount = 0
+        var totalBytes = 0L
         entries.forEach { entry ->
             checkCancelled()
             entryCount++
@@ -299,6 +303,9 @@ object SplitApkInspector {
                 "Duplicate ZIP entry: ${entry.name}"
             }
             if (!entry.isDirectory && entry.name in selectedEntries) {
+                // Count only modules the worker will extract, not standalone alternatives.
+                // The streaming fallback enforces its own byte limit in BoundedSplitZipStream.
+                if (checkTotalSize) totalBytes = SplitApkPreparer.checkedSplitTotal(totalBytes, entry)
                 require(apkNames.add(entry.name.substringAfterLast('/').uppercase(Locale.ROOT))) {
                     "Duplicate APK entry: ${entry.name}"
                 }

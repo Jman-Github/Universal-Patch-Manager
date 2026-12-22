@@ -32,7 +32,31 @@ submission = source[source.index("    private suspend fun launchWorker("):source
 back = source[source.index("    fun onBack(cleanupLocalInput: Boolean)"):source.index("\n    fun isDeviceRooted()")]
 # Android Main is replaced with the fixture's single-thread event loop.
 back = back.replace("Dispatchers.Main.immediate", "dispatcher")
+selection = source[source.index("    val currentSelectedApp:"):source.index("    fun currentSelectionSnapshot()")]
+cleanup = source[source.index("    private fun hasTemporaryLocalInput()"):source.index("    private suspend fun awaitWorkToFinish(")]
+worker_input = source[source.index("        val selectedForRun = when"):source.index("        val resolvedPreparedInput = preparedInput", source.index("        val selectedForRun = when"))]
+callback = source.split("            setInputFile = ", 1)[1].split(",\n            handleStartActivityRequest =", 1)[0]
+callback = callback.replace("Dispatchers.Main", "dispatcher")
+setup = (manager / "ui/viewmodel/SelectedAppInfoViewModel.kt").read_text(encoding="utf-8")
+ownership = setup[setup.index("internal object ApprovedLocalInputs"):setup.index("internal fun selectionRecommendedVersion(")]
+tracking = setup[setup.index("    private fun trackApprovedInput("):setup.index("    override fun onCleared()", setup.index("    private fun trackApprovedInput("))]
+release_input = setup[setup.index("    private fun releaseApprovedInput("):setup.index("    var options: Options")]
+release_paths = setup[setup.index("        (_selectedApp as? SelectedApp.Local)", setup.index("    override fun onCleared()")):setup.index("        temporaryLocalCleanupPaths.clear()")]
+split_input = source[source.index("        val localInput = (input.selectedApp as? SelectedApp.Local)"):source.index("        val resolvedSplitEntryNames = if (")]
+input_state = source[source.index("    private var inputFile:"):source.index("    // The worker may delete a temporary download")]
+input_state = input_state.replace("private var inputFile", "var inputFile").replace("by savedStateHandle.saveableVar()", "= null")
+activity = (manager / "MainActivity.kt").read_text(encoding="utf-8").split("fun leavePatcher(", 1)[1]
+assert "patcherVm.onBack(cleanupLocalInput)" in activity.split("PatcherScreen(", 1)[0]
+for route, cleanup_flag in [("onBackClick", "false"), ("onReviewSelection", "false"), ("onBackToDashboard", "true")]:
+    block = activity.split(f"{route} = {{", 1)[1].split("\n                }", 1)[0]
+    assert f"leavePatcher(cleanupLocalInput = {cleanup_flag})" in block
+    if cleanup_flag == "false":
+        assert "selectedAppInfoVm.updateSelectedApp(app)" in block
 fixture = """
+import app.universal.patch.manager.data.platform.SharedApkFiles
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -48,7 +72,12 @@ typealias PatchSelection = Unit
 typealias Options = Unit
 class ParcelUuid(val uuid: UUID)
 typealias PatcherWorkerProgressSnapshot = Unit
-class DownloadResult(val cleanup: (() -> Unit)?)
+class DownloadResult(val file: File, val needsSplit: Boolean, val merged: Boolean = false, val cleanup: (() -> Unit)? = null)
+object SplitApkPreparer {
+    fun splitApkEntryNames(file: File) = ZipFile(file).use { zip ->
+        zip.entries().asSequence().map { it.name }.filter { it.endsWith(".apk") }.toSet()
+    }
+}
 open class Worker<A>(val id: UUID)
 class PatcherWorker(id: UUID) : Worker<PatcherWorker.Args>(id) {
     class Args(val preparedInput: DownloadResult?) : AutoCloseable {
@@ -104,7 +133,23 @@ class WorkManager(val repository: Repository) {
     }
     fun cancelUniqueWork(name: String) { error("Expected cancellation by ID") }
 }
-class Filesystem { fun deleteRepatchInputStagingFile(path: String?) {} }
+sealed interface SelectedApp {
+    object Search : SelectedApp
+    object Download : SelectedApp
+    data class Local(val file: File, val temporary: Boolean) : SelectedApp
+}
+""" + ownership + """
+class ManualSetup {
+    private val temporaryLocalCleanupPaths = linkedSetOf<String>()
+    private var inputSubmission: Job? = null
+""" + tracking + release_input + """
+    fun clearAfterHandoff(_selectedApp: SelectedApp) {
+        trackApprovedInput(_selectedApp)
+""" + release_paths + """
+    }
+}
+class Input(val selectedApp: SelectedApp)
+class Filesystem(val tempDir: File) { fun deleteRepatchInputStagingFile(path: String?) {} }
 class Fixture(val dispatcher: CoroutineDispatcher, val root: File) {
     val workerRepository = Repository()
     val workManager = workerRepository.workManager
@@ -124,11 +169,11 @@ class Fixture(val dispatcher: CoroutineDispatcher, val root: File) {
     var patcherWorkerId: ParcelUuid? = null
     var disposals = 0
     val preparedFile = root.resolve(UUID.randomUUID().toString()).apply { parentFile.mkdirs(); writeText("apk") }
-    var preparedInput: DownloadResult? = DownloadResult { disposals++; check(preparedFile.delete()) }
+    var preparedInput: DownloadResult? = DownloadResult(preparedFile, false) { disposals++; check(preparedFile.delete()) }
     var preparedInputIncludesDownload = true
     var selectedSplitConfiguration: Any? = Any()
     var patchedRepatchSourcePath: String? = null
-    val fs = Filesystem()
+    val fs = Filesystem(root.resolve(UUID.randomUUID().toString()).apply { mkdirs() })
     val tempDir = root.resolve(UUID.randomUUID().toString()).apply { mkdirs() }
     suspend fun buildWorkerArgs(selection: PatchSelection, options: Options): PatcherWorker.Args {
         argsStarted.complete(Unit)
@@ -146,7 +191,30 @@ class Fixture(val dispatcher: CoroutineDispatcher, val root: File) {
         preparedInput = null
         cleaned.complete(Unit)
     }
-    fun cleanupTemporaryLocalInput() {}
+    val input = Input(SelectedApp.Local(root.resolve(UUID.randomUUID().toString()), temporary = true))
+""" + source[source.index("    private val selectedApp = input.selectedApp"):source.index("    val packageName = selectedApp.packageName")] + """
+""" + input_state + """
+    var prePatchDownloadProgress: Any? = null
+    fun startWorker(): Nothing = error("Expected split selection")
+    fun resolveInputBeforePatching(): Nothing = error("Expected a local input")
+    suspend fun prepareSplit() {
+        preparedInput = null
+""" + split_input + """
+    }
+    val forceKeepLocalInput = false
+    fun updateSplitStepRequirement(file: File, needsSplitOverride: Boolean, merged: Boolean) {}
+    var afterCopy: () -> Unit = {}
+    fun File.copyTo(target: File, overwrite: Boolean): File {
+        target.writeBytes(readBytes())
+        afterCopy()
+        return target
+    }
+    suspend fun receiveLocalFile() {
+""" + worker_input + """
+        val receive: suspend (File, Boolean, Boolean) -> Unit = """ + callback + """
+        receive(SharedApkFiles.resolve((selectedForRun as SelectedApp.Local).file), false, false)
+    }
+""" + selection + cleanup + """
     suspend fun awaitWorkToFinish(id: UUID) { workFinished.await() }
     suspend fun submit() = launchWorker(Unit, Unit)
     // PRODUCTION_METHODS
@@ -218,7 +286,7 @@ fun main(args: Array<String>) = runBlocking {
             check(claimed.disposals == 1 && !claimed.preparedFile.exists())
 
             val retained = ready()
-            retained.preparedInput = DownloadResult(null)
+            retained.preparedInput = DownloadResult(retained.preparedFile, false)
             val retainedId = retained.submit()
             check(!retained.workerRepository.cancelUniqueWork(name, UUID.randomUUID()))
             check(retained.workerRepository.workerInputs.containsKey(retainedId))
@@ -316,19 +384,130 @@ fun main(args: Array<String>) = runBlocking {
             check(!installing.cleaned.isCompleted)
             releaseInstaller.complete(Unit)
             withTimeout(3000) { installing.cleaned.await() }
+            println("PASS: Back during startup/preparation, worker ownership, and confirmed/unconfirmed enqueue cancellation")
+
+            val failures = mutableListOf<String>()
+            for (mode in listOf("return", "cancel-active", "cancel-copy", "fallback", "same-file", "dashboard")) {
+                val run = ready()
+                val original = (run.input.selectedApp as SelectedApp.Local).file.apply { writeText("approved") }
+                if (mode == "same-file") run.inputFile = original
+                if (mode == "cancel-copy") {
+                    val job = launch(start = CoroutineStart.LAZY) { run.receiveLocalFile() }
+                    run.afterCopy = { job.cancel() }
+                    job.start()
+                    job.join()
+                    check(job.isCancelled)
+                } else {
+                    run.receiveLocalFile()
+                    val copy = checkNotNull(run.inputFile)
+                    check((copy == original) == (mode == "same-file") && copy.readText() == "approved")
+                }
+                if (mode == "fallback") check(original.delete())
+                val handoff = run.currentSelectedApp as SelectedApp.Local
+                val returned = handoff.file
+                check(returned == if (mode == "fallback") run.inputFile else original)
+                if (mode == "cancel-active") {
+                    run.patcherWorkerId = ParcelUuid(UUID.randomUUID())
+                    PatcherWorkspaceGate.mutex.lock()
+                }
+                run.onBack(mode == "dashboard")
+                if (mode == "cancel-active") {
+                    withTimeout(3000) { run.workManager.cancelled.await() }
+                    run.workFinished.complete(Unit)
+                    yield()
+                    check(!run.cleaned.isCompleted && run.inputFile!!.isFile && original.isFile)
+                    PatcherWorkspaceGate.mutex.unlock()
+                }
+                withTimeout(3000) { run.cleaned.await() }
+                PatcherWorkspaceGate.withWorkspace { }
+                if (mode == "dashboard") check(!original.exists()) else check(returned.readText() == "approved")
+                val expected = if (mode == "fallback") listOf(returned) else emptyList()
+                if (run.fs.tempDir.listFiles()!!.toList() != expected) {
+                    println("FAIL: $mode redundant worker input")
+                    failures += mode
+                } else println("PASS: $mode")
+                if (mode == "fallback") {
+                    ManualSetup().clearAfterHandoff(handoff)
+                    check(!returned.exists())
+                }
+            }
+            for (mode in listOf("back", "review", "cancel-active", "dashboard", "worker-copy", "fallback")) {
+                val run = ready()
+                val staged = (run.input.selectedApp as SelectedApp.Local).file
+                val owners = run.root.resolve(UUID.randomUUID().toString()).apply { mkdirs() }
+                val archive = owners.resolve("source.apks")
+                ZipOutputStream(archive.outputStream()).use { out ->
+                    for (entry in listOf("base.apk", "config.en.apk")) {
+                        out.putNextEntry(ZipEntry(entry))
+                        out.write(entry.toByteArray())
+                        out.closeEntry()
+                    }
+                }
+                val bytes = archive.readBytes()
+                val others = listOf(owners.resolve("download.apks"), owners.resolve("saved.apks"))
+                SharedApkFiles.copy(archive, others.first(), listOf(owners))
+                SharedApkFiles.copy(others.first(), others.last(), listOf(owners))
+                others.first().copyTo(staged)
+                val blob = SharedApkFiles.resolve(staged)
+                check(blob != staged && blob.extension == "apks" && blob.readBytes().contentEquals(bytes))
+                check(others.all { it.isFile && SharedApkFiles.resolve(it) == blob })
+                if (mode == "worker-copy") {
+                    run.receiveLocalFile()
+                    val copy = checkNotNull(run.inputFile)
+                    check(copy != blob && copy.readBytes().contentEquals(bytes))
+                    run.receiveLocalFile()
+                    check(run.inputFile == copy)
+                } else {
+                    run.prepareSplit()
+                    check(run.inputFile == blob && run.preparedInput?.file == blob)
+                    if (mode == "review") {
+                        run.preparedInput = null // Worker took the prepared input before Review.
+                        run.receiveLocalFile() // Retry reuses the already resolved file.
+                        check(run.inputFile == blob)
+                    }
+                }
+                check(staged.isFile && blob.isFile)
+                if (mode == "fallback") check(staged.delete())
+                val handoff = run.currentSelectedApp as SelectedApp.Local
+                val returned = handoff.file
+                check(returned == if (mode == "fallback") blob else staged)
+                if (mode == "cancel-active") run.patcherWorkerId = ParcelUuid(UUID.randomUUID())
+                run.onBack(mode == "dashboard")
+                if (mode == "cancel-active") {
+                    withTimeout(3000) { run.workManager.cancelled.await() }
+                    check(!run.cleaned.isCompleted && staged.isFile && blob.isFile)
+                    run.workFinished.complete(Unit)
+                }
+                withTimeout(3000) { run.cleaned.await() }
+                PatcherWorkspaceGate.withWorkspace { }
+                check(run.fs.tempDir.listFiles()!!.isEmpty())
+                check(staged.exists() == (mode != "dashboard" && mode != "fallback"))
+                if (mode == "fallback") {
+                    check(blob.isFile)
+                    ManualSetup().clearAfterHandoff(handoff)
+                }
+                val retained = if (mode == "dashboard" || mode == "fallback") others else others + returned
+                if (!retained.all { it.isFile && SharedApkFiles.resolve(it) == blob && blob.isFile && blob.readBytes().contentEquals(bytes) }) {
+                    println("FAIL: pooled-$mode shared archive lost")
+                    failures += "pooled-$mode"
+                } else println("PASS: pooled-$mode")
+            }
+            check(failures.isEmpty()) { failures }
         }
     }
-    println("PASS: Back during startup/preparation, worker ownership, and confirmed/unconfirmed enqueue cancellation")
 }
 """.replace("    // PRODUCTION_METHODS", confirmation + "\n" + submission + "\n" + back)
-(ROOT / "build").mkdir(exist_ok=True)
-with tempfile.TemporaryDirectory(prefix="patcher-startup-cancel-", dir=ROOT / "build") as temporary:
+scratch = ROOT / "build/devupdate"
+scratch.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix="patcher-startup-cancel-", dir=scratch) as temporary:
     work = Path(temporary)
     harness = work / "Main.kt"
     harness.write_text(fixture, encoding="utf-8")
     classes = work / "classes"
     subprocess.run(list(map(str, [JAVA, "-cp", cp(compiler),
         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect",
-        "-jvm-target", "17", "-classpath", cp(deps), "-d", classes, harness])), check=True, timeout=90)
-    subprocess.run(list(map(str, [JAVA, "-cp", cp([classes] + deps), "MainKt", work / "files"])),
-        check=True, timeout=20)
+        "-jvm-target", "17", "-classpath", cp(deps), "-d", classes, harness,
+        manager / "data/platform/SharedApkFiles.kt"])), check=True, timeout=90)
+    results = [subprocess.run([JAVA, *flags, f"-Djava.io.tmpdir={work}", "-cp", cp([classes] + deps),
+                               "MainKt", work / "files"], timeout=20).returncode for flags in ([], ["-ea"])]
+    assert results == [0, 0], results

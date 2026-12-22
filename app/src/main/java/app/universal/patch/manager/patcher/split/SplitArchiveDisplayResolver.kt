@@ -12,6 +12,7 @@ import android.os.Build
 import app.universal.patch.manager.util.PM
 import java.io.File
 import java.util.UUID
+import java.util.zip.ZipFile
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +34,7 @@ object SplitArchiveDisplayResolver {
             source = source,
             workspace = workspace,
             maxExtractedBytes = SplitApkPreparer.MAX_EXTRACTED_ENTRY_BYTES,
+            checkTotalSize = true,
             maxArchiveEntries = SplitApkPreparer.MAX_ARCHIVE_ENTRIES,
             validateEntryName = SplitApkPreparer::requireSafeArchiveEntryName,
             requireBase = true,
@@ -107,7 +109,9 @@ object SplitArchiveDisplayResolver {
     ): List<File> {
         val names = SplitApkPreparer.splitApkEntryNames(source, checkCancelled = checkCancelled)
         if (names.isEmpty()) return emptyList()
-        val baseName = SplitManifestInspector.archiveOrder(source, names, checkCancelled).first()
+        val baseName = ZipFile(source).use { zip ->
+            SplitApkPreparer.checkedArchiveOrder(zip, names, checkCancelled).first()
+        }
         val base = names.single { it.substringAfterLast('/') == baseName }
         val selected = linkedSetOf(base).apply { addAll(matchingConfigs(names)) }
         val files = SplitApkFiles.extract(source, extractionDir, selected).associateBy(File::getName)

@@ -22,6 +22,33 @@ class ExternalBundleMetadataTest {
         fileHash = "sha256:example", isPrerelease = true
     )
 
+    @Test fun iconLookupOnlyUpdatesTheSidecarItRead() {
+        val directory = Files.createTempDirectory("bundle-icon-race-").toFile()
+        val store = ExternalBundleMetadataStore
+        val old = "https://${ExternalBundlesEndpoints.STABLE_HOST}/api/v1/bundle/42"
+        val target = requireNotNull(ExternalBundlesEndpoints.latestBundleUrl(snapshot.apiHost, snapshot.sourceUrl, true))
+        val legacy = snapshot.toExternalBundleMetadata().copy(
+            apiHost = ExternalBundlesEndpoints.STABLE_HOST, bundleId = 42, iconUrl = null, ownerAvatarUrl = null
+        )
+        try {
+            store.write(directory, legacy)
+            store.updateIcons(directory, legacy, snapshot.iconUrl, snapshot.ownerAvatarUrl)
+            assertEquals(legacy.copy(iconUrl = snapshot.iconUrl, ownerAvatarUrl = snapshot.ownerAvatarUrl), store.read(directory))
+
+            store.writeMigration(directory, snapshot.toExternalBundleMetadata(), 10, old, target)
+            val migrated = requireNotNull(store.read(directory))
+            store.updateIcons(directory, legacy, "stale", "stale")
+            assertTrue(store.matchesMigration(directory, 10, old, target))
+            assertEquals(migrated, store.read(directory))
+            store.clear(directory)
+            store.updateIcons(directory, migrated, "stale", "stale")
+            assertNull(store.read(directory))
+        } finally {
+            store.clear(directory)
+            directory.delete()
+        }
+    }
+
     @Test fun persistedRegistryMetadataRetainsIconsWithoutAnotherLookup() {
         val directory = Files.createTempDirectory("bundle-metadata-icons-").toFile()
         try {
@@ -96,6 +123,74 @@ class ExternalBundleMetadataTest {
         }
     }
 
+    @Test fun explicitMigrationRequiresExactLegacyTargetAfterRestart() {
+        val directory = Files.createTempDirectory("bundle-explicit-migration-").toFile()
+        val store = ExternalBundleMetadataStore
+        val target = requireNotNull(ExternalBundlesEndpoints.latestBundleUrl(snapshot.apiHost, snapshot.sourceUrl, true))
+        val old = target.replace(ExternalBundlesEndpoints.REGISTRY_HOST, ExternalBundlesEndpoints.STABLE_HOST)
+        val metadata = snapshot.toExternalBundleMetadata()
+        try {
+            store.write(directory, metadata)
+            assertNull(store.read(directory)?.numericMigration)
+            for (invalid in listOf(old.replace("github.com", "gitlab.com"), old.replace("latest", "v1"),
+                old.replace("channel=prerelease", "channel=stable"))) {
+                assertFailsWith<IllegalArgumentException> { store.writeMigration(directory, metadata, 10, invalid, target) }
+            }
+            store.writeMigration(directory, metadata, 10, old, target)
+            val file = directory.resolve("external_bundle.json")
+            val persisted = file.readBytes()
+            store.clear(directory)
+            file.writeBytes(persisted)
+            assertEquals(NumericDiscoveryMigration(10, old, target), store.read(directory)?.numericMigration)
+            store.write(directory, metadata.copy(bundleId = 456))
+            assertTrue(store.matchesMigration(directory, 10, old, target))
+        } finally {
+            store.clear(directory)
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun preservedMetadataKeepsMigrationProofAfterColdRead() {
+        val directory = Files.createTempDirectory("bundle-preserved-migration-").toFile()
+        val store = ExternalBundleMetadataStore
+        val metadata = snapshot.toExternalBundleMetadata()
+        val legacy = "https://${ExternalBundlesEndpoints.DEV_HOST}/api/v1/bundle/crimera/piko/latest?prerelease=true"
+        val target = requireNotNull(ExternalBundlesEndpoints.latestBundleUrl(snapshot.apiHost, snapshot.sourceUrl, true))
+        try {
+            store.writeMigration(directory, metadata, 10, legacy, target)
+            val expected = metadata.copy(numericMigration = NumericDiscoveryMigration(10, legacy, target))
+            assertEquals(expected, store.read(directory))
+            val cold = ExternalBundleMetadataStore.read(directory)
+            assertEquals(expected, cold)
+            assertTrue(store.matchesMigration(directory, 10, legacy, target))
+            assertFalse(store.matchesMigration(directory, 10, legacy.replace("latest", "v1"), target))
+            assertFalse(store.matchesMigration(directory, 11, legacy, target))
+            assertEquals(metadata.sourceUrl, cold?.sourceUrl)
+            assertEquals(metadata.ownerName, cold?.ownerName)
+            assertEquals(metadata.isPrerelease, cold?.isPrerelease)
+        } finally {
+            store.clear(directory)
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun pathMigrationRejectsDifferentGitLabPathCase() {
+        val directory = Files.createTempDirectory("bundle-path-case-").toFile()
+        val old = "https://${ExternalBundlesEndpoints.DEV_HOST}/api/v1/bundle/crimera/piko/latest?prerelease=true"
+        val target = requireNotNull(ExternalBundlesEndpoints.latestBundleUrl(snapshot.apiHost,
+            "https://gitlab.com/crimera/piko", true))
+        val metadata = snapshot.copy(sourceUrl = "http://gitlab.com/Crimera/Piko.git/").toExternalBundleMetadata()
+        try {
+            assertFailsWith<IllegalArgumentException> {
+                ExternalBundleMetadataStore.writeMigration(directory, metadata, 10, old, target)
+            }
+            assertNull(ExternalBundleMetadataStore.read(directory))
+        } finally {
+            ExternalBundleMetadataStore.clear(directory)
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun repositoryPathMigrationRequiresMatchingRegistryMetadataAndTarget() {
         val directory = Files.createTempDirectory("bundle-path-migration-").toFile()
         val store = ExternalBundleMetadataStore
@@ -120,7 +215,7 @@ class ExternalBundleMetadataTest {
                 assertFailsWith<IllegalArgumentException>(url) { store.writeMigration(directory, invalid, 10, old, url) }
             }
             store.writeMigration(directory, metadata, 10, old, endpoint)
-            val next = metadata.copy(bundleId = 567, sourceUrl = "http://gitlab.com/Crimera/Piko.git/")
+            val next = metadata.copy(bundleId = 567, sourceUrl = "HTTP://GitLab.COM/crimera/piko.git/")
             store.write(directory, next)
             val file = directory.resolve("external_bundle.json")
             val persisted = file.readBytes()
@@ -164,5 +259,60 @@ class ExternalBundleMetadataTest {
         val metadata = snapshot.copy(downloadUrl = null)
             .toExternalBundleMetadata(fallbackDownloadUrl = "https://example.com/fallback.rvp")
         assertEquals("https://example.com/fallback.rvp", metadata.downloadUrl)
+    }
+
+    @Test fun retainedLegacySelectionRequiresExactEndpointSourceAndChannel() {
+        val directory = Files.createTempDirectory("bundle-retained-legacy-").toFile()
+        val store = ExternalBundleMetadataStore
+        val legacy = "https://${ExternalBundlesEndpoints.DEV_HOST}/api/v1/bundle/crimera/piko/latest?prerelease=true"
+        val registry = requireNotNull(
+            ExternalBundlesEndpoints.latestBundleUrl(snapshot.apiHost, snapshot.sourceUrl, true)
+        )
+        try {
+            for (host in listOf(ExternalBundlesEndpoints.REGISTRY_HOST, ExternalBundlesEndpoints.DEV_HOST)) {
+                store.write(directory, snapshot.toExternalBundleMetadata().copy(apiHost = host))
+                val plain = requireNotNull(store.read(directory))
+                assertTrue(store.retainsLegacySelection(directory, 10, legacy, plain))
+            }
+            val plain = requireNotNull(store.read(directory))
+            assertTrue(store.retainsLegacySelection(directory, 10, legacy, plain.copy(apiHost = null)))
+            assertFalse(store.retainsLegacySelection(directory, 10, legacy, plain.copy(apiHost = ExternalBundlesEndpoints.STABLE_HOST)))
+            assertFalse(store.retainsLegacySelection(directory, 10, legacy, plain.copy(isPrerelease = false)))
+            assertFalse(store.retainsLegacySelection(directory, 10, legacy,
+                plain.copy(sourceUrl = "https://github.com/crimera/other")))
+
+            val numeric = "https://${ExternalBundlesEndpoints.DEV_HOST}/bundles/id?id=123"
+            val numericMetadata = snapshot.toExternalBundleMetadata().copy(apiHost = ExternalBundlesEndpoints.DEV_HOST)
+            store.write(directory, numericMetadata)
+            val numericSaved = requireNotNull(store.read(directory))
+            assertTrue(store.retainsLegacySelection(directory, 10, numeric, numericSaved))
+            assertFalse(store.retainsLegacySelection(directory, 10, numeric, numericSaved.copy(bundleId = 456)))
+            assertFalse(store.retainsLegacySelection(directory, 10, numeric,
+                numericSaved.copy(apiHost = ExternalBundlesEndpoints.STABLE_HOST)))
+
+            store.writeMigration(directory, snapshot.toExternalBundleMetadata(), 10, legacy, registry)
+            val migrated = requireNotNull(store.read(directory))
+            assertTrue(store.retainsLegacySelection(directory, 10, registry, migrated))
+            assertTrue(store.retainsLegacySelection(directory, 10, legacy, migrated))
+            assertFalse(store.retainsLegacySelection(directory, 11, registry, migrated))
+            assertFalse(store.retainsLegacySelection(directory, 10,
+                registry.replace("channel=prerelease", "channel=stable"), migrated))
+
+            val file = directory.resolve("external_bundle.json")
+            val persisted = file.readBytes()
+            store.clear(directory)
+            file.writeBytes(persisted)
+            assertFalse(store.retainsLegacySelection(directory, 10, registry, migrated))
+            val cold = requireNotNull(store.read(directory))
+            assertTrue(store.retainsLegacySelection(directory, 10, registry, cold))
+            store.clear(directory)
+            store.write(directory, cold)
+            val unproven = requireNotNull(store.read(directory))
+            assertNull(unproven.numericMigration)
+            assertFalse(store.retainsLegacySelection(directory, 10, registry, unproven))
+        } finally {
+            store.clear(directory)
+            directory.deleteRecursively()
+        }
     }
 }

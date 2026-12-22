@@ -1,5 +1,7 @@
 package app.universal.patch.manager.domain.bundles
 
+import app.universal.patch.manager.patcher.patch.ReseamBundleFormat
+import app.universal.patch.manager.patcher.reseam.ReseamRuntimeBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -15,6 +17,19 @@ class LocalPatchBundle(
     directory: File,
     enabled: Boolean
 ) : PatchBundleSource(name, uid, displayName, createdAt, updatedAt, error, directory, enabled) {
+    private fun publishLocal(file: File) {
+        if (ReseamBundleFormat.isBundle(file)) {
+            // The runtime checks the signer beside the archive, not in the shared import cache.
+            if (hasInstalled()) ReseamRuntimeBridge.loadMetadata(file.absolutePath)
+        } else {
+            require(!directory.resolve("reseam-signer").exists() && !ReseamBundleFormat.isCandidate(file)) {
+                "Expected a signed Reseam bundle."
+            }
+            requireBundleDex(file, "Patch bundle")
+        }
+        publishBundle(file)
+    }
+
     suspend fun replace(
         patches: InputStream,
         totalBytes: Long? = null,
@@ -34,7 +49,7 @@ class LocalPatchBundle(
                         onProgress?.invoke(readTotal, totalBytes)
                     }
                 }
-                publishBundle(staging)
+                publishLocal(staging)
             } finally {
                 staging.delete()
             }
@@ -46,9 +61,12 @@ class LocalPatchBundle(
         totalBytes: Long? = null,
         onProgress: ((bytesRead: Long, totalBytes: Long?) -> Unit)? = null
     ): Boolean = withContext(Dispatchers.IO) {
+        if (tempFile.parentFile != directory && ReseamBundleFormat.isBundle(tempFile)) {
+            return@withContext false // Copy into this source's staging directory first.
+        }
         val length = tempFile.length()
         try {
-            publishBundle(tempFile)
+            publishLocal(tempFile)
         } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
             return@withContext false
         }

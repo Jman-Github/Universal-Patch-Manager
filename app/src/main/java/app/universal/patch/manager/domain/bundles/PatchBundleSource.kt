@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.util.jar.JarFile
 
 /**
  * A [PatchBundle] source.
@@ -71,7 +72,9 @@ sealed class PatchBundleSource(
         return File.createTempFile(STAGING_PREFIX, ".tmp", directory)
     }
 
-    private val signingPin get() = directory.resolve(SIGNING_PIN_FILE)
+    protected fun <T> withPublicationLock(block: () -> T): T = synchronized(publishLock, block)
+
+    protected val signingPin get() = directory.resolve(SIGNING_PIN_FILE)
     protected val installedRepositoryKey get() = directory.resolve("installed-repository.sha256")
     internal val installedGitLabReleaseFile get() = directory.resolve("installed-gitlab-release")
 
@@ -82,6 +85,24 @@ sealed class PatchBundleSource(
     internal fun resetTrustedSigner() = synchronized(publishLock) {
         directory.mkdirs()
         signingPin.writeText("")
+    }
+
+    protected fun requireBundleDex(file: File, description: String) {
+        JarFile(file).use { jar ->
+            val entries = jar.entries()
+            var hasDexEntry = false
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (entry.isDirectory || !entry.name.endsWith(".dex", ignoreCase = true)) continue
+                hasDexEntry = true
+                if (entry.size <= 0L) {
+                    throw IOException("$description contains empty dex entries")
+                }
+            }
+            if (!hasDexEntry) {
+                throw IOException("$description is missing dex entries")
+            }
+        }
     }
 
     protected fun publishBundle(candidate: File, gitLabRelease: String? = null) {

@@ -73,8 +73,18 @@ class ManualBatchPatchQueue internal constructor(
     private val mutableEntries = MutableStateFlow<List<ManualBatchPatchEntry>>(emptyList())
     val entries = mutableEntries.asStateFlow()
     private val ownedSourcePaths = mutableSetOf<String>()
+    private val retainedSourcePaths = mutableMapOf<Any, MutableSet<String>>()
+    private val retainedOptionPaths = mutableMapOf<Any, MutableSet<String>>()
     private var queueGeneration = 0L
+    // Submissions invalidate a retained review. Its own edits, reorder and checked attachments do not.
+    private var reviewRevision = 0L
 
+    internal fun reviewSnapshot() = synchronized(lock) { reviewRevision to mutableEntries.value.toList() }
+
+    internal fun <T> withCurrentReview(revision: Long?, action: (List<ManualBatchPatchEntry>) -> T): T? =
+        synchronized(lock) { if (revision == reviewRevision) action(mutableEntries.value) else null }
+
+    /** An attachment must replace the exact entry selected before inspection, never a reused key. */
     suspend fun upsert(
         input: SelectedApp,
         selection: PatchSelection,
@@ -86,9 +96,10 @@ class ManualBatchPatchQueue internal constructor(
         pendingMorpheOptions: PatchProfilePayload? = null,
         preserveOnAttach: Boolean = true,
         downloadScope: DownloadPatchScope? = null,
-    ) {
+        expectedEntry: ManualBatchPatchEntry? = null,
+    ): Boolean {
         val generationAtStart = synchronized(lock) { queueGeneration }
-        withContext(Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             // A dispatcher switch can discard a successfully copied result on cancellation.
             // Stage and transfer ownership in one context; until publication we own cleanup.
             val context = coroutineContext
@@ -97,7 +108,7 @@ class ManualBatchPatchQueue internal constructor(
             try {
                 synchronized(lock) {
                     context.ensureActive()
-                    if (generationAtStart != queueGeneration) return@synchronized
+                    if (generationAtStart != queueGeneration) return@synchronized false
                     val current = mutableEntries.value
                     val queuedSelection = selection.filterValues { it.isNotEmpty() }
                     val index = manualBatchEntryIndex(
@@ -107,6 +118,7 @@ class ManualBatchPatchQueue internal constructor(
                         queuedSelection
                     )
                     val previous = current.getOrNull(index)
+                    if (expectedEntry != null && previous !== expectedEntry) return@synchronized false
                     val replacement = ManualBatchPatchEntry(
                         input = preparedInput,
                         selection = queuedSelection,
@@ -121,6 +133,7 @@ class ManualBatchPatchQueue internal constructor(
                             ?: key
                             ?: nextManualBatchEntryKey(current, preparedInput.packageName),
                     )
+                    if (expectedEntry == null) reviewRevision++
                     mutableEntries.value = if (previous == null) {
                         current + replacement
                     } else {
@@ -130,6 +143,7 @@ class ManualBatchPatchQueue internal constructor(
                     published = true
                     deleteOwnedInput(previous?.input)
                     reconcileOptions()
+                    true
                 }
             } finally {
                 if (!published) ownedPath?.let { File(it).delete() }
@@ -166,6 +180,7 @@ class ManualBatchPatchQueue internal constructor(
     fun remove(key: String) {
         synchronized(lock) {
             val previous = mutableEntries.value.firstOrNull { it.key == key }
+            if (previous != null) reviewRevision++
             mutableEntries.value = mutableEntries.value.filterNot { it.key == key }
             deleteOwnedInput(previous?.input)
             reconcileOptions()
@@ -175,12 +190,10 @@ class ManualBatchPatchQueue internal constructor(
     fun clear() {
         synchronized(lock) {
             queueGeneration++
+            reviewRevision++
             mutableEntries.value = emptyList()
-            ownedSourcePaths.toList().forEach { path ->
-                runCatching { File(path).delete() }
-            }
-            ownedSourcePaths.clear()
-            optionOwnership.reconcile(emptySet())
+            ownedSourcePaths.toList().forEach(::deleteIfUnused)
+            reconcileOptions()
         }
     }
 
@@ -201,20 +214,43 @@ class ManualBatchPatchQueue internal constructor(
         }
     }
 
+    private fun queuedOptionPaths() = mutableEntries.value.flatMapTo(mutableSetOf()) { entry ->
+        inputPaths(listOf(entry.options, entry.pendingMorpheOptions))
+    }
+
     private fun reconcileOptions() {
-        val referenced = mutableEntries.value
-            .flatMapTo(mutableSetOf()) { entry ->
-                inputPaths(listOf(entry.options, entry.pendingMorpheOptions))
-            }
+        val referenced = queuedOptionPaths()
+        retainedOptionPaths.values.forEach { referenced.addAll(it) }
         optionOwnership.reconcile(referenced)
     }
 
-    private fun deleteOwnedInput(input: SelectedApp?) {
-        fun pathOf(app: SelectedApp?) = (app as? SelectedApp.Local)?.file?.let { file ->
-            runCatching(file::getCanonicalPath).getOrElse { file.absolutePath }
+    // The selector can replace rows while a later worker still needs their APKs and option files.
+    internal fun retainReviewInputs(owner: Any) = synchronized(lock) {
+        retainedOptionPaths.getOrPut(owner) { mutableSetOf() }.addAll(queuedOptionPaths())
+        val retained = retainedSourcePaths.getOrPut(owner) { mutableSetOf() }
+        mutableEntries.value.forEach { entry ->
+            pathOf(entry.input)?.takeIf { it in ownedSourcePaths }?.let(retained::add)
         }
-        val path = pathOf(input) ?: return
-        if (path !in ownedSourcePaths || mutableEntries.value.any { pathOf(it.input) == path }) return
+    }
+
+    internal fun releaseReviewInputs(owner: Any) {
+        synchronized(lock) {
+            retainedSourcePaths.remove(owner)?.forEach(::deleteIfUnused)
+            if (retainedOptionPaths.remove(owner) != null) reconcileOptions()
+        }
+    }
+
+    private fun pathOf(app: SelectedApp?) = (app as? SelectedApp.Local)?.file?.let { file ->
+        runCatching(file::getCanonicalPath).getOrElse { file.absolutePath }
+    }
+
+    private fun deleteOwnedInput(input: SelectedApp?) {
+        pathOf(input)?.let(::deleteIfUnused)
+    }
+
+    private fun deleteIfUnused(path: String) {
+        if (path !in ownedSourcePaths || retainedSourcePaths.values.any { path in it } ||
+            mutableEntries.value.any { pathOf(it.input) == path }) return
         val file = File(path)
         if (file.delete() || !file.exists()) ownedSourcePaths.remove(path)
     }
