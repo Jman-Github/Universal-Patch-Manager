@@ -74,6 +74,7 @@ import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.a
 import app.universal.patch.manager.data.platform.NetworkInfo
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.domain.repository.PatchBundleRepository.DisplayNameUpdateResult
+import app.universal.patch.manager.domain.manager.GitLabCredentialReadException
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.ui.component.ConfirmDialog
 import app.universal.patch.manager.ui.component.TextInputDialog
@@ -124,7 +125,7 @@ fun BundleItem(
     var showBundleChangelog by rememberSaveable { mutableStateOf(false) }
     var showBundleChangelogHistory by rememberSaveable { mutableStateOf(false) }
     var changelogHistoryRefreshKey by remember { mutableStateOf(0) }
-    var changelogHistory by remember(src.uid, src.asRemoteOrNull?.endpoint) {
+    var changelogHistory by remember(src.uid, src.asRemoteOrNull?.endpoint, showBundleChangelogHistory) {
         mutableStateOf<List<PatchBundleChangelogEntry>>(emptyList())
     }
     var changelogHistoryLoading by remember { mutableStateOf(false) }
@@ -286,14 +287,6 @@ fun BundleItem(
         )
     }
 
-    val displayVersion = src.version
-    val installedSignature = remoteSource?.installedVersionSignature
-    val manualUpdateBadge = manualUpdateInfo?.takeIf { info ->
-        val latest = info.latestVersion
-        val baseline = installedSignature ?: displayVersion
-        !latest.isNullOrBlank() && baseline != null && latest != baseline
-    }
-
     LaunchedEffect(
         showBundleChangelogHistory, historicalChangelogSource,
         src.uid, src.updatedAt, changelogHistoryRefreshKey
@@ -301,12 +294,14 @@ fun BundleItem(
         if (showBundleChangelogHistory && historicalChangelogSource != null) {
             changelogHistoryLoading = true
             changelogHistoryError = null
+            changelogHistory = emptyList()
             try {
                 changelogHistory = bundleRepo.getChangelogHistory(src)
                 changelogHistory = bundleRepo.synchronizeChangelogHistory(historicalChangelogSource)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                if (error is GitLabCredentialReadException) changelogHistory = emptyList()
                 changelogHistoryError = error
             } finally {
                 changelogHistoryLoading = false
@@ -343,7 +338,7 @@ fun BundleItem(
                 Triple(Icons.Outlined.ErrorOutline, stringResource(R.string.patches_error), true)
             is PatchBundleSource.State.Missing ->
                 Triple(Icons.Outlined.Warning, stringResource(R.string.patches_missing), true)
-            is PatchBundleSource.State.Available -> manualUpdateBadge?.let {
+            is PatchBundleSource.State.Available -> manualUpdateInfo?.let {
                 Triple(Icons.Outlined.Update, stringResource(R.string.bundle_update_manual_available), false)
             }
         }
@@ -535,14 +530,14 @@ fun BundleItem(
                     )
                 }
 
-                manualUpdateBadge?.let { info ->
+                manualUpdateInfo?.let { info ->
                     val label = info.latestVersion?.takeUnless { it.isBlank() }?.let { version ->
                         stringResource(R.string.bundle_update_manual_available_with_version, version)
                     } ?: stringResource(R.string.bundle_update_manual_available)
                     BundleMetaPill(text = label, enabled = src.enabled, isAccent = true)
                 }
 
-    val showUpdate = manualUpdateBadge != null || src.asRemoteOrNull != null
+    val showUpdate = manualUpdateInfo != null || src.asRemoteOrNull != null
     val actionScrollState = rememberScrollState()
     val actionOrderPref by prefs.patchBundleActionOrder.getAsState()
     val hiddenActionsPref by prefs.patchBundleHiddenActions.getAsState()

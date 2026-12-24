@@ -2,6 +2,8 @@ package app.universal.patch.manager.domain.bundles
 
 import app.universal.patch.manager.network.dto.GitHubRelease
 import kotlinx.datetime.Instant
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 internal fun PatchBundleChangelogEntry.isSameRelease(other: PatchBundleChangelogEntry): Boolean {
     val left = version.normalizedChangelogVersion()
@@ -15,6 +17,10 @@ internal fun PatchBundleChangelogEntry.isSameRelease(other: PatchBundleChangelog
         publishedAtMillis == other.publishedAtMillis &&
         description.trim() == other.description.trim()
 }
+
+// A shared release key is not enough. The public row must match every field except visibility.
+internal fun PatchBundleChangelogEntry.matchesPublicEntry(other: PatchBundleChangelogEntry): Boolean =
+    other.gitLabNotesPublic == true && copy(gitLabNotesPublic = true) == other
 
 internal fun mergePatchBundleChangelogs(
     current: List<PatchBundleChangelogEntry>,
@@ -30,13 +36,22 @@ internal fun mergePatchBundleChangelogs(
             val previous = merged[index]
             val useIncomingDescription = candidate.description.isNotBlank() &&
                 (candidate.hasReleaseBody || !previous.hasReleaseBody || previous.description.isBlank())
-            merged[index] = candidate.copy(
-                version = candidate.version.ifBlank { previous.version },
-                description = if (useIncomingDescription) candidate.description else previous.description,
-                hasReleaseBody = if (useIncomingDescription) candidate.hasReleaseBody else previous.hasReleaseBody,
-                publishedAtMillis = candidate.publishedAtMillis ?: previous.publishedAtMillis,
-                pageUrl = candidate.pageUrl?.takeIf { it.isNotBlank() } ?: previous.pageUrl
-            )
+            val notes = if (useIncomingDescription) candidate else previous
+            val other = if (useIncomingDescription) previous else candidate
+            merged[index] = when {
+                previous.gitLabNotesPublic == candidate.gitLabNotesPublic -> {
+                    // Migration checks the exact tag and page together. Neither can come from a different row.
+                    val published = candidate.publishedAtMillis ?: previous.publishedAtMillis
+                    if (notes.hasReleaseBody) notes.copy(publishedAtMillis = published)
+                    else notes.copy(
+                        version = candidate.version.ifBlank { previous.version },
+                        publishedAtMillis = published,
+                        pageUrl = candidate.pageUrl?.takeIf { it.isNotBlank() } ?: previous.pageUrl
+                    )
+                }
+                notes.matchesPublicEntry(other) -> other
+                else -> notes
+            }
         }
     }
     return merged.sortedByDescending { it.publishedAtMillis ?: Long.MIN_VALUE }
@@ -59,7 +74,12 @@ internal fun GitHubRelease.toChangelogEntry(repoUrl: String): PatchBundleChangel
         publishedAtMillis = (publishedAt ?: createdAt)?.let {
             runCatching { Instant.parse(it).toEpochMilliseconds() }.getOrNull()
         },
-        pageUrl = "${repoUrl.removeSuffix("/")}/releases/tag/$tagName",
+        pageUrl = gitHubReleasePage(repoUrl, tagName),
         hasReleaseBody = notes.isNotEmpty()
     )
+}
+
+internal fun gitHubReleasePage(repoUrl: String, tag: String): String {
+    val encoded = URLEncoder.encode(tag, StandardCharsets.UTF_8.name()).replace("+", "%20")
+    return "${repoUrl.removeSuffix("/")}/releases/tag/$encoded"
 }

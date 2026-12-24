@@ -1137,7 +1137,7 @@ class RootMountTransactionCoordinatorTest {
                 fixture.request(
                     RootMountOperation.REPLACE_STOCK_AND_MOUNT,
                     patched = patched.first,
-                    stock = stock.first
+                    stock = stock.first, allowInPlace = true
                 )
             )
         }
@@ -1853,6 +1853,203 @@ class RootMountTransactionCoordinatorTest {
     }
 
     @Test
+    fun `older stock waits for consent before any mount mutation`() = runBlocking {
+        val fixture = Fixture()
+        val stock = fixture.artifact("stock-v1.apk", 1, "stock-1")
+        val patched = fixture.artifact("patched-v1.apk", 1, "patched-1")
+        val request = fixture.request(RootMountOperation.REPLACE_STOCK_AND_MOUNT, patched.first, stock.first)
+
+        val result = fixture.coordinator.execute(request)
+
+        assertEquals(emptyList<Boolean>(), fixture.installer.replaceCalls)
+        assertIs<RootMountResult.RequiresDowngradeConfirmation>(result)
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertEquals(0, fixture.reader.stopChecks)
+        assertEquals(0, fixture.verifier.removeCalls)
+        assertEquals(0, fixture.module.stockSnapshotCalls)
+        assertEquals(0, fixture.installer.uninstallCalls)
+        assertEquals(1, fixture.lock.releaseCalls)
+    }
+
+    @Test
+    fun `in-place downgrade rejects different stock bytes on the post-cleanup read`() = runBlocking {
+        val fixture = Fixture()
+        val request = fixture.olderStockRequest()
+        val prompt = assertIs<RootMountResult.RequiresDowngradeConfirmation>(fixture.coordinator.execute(request))
+        fixture.verifier.onRemove = { fixture.reader.state = fixture.rawState(2, "other-stock") }
+
+        val result = fixture.coordinator.execute(request.copy(downgradeConsent = prompt.target))
+
+        fixture.assertNoStockMutation(result)
+        assertEquals(fixture.rawState(2, "other-stock"), fixture.reader.state)
+    }
+
+    @Test
+    fun `fallback confirmation rejects different stock bytes on the post-cleanup read`() = runBlocking {
+        val fixture = Fixture()
+        val request = fixture.olderStockRequest()
+        val prompt = assertIs<RootMountResult.RequiresDowngradeConfirmation>(fixture.coordinator.execute(request))
+        fixture.installer.replaceResults.add(
+            RootPackageReplaceResult.DowngradeRejected(IllegalStateException("downgrade rejected"))
+        )
+        val fallback = assertIs<RootMountResult.RequiresDowngradeConfirmation>(
+            fixture.coordinator.execute(request.copy(downgradeConsent = prompt.target))
+        )
+        assertEquals(listOf(true), fixture.installer.replaceCalls)
+        fixture.verifier.onRemove = { fixture.reader.state = fixture.rawState(2, "other-stock") }
+
+        val result = fixture.coordinator.execute(request.copy(downgradeConsent = fallback.target))
+
+        assertFalse(result is RootMountResult.Success)
+        assertEquals(fixture.rawState(2, "other-stock"), fixture.reader.state)
+        assertEquals(listOf(true), fixture.installer.replaceCalls)
+        assertEquals(0, fixture.installer.uninstallCalls)
+    }
+
+    @Test
+    fun `archive restore rejects different stock bytes after approved preflight`() = runBlocking {
+        val fixture = Fixture()
+        val previous = committed(fixture.rawState(1, "stock-1")).copy(active = false, status = "REPATCH_REQUIRED")
+        fixture.store.committed = previous
+        fixture.module.inactiveSnapshotHash = previous.patchedSha256
+        fixture.module.restoreFiles = listOf(
+            fixture.artifact("patched-v1.apk", 1, "previous-patched").first,
+            fixture.artifact("stock-v1.apk", 1, "stock-1").first
+        )
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val attempt = requireNotNull(fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache))
+            val target = requireNotNull(attempt.downgradeTarget)
+            fixture.verifier.onRemove = { fixture.reader.state = fixture.rawState(2, "other-stock") }
+
+            val restored = requireNotNull(fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache, target))
+
+            fixture.assertNoStockMutation(restored.result)
+            assertEquals(fixture.rawState(2, "other-stock"), fixture.reader.state)
+            assertTrue(cache.listFiles().orEmpty().isEmpty())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `downgrade accepts verified bind removal exposing committed stock`() = runBlocking {
+        val fixture = mountedDowngradeFixture(defaultState())
+        fixture.installer.onReplace = { _, _ -> fixture.reader.state = fixture.rawState(1, "stock-1") }
+
+        assertIs<RootMountResult.Success>(fixture.approveOlderStock())
+        assertEquals(listOf(true), fixture.installer.replaceCalls)
+        assertEquals(0, fixture.installer.uninstallCalls)
+    }
+
+    @Test
+    fun `downgrade rejects unexpected raw bytes beneath a verified bind`() = runBlocking {
+        val fixture = mountedDowngradeFixture(defaultState().copy(baseSha256 = testSha256("other-stock")))
+
+        fixture.assertNoStockMutation(fixture.approveOlderStock())
+    }
+
+    private fun mountedDowngradeFixture(raw: RootPackageState): Fixture {
+        val previous = committed(defaultState())
+        val fixture = Fixture(defaultState().copy(baseSha256 = previous.patchedSha256))
+        fixture.store.committed = previous
+        fixture.module.snapshotHash = previous.patchedSha256
+        fixture.verifier.mounts += MountInfoEntry(
+            mountId = 1, parentId = 0, root = "/", mountPoint = previous.stockPath,
+            options = setOf("rw"), fileSystem = "ext4", source = previous.patchedPath, superOptions = setOf("rw")
+        )
+        fixture.verifier.onRemove = {
+            fixture.verifier.mounts.clear()
+            fixture.reader.state = raw
+        }
+        return fixture
+    }
+
+    private fun Fixture.olderStockRequest() = request(
+        RootMountOperation.REPLACE_STOCK_AND_MOUNT,
+        artifact("patched-v1.apk", 1, "patched-1").first,
+        artifact("stock-v1.apk", 1, "stock-1").first
+    )
+
+    private suspend fun Fixture.approveOlderStock(): RootMountResult {
+        val request = olderStockRequest()
+        val prompt = assertIs<RootMountResult.RequiresDowngradeConfirmation>(coordinator.execute(request))
+        return coordinator.execute(request.copy(downgradeConsent = prompt.target))
+    }
+
+    private fun Fixture.assertNoStockMutation(result: RootMountResult) {
+        assertTrue(verifier.removeCalls > 0)
+        assertEquals(emptyList<Boolean>(), installer.replaceCalls)
+        assertEquals(0, installer.uninstallCalls)
+        assertEquals(0, module.stockSnapshotCalls)
+        assertEquals(0, module.stageCalls)
+        assertFalse(result is RootMountResult.Success)
+    }
+
+    @Test
+    fun `stock consent is limited to the approved installed version and verified payloads`() = runBlocking {
+        val fixture = Fixture()
+        val stock = fixture.artifact("stock-v1.apk", 1, "stock-1")
+        val patched = fixture.artifact("patched-v1.apk", 1, "patched-1")
+        val request = fixture.request(RootMountOperation.REPLACE_STOCK_AND_MOUNT, patched.first, stock.first)
+        val prompt = assertIs<RootMountResult.RequiresDowngradeConfirmation>(fixture.coordinator.execute(request))
+        assertEquals(null, prompt.target.fallbackStock)
+        val approved = request.copy(downgradeConsent = prompt.target)
+        fixture.reader.state = fixture.rawState(3, "stock-3")
+        assertIs<RootMountResult.Failure>(fixture.coordinator.execute(approved))
+        fixture.reader.state = fixture.initial
+        val changed = fixture.artifact("other.apk", 1, "different").first
+        assertIs<RootMountResult.Failure>(fixture.coordinator.execute(approved.copy(stockApks = listOf(changed))))
+        assertIs<RootMountResult.Failure>(fixture.coordinator.execute(approved.copy(patchedApk = changed)))
+        assertTrue(fixture.store.activeWrites.isEmpty())
+        assertTrue(fixture.installer.replaceCalls.isEmpty())
+        fixture.installer.onReplace = { _, _ -> fixture.reader.state = fixture.rawState(1, "stock-1") }
+        assertIs<RootMountResult.Success>(fixture.coordinator.execute(approved))
+        assertEquals(listOf(true), fixture.installer.replaceCalls)
+        assertEquals(0, fixture.installer.uninstallCalls)
+    }
+
+    @Test
+    fun `archive repair waits for consent before trying an older stock payload`() = runBlocking {
+        val fixture = Fixture()
+        val previous = committed(fixture.rawState(1, "stock-1")).copy(active = false, status = "REPATCH_REQUIRED")
+        fixture.store.committed = previous
+        fixture.module.inactiveSnapshotHash = previous.patchedSha256
+        fixture.module.restoreFiles = listOf(
+            fixture.artifact("patched-v1.apk", 1, "previous-patched").first,
+            fixture.artifact("stock-v1.apk", 1, "stock-1").first
+        )
+        val cache = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val attempt = requireNotNull(fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache))
+            assertEquals(emptyList<Boolean>(), fixture.installer.replaceCalls)
+            assertIs<RootMountResult.RequiresDowngradeConfirmation>(attempt.result)
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            assertEquals(previous, fixture.store.committed)
+            assertTrue(cache.listFiles().orEmpty().isEmpty())
+            fixture.reader.state = fixture.rawState(3, "stock-3")
+            assertFailsWith<IllegalStateException> {
+                fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache, requireNotNull(attempt.downgradeTarget))
+            }
+            assertTrue(fixture.installer.replaceCalls.isEmpty())
+            fixture.reader.state = fixture.initial
+            fixture.store.committed = previous.copy(transactionId = "newer")
+            assertFailsWith<IllegalStateException> {
+                fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache, attempt.downgradeTarget)
+            }
+            assertTrue(fixture.store.activeWrites.isEmpty())
+            fixture.store.committed = previous
+            fixture.installer.onReplace = { _, _ -> fixture.reader.state = fixture.rawState(1, "stock-1") }
+            val restored = fixture.coordinator.restoreCommittedPayload(PACKAGE, 0, cache, attempt.downgradeTarget)
+            assertIs<RootMountResult.Success>(restored?.result)
+            assertEquals(listOf(true), fixture.installer.replaceCalls)
+            assertEquals(0, fixture.installer.uninstallCalls)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `downgrade rejection requests confirmation before registration mutation`() = runBlocking {
         val fixture = Fixture()
         val stock = fixture.artifact("stock-v1.apk", 1, "stock-1")
@@ -1861,18 +2058,24 @@ class RootMountTransactionCoordinatorTest {
             RootPackageReplaceResult.DowngradeRejected(IllegalStateException("downgrade rejected"))
         )
 
-        val result = fixture.coordinator.execute(
-            fixture.request(
-                RootMountOperation.REPLACE_STOCK_AND_MOUNT,
-                patched = patched.first,
-                stock = stock.first
-            )
-        )
+        val request = fixture.request(RootMountOperation.REPLACE_STOCK_AND_MOUNT, patched.first, stock.first)
+        val prompt = assertIs<RootMountResult.RequiresDowngradeConfirmation>(fixture.coordinator.execute(request))
+        val result = fixture.coordinator.execute(request.copy(downgradeConsent = prompt.target))
 
-        assertIs<RootMountResult.RequiresDowngradeConfirmation>(result)
+        val fallback = assertIs<RootMountResult.RequiresDowngradeConfirmation>(result)
+        assertTrue(fallback.target.fallbackStock != null)
         assertEquals(listOf(true), fixture.installer.replaceCalls)
         assertEquals(0, fixture.installer.uninstallCalls)
         assertEquals(fixture.initial, fixture.reader.state)
+
+        fixture.installer.replaceResults.add(
+            RootPackageReplaceResult.DowngradeRejected(IllegalStateException("downgrade rejected"))
+        )
+        fixture.installer.onReplace = { _, _ -> fixture.reader.state = fixture.rawState(1, "stock-1") }
+        val retried = fixture.coordinator.execute(request.copy(downgradeConsent = fallback.target))
+        assertIs<RootMountResult.Success>(retried)
+        assertEquals(listOf(true, true, false), fixture.installer.replaceCalls)
+        assertEquals(1, fixture.installer.uninstallCalls)
     }
 
     @Test
@@ -1888,7 +2091,7 @@ class RootMountTransactionCoordinatorTest {
         )
 
         val result = fixture.coordinator.execute(
-            fixture.request(RootMountOperation.REPLACE_STOCK_AND_MOUNT, patched.first, stock.first)
+            fixture.request(RootMountOperation.REPLACE_STOCK_AND_MOUNT, patched.first, stock.first, allowInPlace = true)
         )
 
         assertIs<RootMountResult.RequiresDowngradeConfirmation>(result)
@@ -1907,7 +2110,9 @@ class RootMountTransactionCoordinatorTest {
         val result = fixture.coordinator.execute(
             fixture.request(
                 RootMountOperation.REPLACE_STOCK_AND_MOUNT, patched.first, stock.first, confirmed = true
-            ).copy(downgradeFallbackStock = approvedStock)
+            ).let { request ->
+                request.copy(downgradeConsent = requireNotNull(request.downgradeConsent).copy(fallbackStock = approvedStock))
+            }
         )
 
         assertFalse(result is RootMountResult.Success)
@@ -2098,7 +2303,7 @@ class RootMountTransactionCoordinatorTest {
             fixture.request(
                 RootMountOperation.REPLACE_STOCK_AND_MOUNT,
                 patched = patched.first,
-                stock = stock.first
+                stock = stock.first, allowInPlace = true
             )
         )
 
@@ -3831,13 +4036,19 @@ class RootMountTransactionCoordinatorTest {
             operation: RootMountOperation,
             patched: File? = null,
             stock: File? = null,
-            confirmed: Boolean = false
+            confirmed: Boolean = false,
+            allowInPlace: Boolean = false
         ) = RootMountRequest(
             packageName = PACKAGE,
             operation = operation,
             patchedApk = patched,
             stockApks = listOfNotNull(stock),
-            downgradeFallbackConfirmed = confirmed
+            downgradeConsent = if (confirmed || allowInPlace) RootDowngradeTarget(
+                initial.copy(launcherResolvable = false),
+                reader.inspect(requireNotNull(stock)).copy(path = ""),
+                reader.inspect(requireNotNull(patched)).sha256,
+                initial.copy(launcherResolvable = false).takeIf { confirmed }
+            ) else null
         )
     }
 
@@ -4012,6 +4223,7 @@ class RootMountTransactionCoordinatorTest {
             preferredSnapshotPayload = preferredPayload
             return snapshotHash
         }
+        var restoreFiles = emptyList<File>()
         var installedStockPathsForRestore: List<String>? = null
 
         override suspend fun copyCommittedPayloads(
@@ -4020,7 +4232,7 @@ class RootMountTransactionCoordinatorTest {
             installedStockPaths: List<String>
         ): List<File> {
             installedStockPathsForRestore = installedStockPaths
-            return emptyList()
+            return restoreFiles
         }
 
         override suspend fun snapshotInactive(state: RootCommittedState): String? =

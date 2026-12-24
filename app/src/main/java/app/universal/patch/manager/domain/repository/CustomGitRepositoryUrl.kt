@@ -33,20 +33,23 @@ internal fun customGitRepositoryUrl(rawUrl: String): String? {
             }
         }
         is RepositoryReleaseSource.GitLab -> {
-            if ("-" !in segments) return "${source.origin}/${source.repositoryPath}"
+            // Backups and manifest pins match the persisted URL, not the decoded API project ID.
+            val project = segments.takeWhile { it != "-" }.joinToString("/").removeSuffix(".git")
+            val root = "${source.origin}/$project"
+            if ("-" !in segments) return root
             val remainder = segments.drop(segments.indexOf("-") + 1)
-            if (remainder == listOf("releases")) return "${source.origin}/${source.repositoryPath}"
+            if (remainder == listOf("releases")) return root
             if (remainder.firstOrNull() in setOf("raw", "blob") && remainder.size >= 3) {
                 val file = remainder.drop(2).joinToString("/")
                 if (!file.endsWith(".json", ignoreCase = true)) return null
-                return "${source.origin}/${source.repositoryPath}/-/raw/${remainder[1]}/$file$query"
+                return "$root/-/raw/${remainder[1]}/$file$query"
             }
             val reference = when {
                 remainder.firstOrNull() == "tree" && remainder.size <= 2 ->
                     remainder.getOrNull(1) ?: "HEAD"
                 else -> return null
             }
-            "${source.origin}/${source.repositoryPath}/-/raw/$reference/patches-bundle.json"
+            "$root/-/raw/$reference/patches-bundle.json$query"
         }
         else -> null
     }

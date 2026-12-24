@@ -37,9 +37,20 @@ data class BundleDiscoveryState(
             else copy(bundlesScroll = position.normalized())
     }
 
-    fun showBundlesForPackage(packageName: String) = withFilters(false,
-        appsFilters.copy(packageName = packageName, query = "", exactPackage = true,
-            sort = bundlesFilters.sort)).copy(appsTab = false)
+    /** Start a fresh catalog search; stale source/version filters must not hide matching apps. */
+    fun searchAppsFromPicker(query: String) = copy(
+        appsTab = true,
+        filtersExpanded = true,
+        appsFilters = CatalogFilters(query = query, release = "all", sort = appsFilters.sort),
+        appsScroll = DiscoveryScrollPosition()
+    )
+
+    fun showBundlesForPackage(packageName: String): BundleDiscoveryState {
+        val version = appsFilters.packageName.substringAfter('@', "")
+        val selected = if (version.isBlank()) packageName else "$packageName@$version"
+        return withFilters(false, appsFilters.copy(packageName = selected, query = "",
+            exactPackage = true, sort = bundlesFilters.sort)).copy(appsTab = false)
+    }
 
     fun encode(): String = stateJson.encodeToString(this)
 

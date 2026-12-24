@@ -7,8 +7,29 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 class BundleIconSourceTest {
+    @Test fun namedLegacySourceIgnoresMatchingDownloadMirror() {
+        val endpoint = "https://${ExternalBundlesEndpoints.DEV_HOST}/api/v1/bundle/group/patches.git/latest"
+        val mirror = "https://mirror.example/group/patches/releases/v1.rvp"
+        assertEquals("https://github.com/group/patches.git",
+            registryBundleIconSource(endpoint, downloadUrl = mirror)?.sourceUrl)
+        assertEquals("https://gitlab.com/group/patches",
+            registryBundleIconSource(endpoint, "https://gitlab.com/group/patches", downloadUrl = mirror)?.sourceUrl)
+    }
+
+    @Test fun unresolvedLegacyIdRejectsArbitraryDownloadHost() {
+        val endpoint = "https://${ExternalBundlesEndpoints.DEV_HOST}/api/v1/bundle/42"
+        assertNull(registryBundleIconSource(endpoint, downloadUrl = "https://mirror.example/group/patches/file.rvp"))
+    }
+
     private val source = "https://github.com/crimera/piko"
     private val registry = "https://${ExternalBundlesEndpoints.REGISTRY_HOST}/api/v3/bundle"
+
+    @Test fun registrySourceAcceptsMixedHttpOriginButNotCredentials() {
+        val alias = "HTTPS://GitLab.COM/Group/Patches.git"
+        assertEquals(alias, registryBundleIconSource("$registry?source_url=$alias/&channel=stable")?.sourceUrl)
+        assertNull(registryBundleIconSource("$registry?source_url=HTTPS://user@GitLab.COM/Group/Patches"))
+        assertNull(registryBundleIconSource("$registry?source_url=FTP://GitLab.COM/Group/Patches"))
+    }
 
     @Test fun migratedRemoteApiUrlsResolveIconsWithoutDiscoveryMetadata() {
         for ((channel, prerelease) in listOf("any" to null, "stable" to false, "prerelease" to true)) {

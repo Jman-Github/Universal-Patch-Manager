@@ -20,7 +20,9 @@ import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.domain.worker.Worker
 import app.universal.patch.manager.receiver.BundleUpdateNotificationDismissReceiver
 import app.universal.patch.manager.util.BundleDeepLinkIntent
+import app.universal.patch.manager.util.putManualBundleRows
 import app.universal.patch.manager.util.EXTRA_MANUAL_BUNDLE_UIDS
+import app.universal.patch.manager.util.EXTRA_MANUAL_BUNDLE_GENERATIONS
 import app.universal.patch.manager.util.MANUAL_BUNDLE_UPDATE_NOTIFICATION_ID
 import app.universal.patch.manager.util.applyProgressNotification
 import app.universal.patch.manager.util.permission.hasNotificationPermission
@@ -110,6 +112,7 @@ class BundleUpdateNotificationWorker(
             val updatedAny = if (totalAutoUpdates > 0) {
                 patchBundleRepository.updateNow(
                     allowUnsafeNetwork = false,
+                    refreshMetadata = true,
                     onPerBundleProgress = { bundle, bytesRead, bytesTotal ->
                         val shouldNotify = bytesRead > 0L || (bytesTotal ?: 0L) > 0L
                         if (!shouldNotify) return@updateNow
@@ -162,20 +165,26 @@ class BundleUpdateNotificationWorker(
             notificationManager.cancel(progressNotificationTag, BUNDLE_PROGRESS_NOTIFICATION_ID)
 
             val manualUpdates = LinkedHashMap<Int, BundleUpdateNotificationEntry>()
+            val inconclusive = mutableSetOf<Int>()
+            val previousBadges = if (canNotify) {
+                patchBundleRepository.withManualUpdateSnapshot { it }
+            } else emptyMap()
             patchBundleRepository.fetchUpdatesAndNotify(
                 applicationContext,
                 predicate = { bundle -> !bundle.updatesAutomatically },
-                onAlreadyNotified = { bundle, bundleVersion, notificationIdentity ->
+                onInconclusive = { inconclusive += it },
+                onAlreadyNotified = { bundle, bundleVersion, notificationIdentity, generation ->
                     if (canNotify && !isManualUpdateDismissed(bundle.uid, notificationIdentity)) {
                         manualUpdates[bundle.uid] = BundleUpdateNotificationEntry(
                             uid = bundle.uid,
                             name = bundle.displayTitle,
                             version = bundleVersion,
-                            notificationIdentity = notificationIdentity
+                            notificationIdentity = notificationIdentity,
+                            credentialGeneration = generation,
                         )
                     }
                 }
-            ) { bundle, bundleVersion, notificationIdentity ->
+            ) { bundle, bundleVersion, notificationIdentity, generation ->
                 if (!canNotify) {
                     false
                 } else {
@@ -189,21 +198,68 @@ class BundleUpdateNotificationWorker(
                         uid = bundle.uid,
                         name = bundle.displayTitle,
                         version = bundleVersion,
-                        notificationIdentity = notificationIdentity
+                        notificationIdentity = notificationIdentity,
+                        credentialGeneration = generation,
                     )
                     true
                 }
             }
 
             if (canNotify) {
-                val sourceOrder = patchBundleRepository.sources.first().map { it.uid }
+                val sources = patchBundleRepository.sources.first()
+                val sourceOrder = sources.map { it.uid }
                 val orderedUpdatedBundles = updatedBundles.values.orderBySource(sourceOrder)
-                patchBundleRepository.withManualUpdateSnapshot { liveManualUpdates ->
+                patchBundleRepository.withManualNotificationSnapshot { eligible, liveManualUpdates, active ->
+                    val eligibleIds = eligible.mapTo(mutableSetOf()) { it.uid }
                     manualUpdates.entries.removeAll { (uid, entry) ->
-                        val liveIdentity = liveManualUpdates[uid]?.notificationIdentity
-                            ?: return@removeAll true
-                        normalizedManualUpdateIdentity(entry.notificationIdentity) !=
-                            normalizedManualUpdateIdentity(liveIdentity)
+                        val live = liveManualUpdates[uid] ?: return@removeAll true
+                        uid !in eligibleIds || entry.credentialGeneration != live.credentialGeneration ||
+                            normalizedManualUpdateIdentity(entry.notificationIdentity) !=
+                            normalizedManualUpdateIdentity(live.notificationIdentity)
+                    }
+                    // Another worker may have posted a replacement while we checked later sources.
+                    // Recover only an actual posted row. A matching pending identity can keep its
+                    // callback, but use the current label if only the build suffix changed.
+                    for (bundle in eligible) {
+                        val uid = bundle.uid
+                        val live = liveManualUpdates[uid] ?: continue
+                        if (live === previousBadges[uid]) continue
+                        val pending = manualUpdates[uid]
+                        if (pending == null) inconclusive += uid
+                        else if (live.latestVersion != null && live.latestVersion != pending.version) {
+                            manualUpdates[uid] = pending.copy(version = live.latestVersion)
+                        }
+                    }
+                    // A failed read is not a withdrawal. Match the actual posted row, including
+                    // its owner, even if a foreground refresh republished the same badge.
+                    val extras = if (inconclusive.isEmpty()) null else notificationManager.activeNotifications.firstOrNull {
+                        it.id == BUNDLE_MANUAL_UPDATE_NOTIFICATION_ID && it.tag == null
+                    }?.notification?.extras
+                    val uids = extras?.getIntArray(EXTRA_MANUAL_BUNDLE_UIDS) ?: intArrayOf()
+                    val owners = extras?.getStringArray(EXTRA_MANUAL_BUNDLE_GENERATIONS).orEmpty()
+                    val markers = extras?.getStringArray(BundleUpdateNotificationDismissReceiver.EXTRA_DISMISSAL_MARKERS).orEmpty()
+                    for (bundle in eligible) {
+                        val uid = bundle.uid
+                        if (uid !in inconclusive || uids.size != owners.size || uids.size != markers.size) continue
+                        val index = uids.indices.singleOrNull { uids[it] == uid } ?: continue
+                        val owner = owners[index].takeIf { it.isNotEmpty() }
+                        if (owner != null && owner != active) continue
+                        val live = liveManualUpdates[uid]
+                        if (live == null && uid in previousBadges) continue
+                        if (live != null && live.credentialGeneration != owner) continue
+                        val identity = live?.notificationIdentity ?: bundle.lastNotifiedVersion ?: continue
+                        if (markers[index] != manualUpdateDismissalMarker(uid, identity)) continue
+                        manualUpdates[uid] = BundleUpdateNotificationEntry(
+                            uid = uid,
+                            name = bundle.displayTitle,
+                            version = live?.latestVersion ?: identity.substringBefore('|'),
+                            notificationIdentity = identity,
+                            credentialGeneration = owner,
+                        )
+                    }
+                    // The user can dismiss an earlier row while another source is still loading.
+                    manualUpdates.entries.removeAll { (uid, entry) ->
+                        isManualUpdateDismissed(uid, entry.notificationIdentity)
                     }
                     val orderedManualUpdates = manualUpdates.values.orderBySource(sourceOrder)
                     if (orderedManualUpdates.isNotEmpty()) {
@@ -227,7 +283,9 @@ class BundleUpdateNotificationWorker(
                             progress = null,
                             sections = sections,
                             dismissalMarkers = dismissalMarkers,
-                            manualBundleUids = orderedManualUpdates.map { it.uid }.toIntArray()
+                            manualBundleRows = orderedManualUpdates.associate { entry ->
+                                entry.uid to entry.credentialGeneration
+                            }
                         )
                         notificationManager.notify(BUNDLE_MANUAL_UPDATE_NOTIFICATION_ID, notification)
                     } else {
@@ -311,7 +369,8 @@ class BundleUpdateNotificationWorker(
         val uid: Int,
         val name: String,
         val version: String,
-        val notificationIdentity: String = version
+        val notificationIdentity: String = version,
+        val credentialGeneration: String? = null,
     ) {
         val displayLine: String
             get() = listOf(
@@ -339,7 +398,7 @@ class BundleUpdateNotificationWorker(
         progress: ProgressInfo?,
         sections: List<BundleNotificationSection> = emptyList(),
         dismissalMarkers: Array<String> = emptyArray(),
-        manualBundleUids: IntArray? = null
+        manualBundleRows: Map<Int, String?>? = null
     ): Notification {
         val builder = Notification.Builder(applicationContext, channelId)
             .setContentTitle(title)
@@ -350,9 +409,9 @@ class BundleUpdateNotificationWorker(
             .setOngoing(ongoing)
             .setAutoCancel(!ongoing)
 
-        manualBundleUids?.let { uids ->
+        manualBundleRows?.let { rows ->
             builder.addExtras(Bundle().apply {
-                putIntArray(EXTRA_MANUAL_BUNDLE_UIDS, uids)
+                putManualBundleRows(rows)
                 putStringArray(BundleUpdateNotificationDismissReceiver.EXTRA_DISMISSAL_MARKERS, dismissalMarkers)
             })
         }

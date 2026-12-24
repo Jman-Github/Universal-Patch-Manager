@@ -6,6 +6,7 @@ import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -85,6 +86,26 @@ class InstallApkFilesTest {
             assertTrue(cache.listFiles()!!.isEmpty())
             assertTrue(source.isFile)
         }
+    }
+
+    @Test fun cancellationDuringSessionWriteStopsBeforeSyncOrCommit() = runBlocking {
+        val bytes = ByteArray(1024 * 1024)
+        var written = 0
+        var copied = false
+        launch {
+            val attempt = coroutineContext[kotlinx.coroutines.Job]!!
+            val session = object : java.io.OutputStream() {
+                override fun write(b: Int) = error("Expected buffered writes")
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    written += len
+                    attempt.cancel()
+                }
+            }
+            bytes.inputStream().copyInstallPayloadTo(session)
+            copied = true
+        }.join()
+        assertTrue("cancelled writer consumed $written bytes", written in 1 until bytes.size)
+        assertFalse(copied)
     }
 
     @Test fun normalApkUsesTheOriginalFileWithoutExtractingIt() = runBlocking {

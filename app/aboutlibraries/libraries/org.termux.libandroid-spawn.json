@@ -1,0 +1,9 @@
+{
+  "uniqueId": "org.termux:libandroid-spawn",
+  "name": "libandroid-spawn",
+  "description": "The Android posix_spawn library used by the patcher JVM.",
+  "website": "https://github.com/termux/termux-packages/tree/master/packages/libandroid-spawn",
+  "licenses": [
+    "BSD-2-Clause"
+  ]
+}

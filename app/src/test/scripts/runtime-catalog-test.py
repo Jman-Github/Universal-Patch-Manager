@@ -26,6 +26,7 @@ sources = [
     "app/src/test/java/app/universal/patch/manager/network/runtime/RuntimeRestorePlanTest.kt",
     "app/src/test/java/app/universal/patch/manager/network/runtime/InternalRuntimeSupportTest.kt",
     "app/src/main/java/app/universal/patch/manager/network/runtime/RuntimePluginPayload.kt",
+    "app/src/test/java/app/universal/patch/manager/network/runtime/RuntimeDexFixture.kt",
     "app/src/test/java/app/universal/patch/manager/network/runtime/RuntimePluginPayloadTest.kt",
     "app/src/main/java/app/universal/patch/manager/network/runtime/LoadedPatcherRuntimePlugin.kt",
     "app/src/main/java/app/universal/patch/manager/network/runtime/PatcherRuntimePluginState.kt",

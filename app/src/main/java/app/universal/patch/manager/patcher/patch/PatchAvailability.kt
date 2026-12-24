@@ -32,6 +32,9 @@ enum class PatchAvailabilityState {
 
 const val GMSCORE_SUPPORT_PATCH_NAME = "GmsCore support"
 
+private val morpheGmsCoreKey = Regex(Regex.escape(GMSCORE_SUPPORT_PATCH_NAME) + " \\[morphe:[0-9a-f]{32}\\]")
+internal fun String.isGmsCoreSupportKey() = this == GMSCORE_SUPPORT_PATCH_NAME || morpheGmsCoreKey.matches(this)
+
 /** Translate UPM's pre-patch mount choice into the Morphe availability taxonomy. */
 fun installerTypeFor(useMount: Boolean): PatchInstallerType =
     if (useMount) PatchInstallerType.MOUNT else PatchInstallerType.STANDARD
@@ -74,7 +77,7 @@ fun PatchSelection.removeGmsCoreSupport(enabled: Boolean): PatchSelection {
     if (!enabled) return this
 
     return mapNotNull { (bundleUid, patches) ->
-        val filtered = patches - GMSCORE_SUPPORT_PATCH_NAME
+        val filtered = patches.filterNotTo(mutableSetOf()) { it.isGmsCoreSupportKey() }
         bundleUid.takeIf { filtered.isNotEmpty() }?.let { it to filtered }
     }.toMap()
 }

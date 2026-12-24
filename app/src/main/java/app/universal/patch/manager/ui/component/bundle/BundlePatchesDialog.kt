@@ -245,7 +245,7 @@ fun PatchItem(
                             appMetadata[packageName]?.let { application ->
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically) {
-                                    CatalogIcon(application.iconUrl, modifier = Modifier.size(28.dp))
+                                    CatalogAppIcon(packageName, application.appName, application.iconUrl, Modifier.size(28.dp))
                                     Text(application.appName?.takeIf { it.isNotBlank() } ?: packageName,
                                         style = MaterialTheme.typography.labelLarge)
                                 }

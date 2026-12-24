@@ -133,7 +133,6 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
                     R.string.patcher_log_mode,
                     R.string.patcher_jvm_enable,
                     R.string.process_memory_limit,
-                    R.string.morphe_bytecode_mode,
                     R.string.patcher_memory_usage_graph_title,
                     R.string.patcher_resource_graphs_pinned_title,
                     R.string.patcher_resource_graphs_compact_title,
@@ -171,6 +170,7 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
                     R.string.announcement_system_enabled,
                     R.string.api_url,
                     R.string.github_pat,
+                    R.string.gitlab_bundle_token,
                     R.string.include_github_pat_in_exports_label,
                     R.string.search_engine_host_title,
                     R.string.disable_apk_signature_checks,
@@ -241,6 +241,7 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
                     R.string.download_settings,
                     R.string.downloader_auto_save_title,
                     R.string.downloader_auto_save_latest_only_title,
+                    R.string.batch_download_missing_title,
                     R.string.downloader_plugins,
                     R.string.downloaded_apps,
                     R.string.downloaded_apps_export
@@ -315,11 +316,13 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
                     R.string.export_app_entries,
                     R.string.auto_backup_section,
                     R.string.auto_backup_folder,
+                    R.string.auto_backup_retention,
                     R.string.auto_backup_keystore,
                     R.string.auto_backup_everything,
                     R.string.auto_backup_patch_bundles,
                     R.string.auto_backup_patch_profiles,
                     R.string.auto_backup_manager_settings,
+                    R.string.auto_backup_app_entries,
                     R.string.reset_patch_selection,
                     R.string.reset_patch_options,
                     R.string.regenerate_keystore
@@ -371,6 +374,10 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
             ),
             SearchEntry(
                 R.string.bundles_tab_layout, R.string.bundles_tab_layout_description, R.string.general, Settings.General,
+                keywords = listOf(R.string.dashboard_layout_keywords)
+            ),
+            SearchEntry(
+                R.string.profiles_tab_layout, R.string.profiles_tab_layout_description, R.string.general, Settings.General,
                 keywords = listOf(R.string.dashboard_layout_keywords)
             ),
             SearchEntry(R.string.action_buttons_section, null, R.string.general, Settings.General),
@@ -437,6 +444,7 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
             SearchEntry(R.string.bundle_changelog_storage_limit, R.string.bundle_changelog_storage_limit_description, R.string.updates, Settings.Updates),
             SearchEntry(R.string.downloader_auto_save_title, R.string.downloader_auto_save_description, R.string.downloads, Settings.Downloads),
             SearchEntry(R.string.downloader_auto_save_latest_only_title, R.string.downloader_auto_save_latest_only_description, R.string.downloads, Settings.Downloads),
+            SearchEntry(R.string.batch_download_missing_title, R.string.batch_download_missing_description, R.string.downloads, Settings.Downloads),
             SearchEntry(R.string.downloader_plugins, null, R.string.downloads, Settings.Downloads),
             SearchEntry(
                 R.string.downloader_catalog_title, R.string.downloader_catalog_description,
@@ -497,15 +505,18 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
             SearchEntry(R.string.regenerate_keystore, R.string.regenerate_keystore_description, R.string.import_export, Settings.ImportExport),
             SearchEntry(R.string.auto_backup_section, null, R.string.import_export, Settings.ImportExport),
             SearchEntry(R.string.auto_backup_folder, R.string.auto_backup_folder_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section)),
+            SearchEntry(R.string.auto_backup_retention, R.string.auto_backup_retention_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section, R.string.auto_backup_replace_existing, R.string.auto_backup_copies_to_keep)),
             SearchEntry(R.string.auto_backup_keystore, R.string.auto_backup_keystore_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section)),
             SearchEntry(R.string.auto_backup_everything, R.string.auto_backup_everything_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section)),
             SearchEntry(R.string.auto_backup_patch_bundles, R.string.auto_backup_patch_bundles_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section)),
             SearchEntry(R.string.auto_backup_patch_profiles, R.string.auto_backup_patch_profiles_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section)),
             SearchEntry(R.string.auto_backup_manager_settings, R.string.auto_backup_manager_settings_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section)),
+            SearchEntry(R.string.auto_backup_app_entries, R.string.auto_backup_app_entries_description, R.string.import_export, Settings.ImportExport, keywords = listOf(R.string.auto_backup_section)),
             SearchEntry(R.string.reset_patch_selection, R.string.reset_patch_selection_description, R.string.import_export, Settings.ImportExport),
             SearchEntry(R.string.reset_patch_options, R.string.reset_patch_options_description, R.string.import_export, Settings.ImportExport),
             SearchEntry(R.string.api_url, R.string.api_url_description, R.string.advanced_system, Settings.AdvancedSystem),
             SearchEntry(R.string.github_pat, R.string.github_pat_description, R.string.advanced_system, Settings.AdvancedSystem),
+            SearchEntry(R.string.gitlab_bundle_token, R.string.gitlab_bundle_token_description, R.string.advanced_system, Settings.AdvancedSystem),
             SearchEntry(R.string.include_github_pat_in_exports_label, R.string.include_github_pat_in_exports_supporting, R.string.advanced_system, Settings.AdvancedSystem),
             SearchEntry(R.string.disable_apk_signature_checks, R.string.disable_apk_signature_checks_description, R.string.installer_section, Settings.AdvancedSystem),
             SearchEntry(R.string.installer_choose_per_install_title, R.string.installer_choose_per_install_description, R.string.advanced_system, Settings.AdvancedSystem),
@@ -567,7 +578,6 @@ fun SettingsScreen(onBackClick: () -> Unit, navigate: (Settings.Destination) -> 
                 Settings.Patcher,
                 keywords = listOf(R.string.art_memory_search_keywords)
             ),
-            SearchEntry(R.string.morphe_bytecode_mode, R.string.morphe_bytecode_mode_description, R.string.patcher_category, Settings.Patcher),
             SearchEntry(R.string.patcher_memory_usage_graph_title, R.string.patcher_memory_usage_graph_description, R.string.patcher_category, Settings.Patcher),
             SearchEntry(
                 R.string.patcher_resource_graphs_pinned_title,

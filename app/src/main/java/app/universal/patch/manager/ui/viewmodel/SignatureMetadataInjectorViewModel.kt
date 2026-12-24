@@ -25,7 +25,11 @@ import app.universal.patch.manager.domain.installer.InstallerManager
 import app.universal.patch.manager.domain.installer.RootInstaller
 import app.universal.patch.manager.domain.installer.SessionDeadException
 import app.universal.patch.manager.domain.installer.SessionInstaller
+import app.universal.patch.manager.domain.installer.completeFromSessionFinished
+import app.universal.patch.manager.domain.installer.copyInstallPayloadTo
+import app.universal.patch.manager.domain.installer.launchInstallConfirmation
 import app.universal.patch.manager.domain.installer.root.RootMountOperation
+import app.universal.patch.manager.domain.installer.root.RootDowngradeTarget
 import app.universal.patch.manager.domain.installer.root.RootMountRequest
 import app.universal.patch.manager.domain.installer.root.RootMountResult
 import app.universal.patch.manager.domain.installer.root.RootMountSuspension
@@ -61,7 +65,7 @@ import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.installedPackageSnapshot
 import app.universal.patch.manager.util.simpleMessage
 import app.universal.patch.manager.util.toast
-import app.universal.patch.manager.util.withRepeatingToast
+import app.universal.patch.manager.util.withRepeatingInstallToast
 import java.io.BufferedWriter
 import java.io.File
 import java.io.IOException
@@ -85,7 +89,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 enum class SignatureMetadataInputRole {
@@ -122,7 +125,7 @@ data class SignatureMetadataInjectorUiState(
     val progress: SignatureMetadataInjectorProgress? = null,
     val result: SignatureMetadataInjectorResult? = null,
     val installStatus: String? = null,
-    val rootDowngradeConfirmationPending: Boolean = false,
+    val rootDowngradeTarget: RootDowngradeTarget? = null,
     val logEntries: List<String> = emptyList(),
     val logRevision: Long = 0L,
     val logSessionId: Long = 0L,
@@ -757,12 +760,12 @@ class SignatureMetadataInjectorViewModel(
     fun openShizuku(): Boolean = installerManager.openShizukuApp()
 
     fun install(installerToken: InstallerManager.Token? = null) {
-        startInstall(installerToken, downgradeFallbackConfirmed = false)
+        startInstall(installerToken, downgradeConsent = null)
     }
 
     private fun startInstall(
         installerToken: InstallerManager.Token?,
-        downgradeFallbackConfirmed: Boolean
+        downgradeConsent: RootDowngradeTarget?
     ) {
         val currentState = stateFlow.value
         val result = currentState.result ?: return
@@ -778,7 +781,7 @@ class SignatureMetadataInjectorViewModel(
             it.copy(
                 installing = true,
                 installStatus = null,
-                rootDowngradeConfirmationPending = false,
+                rootDowngradeTarget = null,
                 error = null
             )
         }
@@ -848,6 +851,9 @@ class SignatureMetadataInjectorViewModel(
                     } else {
                         requestedPlan
                     }
+                    check(downgradeConsent == null || plan is InstallerManager.InstallPlan.Mount) {
+                        "The selected installer changed. Start the install again."
+                    }
                     appendLog("Installer plan: ${plan::class.java.simpleName}")
                     when (plan) {
                         is InstallerManager.InstallPlan.Internal -> {
@@ -857,7 +863,7 @@ class SignatureMetadataInjectorViewModel(
                                 installInternally(result.outputFile, packageName, label)
                             }
                         }
-                        is InstallerManager.InstallPlan.Mount -> app.withRepeatingToast(R.string.mounting_ellipsis) {
+                        is InstallerManager.InstallPlan.Mount -> app.withRepeatingInstallToast(R.string.mounting_ellipsis) {
                             val stockInfo = pm.getPackageInfo(stockApk)
                                 ?: error(app.getString(R.string.install_app_fail_missing_stock))
                             val mountResult = rootMountCoordinator.execute(
@@ -871,7 +877,7 @@ class SignatureMetadataInjectorViewModel(
                                     expectedVersionCode = pm.getVersionCode(packageInfo),
                                     expectedStockVersionCode = pm.getVersionCode(stockInfo),
                                     label = label,
-                                    downgradeFallbackConfirmed = downgradeFallbackConfirmed
+                                    downgradeConsent = downgradeConsent
                                 )
                             )
                             when (mountResult) {
@@ -899,7 +905,7 @@ class SignatureMetadataInjectorViewModel(
                                 is RootMountResult.RequiresDowngradeConfirmation -> {
                                     pendingRootMountInstallerToken = installerToken
                                     stateFlow.update {
-                                        it.copy(rootDowngradeConfirmationPending = true)
+                                        it.copy(rootDowngradeTarget = mountResult.target)
                                     }
                                 }
                                 else -> mountResult.requireSuccess()
@@ -967,19 +973,25 @@ class SignatureMetadataInjectorViewModel(
         }
     }
 
-    fun confirmRootDowngrade() {
-        if (!stateFlow.value.rootDowngradeConfirmationPending) return
+    fun confirmRootDowngrade(prompt: RootDowngradeTarget) {
+        val state = stateFlow.value
+        if (state.working || state.rootDowngradeTarget !== prompt) return
         val installerToken = pendingRootMountInstallerToken
-        pendingRootMountInstallerToken = null
-        startInstall(installerToken, downgradeFallbackConfirmed = true)
+        dismissRootDowngradeConfirmation(prompt)
+        startInstall(installerToken, downgradeConsent = prompt)
     }
 
-    fun dismissRootDowngradeConfirmation() {
+    fun dismissRootDowngradeConfirmation(prompt: RootDowngradeTarget) {
+        if (stateFlow.value.rootDowngradeTarget !== prompt) return
         pendingRootMountInstallerToken = null
-        stateFlow.update { it.copy(rootDowngradeConfirmationPending = false) }
+        stateFlow.update { it.copy(rootDowngradeTarget = null) }
     }
 
     fun cancelInstall() {
+        stateFlow.value.rootDowngradeTarget?.let { prompt ->
+            dismissRootDowngradeConfirmation(prompt)
+            return
+        }
         if (
             pendingExternalInstall?.token == InstallerManager.Token.PlayStore &&
             pendingExternalMountSuspension != null
@@ -1056,82 +1068,76 @@ class SignatureMetadataInjectorViewModel(
                 }
             }
             val sessionId = packageInstaller.createSession(params)
-            val session = packageInstaller.openSession(sessionId)
+            val confirmation = sessionInstaller.watchConfirmation(sessionId, expectedPackage)
+            val result = CompletableDeferred<InstallOutcome>()
             var completed = false
             try {
-                apkFiles.forEachIndexed { index, file ->
-                    currentCoroutineContext().ensureActive()
-                    file.inputStream().use { input ->
-                        session.openWrite("$index.apk", 0, file.length()).use { output ->
-                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val count = input.read(buffer)
-                                if (count < 0) break
-                                output.write(buffer, 0, count)
+                packageInstaller.openSession(sessionId).use { session ->
+                    apkFiles.forEachIndexed { index, file ->
+                        currentCoroutineContext().ensureActive()
+                        file.inputStream().use { input ->
+                            session.openWrite("$index.apk", 0, file.length()).use { output ->
+                                input.copyInstallPayloadTo(output)
+                                session.fsync(output)
                             }
-                            session.fsync(output)
                         }
                     }
-                }
 
-                val result = CompletableDeferred<InstallOutcome>()
-                val intentSender = IntentSenderCompat.create { resultIntent ->
-                    val status = resultIntent.getIntExtra(
-                        AndroidPackageInstaller.EXTRA_STATUS,
-                        AndroidPackageInstaller.STATUS_FAILURE
-                    )
-                    if (status == AndroidPackageInstaller.STATUS_PENDING_USER_ACTION) {
-                        val confirmationIntent = resultIntent.readConfirmationIntent()
-                        if (confirmationIntent == null) {
-                            result.complete(
-                                InstallOutcome(
-                                    AndroidPackageInstaller.STATUS_FAILURE,
-                                    app.getString(R.string.split_installer_failed)
-                                )
-                            )
-                        } else {
-                            appendLog("Waiting for Package Installer confirmation")
-                            confirmationIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            viewModelScope.launch(Dispatchers.Main.immediate) {
-                                runCatching {
-                                    ContextCompat.startActivity(
-                                        app,
-                                        confirmationIntent,
-                                        null
+                    val intentSender = IntentSenderCompat.create { resultIntent ->
+                        val status = resultIntent.getIntExtra(
+                            AndroidPackageInstaller.EXTRA_STATUS,
+                            AndroidPackageInstaller.STATUS_FAILURE
+                        )
+                        if (status == AndroidPackageInstaller.STATUS_PENDING_USER_ACTION) {
+                            val confirmationIntent = resultIntent.readConfirmationIntent()
+                            if (confirmationIntent == null) {
+                                confirmation.close()
+                                result.complete(
+                                    InstallOutcome(
+                                        AndroidPackageInstaller.STATUS_FAILURE,
+                                        app.getString(R.string.split_installer_failed)
                                     )
-                                }.onFailure { error ->
-                                    if (!result.isCompleted) {
-                                        result.complete(
-                                            InstallOutcome(
-                                                AndroidPackageInstaller.STATUS_FAILURE,
-                                                error.message
-                                            )
-                                        )
-                                    }
+                                )
+                            } else {
+                                appendLog("Waiting for Package Installer confirmation")
+                                viewModelScope.launch(Dispatchers.Main.immediate) {
+                                    if (result.isCompleted) return@launch
+                                    confirmation.show(
+                                        open = { confirmationIntent.launchInstallConfirmation(app) },
+                                        onCancel = { result.cancel(CancellationException("Installation cancelled")) },
+                                        onError = { error ->
+                                            result.complete(InstallOutcome(AndroidPackageInstaller.STATUS_FAILURE, error.message))
+                                        }
+                                    )
                                 }
                             }
-                        }
-                    } else if (!result.isCompleted) {
-                        result.complete(
-                            InstallOutcome(
-                                status,
-                                resultIntent.getStringExtra(
-                                    AndroidPackageInstaller.EXTRA_STATUS_MESSAGE
+                        } else if (!result.isCompleted) {
+                            confirmation.close()
+                            result.complete(
+                                InstallOutcome(
+                                    status,
+                                    resultIntent.getStringExtra(
+                                        AndroidPackageInstaller.EXTRA_STATUS_MESSAGE
+                                    )
                                 )
                             )
-                        )
+                        }
                     }
+                    confirmation.start { success ->
+                        result.completeFromSessionFinished(success, InstallOutcome(AndroidPackageInstaller.STATUS_SUCCESS, null),
+                            InstallOutcome(AndroidPackageInstaller.STATUS_FAILURE, null), this)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    session.commit(intentSender)
                 }
-                session.commit(intentSender)
-                val installOutcome = withTimeout(SPLIT_INSTALL_TIMEOUT_MS) {
-                    result.await()
-                }
+                val installOutcome = withTimeoutOrNull(SPLIT_INSTALL_TIMEOUT_MS) { result.await() }
+                    ?: InstallOutcome(AndroidPackageInstaller.STATUS_FAILURE_TIMEOUT, app.getString(R.string.installer_hint_timeout))
                 completed = installOutcome.status ==
                     AndroidPackageInstaller.STATUS_SUCCESS
                 installOutcome
             } finally {
-                runCatching { session.close() }
+                result.cancel()
+                confirmation.close()
                 if (!completed) {
                     runCatching { packageInstaller.abandonSession(sessionId) }
                 }
@@ -1140,11 +1146,7 @@ class SignatureMetadataInjectorViewModel(
         val installedDespiteFailure =
             outcome.status != AndroidPackageInstaller.STATUS_SUCCESS &&
                 confirmSplitInstallCompleted(apkFiles, expectedPackage, beforeInstall)
-        if (outcome.status != AndroidPackageInstaller.STATUS_SUCCESS && !installedDespiteFailure) {
-            throw IOException(
-                outcome.message ?: app.getString(R.string.split_installer_failed)
-            )
-        }
+        outcome.requireInstalled(installedDespiteFailure) { app.getString(R.string.split_installer_failed) }
         if (installedDespiteFailure) {
             // Code adapted from Morphe, see third-party/NOTICE for more information
             // https://github.com/MorpheApp/morphe-manager/pull/598

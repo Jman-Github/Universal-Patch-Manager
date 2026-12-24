@@ -148,7 +148,7 @@ private fun BundleChangelogHistoryEmpty(paddingValues: PaddingValues) {
 }
 
 @Composable
-private fun BundleChangelogHistoryContent(
+internal fun BundleChangelogHistoryContent(
     paddingValues: PaddingValues,
     entries: List<PatchBundleChangelogEntry>,
     isRefreshing: Boolean,

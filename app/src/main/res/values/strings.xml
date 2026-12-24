@@ -74,10 +74,11 @@
     <string name="bundle_version_suggested_label">Suggested version: %1$s</string>
     <string name="bundle_update_manual_available">Update available</string>
     <string name="bundle_update_manual_available_with_version">Update available: %1$s</string>
+    <string name="saved_app_patch_update">Patch changes for this app</string>
     <string name="saved_app_bundle_update_badge">Bundle update</string>
     <plurals name="saved_app_bundle_update_badge_quantity">
         <item quantity="one">Bundle update</item>
-        <item quantity="other">Bundle updates</item>
+        <item quantity="other">%1$d bundle updates</item>
     </plurals>
     <string name="patch_bundle_force_redownload_title">Force redownload</string>
     <string name="patch_bundle_force_redownload_description">Redownload %1$s and overwrite the local copy?</string>
@@ -378,7 +379,7 @@
     <string name="hide_main_tab_labels">Hide main tab labels</string>
     <string name="hide_main_tab_labels_description">Hide the text labels under the Apps, Patch Bundles, Patch Profiles, and Tools tab icons on the main screen</string>
     <string name="show_apps_tab_update_count">Show Apps tab update count</string>
-    <string name="show_apps_tab_update_count_description">Show the number of apps with patch bundle updates on the Apps tab</string>
+    <string name="show_apps_tab_update_count_description">Count only apps with patch changes on the Apps tab</string>
     <string name="show_bundles_tab_update_count">Show Patch Bundles tab update count</string>
     <string name="show_bundles_tab_update_count_description">Show the number of patch bundles with updates on the Patch Bundles tab</string>
     <string name="disable_main_tab_swipe">Disable main screen tab swipe gesture</string>
@@ -631,6 +632,7 @@
     <string name="export_patch_selection_all">Export all bundle selections and options</string>
     <string name="export_patch_selection_all_description">Export selections and options for all patch bundles to a single file</string>
     <string name="export_patch_selection_fail">Could not export patch selections and options: %s</string>
+    <string name="export_patch_selection_conflict">Cannot export these selections because the backup cannot uniquely identify this bundle. Check your bundle sources.</string>
     <string name="export_patch_selection_success">Exported patch selections and options</string>
     <string name="export_patch_bundles">Export patch bundles</string>
     <string name="export_patch_bundles_description">Save imported remote patch bundles to a JSON file</string>
@@ -687,6 +689,14 @@
     <string name="patch_selection_no_selected_bundle_toast">No patches to deselect in %s</string>
     <string name="patch_selection_selected_all_toast">Selected all patches</string>
     <string name="patch_selection_select_all_empty_toast">No patches available to select</string>
+    <string name="patch_selection_no_available_patches">No patches are available for this app.</string>
+    <string name="patch_selection_no_patches_for_build">No patches are available for the %1$s build of this app.</string>
+    <string name="patch_selection_patches_for_build">Showing patches for the %1$s build</string>
+    <string name="patch_selection_needs_matching_build">Choose the matching APK or edit the patches for this build before continuing.</string>
+    <string name="patch_form_factor_phone">phone</string>
+    <string name="patch_form_factor_tv">TV</string>
+    <string name="patch_form_factor_wearable">Wear OS</string>
+    <string name="patch_form_factor_automotive">automotive</string>
     <string name="patch_selection_selected_bundle_toast">Selected all patches in %s</string>
     <string name="patch_selection_select_bundle_empty_toast">No selectable patches in %s</string>
     <string name="patch_selection_all_actions_hidden_toast">All action buttons are hidden, enable at least one in settings</string>
@@ -801,6 +811,9 @@ Patch profiles are not affected.</string>
 Patch profiles are not affected.</string>
     <string name="patch_options_reset_all_description">Resets all patch options</string>
     <string name="download_settings">Download settings</string>
+    <string name="batch_download_missing_title">Download missing APKs for batch patching</string>
+    <string name="batch_download_missing_description">Ask trusted downloader plugins for missing APKs. Only use an APK if its package, version and signing certificate match an enabled patch bundle. Otherwise, choose the file manually</string>
+    <string name="batch_download_missing_failed">No verified APK available. Choose an APK manually or continue with the other apps.</string>
     <string name="downloader_auto_save_title">Automatically save downloaded APKs</string>
     <string name="downloader_auto_save_description">Keep APKs downloaded through plugins for reuse. Disable to delete them after patching</string>
     <string name="downloader_auto_save_latest_only_title">Only keep the most recent plugin download</string>
@@ -983,6 +996,7 @@ Patch profiles are not affected.</string>
     <string name="patcher_downloading_apk">Downloading APK…</string>
     <string name="patcher_downloading_apk_progress">Downloading APK… %1$d%%</string>
     <string name="patcher_prepare_input_failed">Failed to prepare app</string>
+    <string name="patcher_download_required_options">This APK needs more options for: %1$s. Return to patch selection and set the required options.</string>
     <string name="patcher_already_running">Another patching task is already running</string>
     <string name="patcher_launch_failed">Failed to start patching</string>
     <string name="continue_on_patch_error">Continue after patch errors</string>
@@ -1005,13 +1019,6 @@ Patch profiles are not affected.</string>
     <string name="patcher_jvm_enable">Use JVM for patching</string>
     <string name="patcher_jvm_description">Use a separate Java VM for Morphe and ReVanced patching and supported tools, including split APK merging and signature metadata injection. Disable to use the Android runtime (ART) for these operations. Reseam always uses ART</string>
     <string name="patcher_jvm_unavailable">No embedded JVM is available for this device. Patching and supported tools use the Android runtime (ART)</string>
-    <string name="morphe_bytecode_mode">Morphe bytecode processing mode</string>
-    <string name="morphe_bytecode_mode_description">Controls how the Morphe runtime processes bytecode during patching. Only applies to the Morphe runtime</string>
-    <string name="morphe_bytecode_mode_dialog_description">Choose how Morphe processes DEX files when applying Morphe patches. This only affects the Morphe runtime</string>
-    <string name="morphe_bytecode_mode_fast">Fast (Recommended)</string>
-    <string name="morphe_bytecode_mode_fast_description">Faster Morphe patching with lower memory use, but patched APKs can be larger</string>
-    <string name="morphe_bytecode_mode_safe">Safe</string>
-    <string name="morphe_bytecode_mode_safe_description">Produces smaller patched APKs than Fast mode, but takes longer and uses more memory</string>
     <string name="reset_to_recommended">Reset to recommended</string>
     <string name="reset_to_default">Reset to default</string>
     <string name="patcher_memory_usage_graph_title">Show patcher resource graphs</string>
@@ -1035,7 +1042,7 @@ Patch profiles are not affected.</string>
     <string name="saved_apps_disable_overwrite_title">Always create a new saved app entry when patching</string>
     <string name="saved_apps_disable_overwrite_description">Prevent newly patched apps saved from the patcher from overwriting existing saved entries. When enabled, each new saved app created from the patcher gets a separate Apps tab entry</string>
     <string name="saved_apps_show_bundle_update_badges_title">Show saved app bundle update badges</string>
-    <string name="saved_apps_show_bundle_update_badges_description">Show a Bundle update badge on saved Apps cards when any applied patch bundle has a newer version</string>
+    <string name="saved_apps_show_bundle_update_badges_description">Highlight patch changes for each app and show other bundle updates separately</string>
     <plurals name="saved_app_patch_bundles_applied_quantity">
         <item quantity="one">%1$d patch bundle applied</item>
         <item quantity="other">%1$d patch bundles applied</item>
@@ -1344,7 +1351,7 @@ Patch profiles are not affected.</string>
     <string name="split_installer_log_jump_latest">Jump to latest log entry</string>
     <string name="tools_keystore_creator_title">Keystore creator</string>
     <string name="tools_keystore_creator_description">Create a new keystore with your own alias, passwords, and output format.</string>
-    <string name="tools_keystore_creator_info">Generate an RSA or ECDSA P-256 signing keystore, then save it using your selected file picker mode.</string>
+    <string name="tools_keystore_creator_info">Generate a signing keystore. For Reseam compatibility, select ECDSA P-256 and PKCS12 (.p12).</string>
     <string name="tools_keystore_creator_format_title">Keystore format</string>
     <string name="tools_keystore_creator_action">Create keystore</string>
     <string name="tools_keystore_creator_created">Keystore created.</string>
@@ -1354,7 +1361,11 @@ Patch profiles are not affected.</string>
     <string name="tools_keystore_creator_save_failed">Failed to save keystore.</string>
     <string name="tools_keystore_converter_title">Keystore converter</string>
     <string name="tools_keystore_converter_description">Convert a keystore file between supported formats (BKS, JKS, PKCS12).</string>
-    <string name="tools_keystore_converter_info">Select a keystore, enter credentials, choose a target format, then save the converted file.</string>
+    <string name="tools_keystore_converter_info">Select a keystore, enter its credentials, and choose the output format. Reseam imports ECDSA P-256 keys in .p12 or .pfx files.</string>
+    <string name="tools_keystore_invalid_file_name">Enter a file name without a folder path.</string>
+    <string name="tools_keystore_converter_output_password">Output password (optional)</string>
+    <string name="tools_keystore_converter_pkcs12_password">Leave the output password empty to reuse the source keystore password. PKCS12 uses one password for both the file and the key.</string>
+    <string name="tools_keystore_pkcs12_password_unsupported">Use a password without emoji or other characters outside the Basic Multilingual Plane for a Reseam-compatible keystore.</string>
     <string name="tools_keystore_converter_select_input">Select keystore file</string>
     <string name="tools_keystore_converter_selected_input">Input: %1$s</string>
     <string name="tools_keystore_converter_alias_optional">Alias is optional. Leave blank to auto-detect.</string>
@@ -1599,6 +1610,9 @@ Patch profiles are not affected.</string>
     <string name="patcher_preflight_missing_patch_message">The following patches aren’t available in the current bundle:
 %1$s
 You can remove them automatically, adjust the selection, or continue anyway.</string>
+    <string name="patcher_preflight_missing_patch_required">These patches are unavailable for this APK:
+%1$s
+Remove them or review your selection before patching.</string>
     <string name="patcher_preflight_missing_patch_remove">Remove missing patches</string>
     <string name="patcher_preflight_missing_patch_proceed">Proceed anyway</string>
     <string name="patcher_missing_patch_review">Review selection</string>
@@ -1763,6 +1777,13 @@ Enable them again (or pick alternatives) and then try patching once more.</strin
     <string name="installer_choose_per_install_title">Choose installer per install</string>
     <string name="installer_choose_per_install_description">When enabled, the patcher, saved patched app, and downloaded apps screens will ask which installer to use each time. Primary and fallback installer settings below are disabled while this is on</string>
     <string name="installer_choose_for_this_install_title">Choose installer for this install</string>
+    <string name="install_confirmation_help">Installer not showing?</string>
+    <string name="install_confirmation_pending">Waiting for the installer</string>
+    <string name="install_confirmation_no_package">If you already confirmed the installation, you can dismiss this dialog. Otherwise, open the installer to continue.</string>
+    <string name="install_confirmation_explanation">If you already confirmed the installation of %1$s, you can dismiss this dialog. Otherwise, open the installer to continue.</string>
+    <string name="install_confirmation_open">Open installer</string>
+    <string name="install_confirmation_cancel">Cancel install</string>
+    <string name="install_confirmation_next">Install %1$d of %2$d · Show next</string>
     <string name="installer_fallback_prompt_title">Try fallback installer?</string>
     <string name="installer_fallback_prompt_failure_label">Primary installer failed</string>
     <string name="installer_fallback_prompt_fallback_label">Try fallback installer: %1$s</string>
@@ -2321,6 +2342,7 @@ Details: %2$s</string>
     <string name="patcher_runtime_import_url_hint">https://github.com/...</string>
     <string name="patcher_runtime_import_failed">Failed to import runtime source: %1$s</string>
     <string name="patcher_runtime_update_failed">Failed to update runtime source: %1$s</string>
+    <string name="patcher_morphe_external_labels_update_required">These patches require Morphe Patcher 2.8.0 or newer. Update the Morphe runtime in Settings, then try again.</string>
     <string name="patcher_runtime_plugins_section">Runtime plugins</string>
     <string name="patcher_runtime_managed_sources">Managed sources</string>
     <string name="patcher_runtime_no_managed_sources">No managed runtime sources added</string>
@@ -2375,6 +2397,7 @@ Details: %2$s</string>
         <item quantity="other">%1$s • %2$d patches</item>
     </plurals>
     <string name="batch_patch_attach_apk">Attach APK</string>
+    <string name="batch_patch_attach_build_apk">Attach the matching APK from storage or downloads to identify the selected patches and their options.</string>
     <string name="batch_patch_use_anyway">Use this version anyway</string>
     <string name="batch_patch_edit_patches">Edit patch selection</string>
     <string name="batch_patch_edit_patches_for">Patches for %1$s</string>
@@ -2689,6 +2712,11 @@ Details: %2$s</string>
     <string name="runtime_signer_unreadable">Failed to read signer for %1$s</string>
     <string name="catalog_request_timeout">Catalog request timed out</string>
     <string name="catalog_unavailable">Catalog unavailable. Try again later.</string>
+    <string name="discovery_saved_catalog">Showing saved results. %1$s</string>
+    <string name="discovery_refreshing_saved">Showing saved results while checking for updates.</string>
+    <string name="discovery_preview">Partial results may be outdated. Loading the full catalog…</string>
+    <string name="discovery_preview_failed">Could not load the full catalog. These partial results may be outdated.</string>
+    <string name="discovery_retry_delay">Retrying in %1$d s.</string>
     <string name="catalog_search_budget_exceeded">Catalog search exceeded its request budget</string>
     <string name="catalog_response_missing_data">GraphQL response missing data</string>
     <string name="catalog_request_failed">Catalog request failed</string>
@@ -2850,6 +2878,8 @@ Details: %2$s</string>
     <string name="apps_tab_layout_description">How the Apps tab shows your patched apps.</string>
     <string name="bundles_tab_layout">Patch Bundles tab layout</string>
     <string name="bundles_tab_layout_description">How the Patch Bundles tab shows your bundles.</string>
+    <string name="profiles_tab_layout">Patch Profiles tab layout</string>
+    <string name="profiles_tab_layout_description">How the Patch Profiles tab shows your profiles.</string>
     <string name="dashboard_layout_cards">Cards</string>
     <string name="dashboard_layout_compact">Compact</string>
     <string name="dashboard_layout_grid">Grid</string>
@@ -2864,7 +2894,18 @@ Details: %2$s</string>
     <string name="monthly">Monthly</string>
     <string name="auto_backup_section">Auto-backup</string>
     <string name="auto_backup_folder">Backup folder</string>
-    <string name="auto_backup_folder_description">Choose where scheduled backups are saved. Each kind keeps its seven newest copies, and every keystore is kept.</string>
+    <string name="auto_backup_folder_description">Choose where scheduled backups are saved.</string>
+    <string name="auto_backup_retention">Backup retention</string>
+    <string name="auto_backup_replace_existing">Replace existing backup</string>
+    <string name="auto_backup_keep_latest">Keep only the latest backup of each type</string>
+    <string name="auto_backup_copies_to_keep">Copies to keep</string>
+    <string name="auto_backup_count_description">Total per backup type, including the newest copy</string>
+    <string name="auto_backup_invalid_count">Enter a positive whole number within the supported range.</string>
+    <string name="auto_backup_retention_description">Applies after the next successful backup of each type. All distinct signing keystores are kept.</string>
+    <plurals name="auto_backup_retention_count">
+        <item quantity="one">Keep %1$d copy per backup type</item>
+        <item quantity="other">Keep %1$d copies per backup type</item>
+    </plurals>
     <string name="auto_backup_folder_current">Saving to %1$s</string>
     <string name="auto_backup_folder_not_set">No folder chosen. Scheduled backups start once you choose one.</string>
     <string name="auto_backup_folder_lost">Lost access to %1$s. Choose the folder again to keep backing up.</string>
@@ -2873,16 +2914,24 @@ Details: %2$s</string>
     <string name="auto_backup_keystore">Back up keystore</string>
     <string name="auto_backup_keystore_description">Save a copy of the signing keystore on a schedule</string>
     <string name="auto_backup_everything">Back up everything</string>
-    <string name="auto_backup_everything_description">Save patch bundles, patch profiles, manager settings and patch selections on a schedule</string>
+    <string name="auto_backup_everything_description">Save patch bundles, patch profiles, manager settings and patch selections on a schedule (keystore and app entries are not included)</string>
     <string name="auto_backup_patch_bundles">Back up patch bundles</string>
     <string name="auto_backup_patch_bundles_description">Save your remote patch bundle sources on a schedule</string>
     <string name="auto_backup_patch_profiles">Back up patch profiles</string>
     <string name="auto_backup_patch_profiles_description">Save your patch profiles on a schedule</string>
     <string name="auto_backup_manager_settings">Back up manager settings</string>
     <string name="auto_backup_manager_settings_description">Save manager settings on a schedule, without the GitHub token or keystore passwords</string>
+    <string name="auto_backup_app_entries">Back up app entries</string>
+    <string name="auto_backup_app_entries_description">Save retained patched APKs and their app details to a ZIP archive on a schedule</string>
     <string name="auto_backup_frequency_with_last">%1$s · Last backup %2$s</string>
     <string name="auto_backup_frequency_needs_folder">%1$s · Choose a backup folder to start</string>
     <string name="installer_conflict_system">%1$s is a system app. Removing it for this user leaves the system copy installed. Use a different package name or a supported root mount.</string>
     <string name="installer_conflict_profile">Android still has a record of %1$s outside this profile or has retained its data. Check other profiles and retained app data before retrying.</string>
     <string name="installer_conflict_permission">Another package already owns a permission declared by this APK. The Android installation details identify the conflicting permission or package.</string>
+    <string name="patch_bundle_url_gitlab_https_required">GitLab bundle URLs must use HTTPS.</string>
+    <string name="app_changes_since_version">%1$s changes since %2$s</string>
+    <string name="root_stock_downgrade_title">Install an older version?</string>
+    <string name="root_stock_downgrade_message">%1$s %2$s is installed. Mounting this patch will install the older stock version %3$s and keep your app data. The older version may not recognize that data and could crash until you clear it.</string>
+    <string name="apk_architecture_title">APK for another device</string>
+    <string name="apk_architecture_message">This APK contains native code for %1$s. This device supports %2$s. The patched app may not install or run here. Continue if you plan to use it on another device.</string>
 </resources>

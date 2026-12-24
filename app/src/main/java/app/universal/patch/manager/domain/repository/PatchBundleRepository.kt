@@ -1,11 +1,14 @@
 package app.universal.patch.manager.domain.repository
 
-import app.universal.patch.manager.util.selectSuggestedPatchVersion
+import app.universal.patch.manager.patcher.patch.suggestedMorpheVersions
 
 import android.app.Application
 import android.content.Context
+import android.os.Build
+import android.system.Os
 import android.util.Log
 import androidx.annotation.StringRes
+import androidx.room.withTransaction
 import app.universal.patch.manager.patcher.patch.mostCommonCompatibleVersions as revancedMostCommonCompatibleVersions
 import app.universal.patch.manager.patcher.patch.MetadataPatch as RevancedPatch
 import app.universal.patch.manager.R
@@ -20,6 +23,7 @@ import app.universal.patch.manager.data.room.AppDatabase.Companion.generateUid
 import app.universal.patch.manager.data.room.bundles.PatchBundleEntity
 import app.universal.patch.manager.data.room.bundles.PatchBundleProperties
 import app.universal.patch.manager.data.room.bundles.Source
+import app.universal.patch.manager.data.room.profile.PatchProfilePayload
 import app.universal.patch.manager.domain.bundles.ExternalBundleMetadata
 import app.universal.patch.manager.domain.bundles.ExternalBundleMetadataStore
 import app.universal.patch.manager.domain.bundles.ExternalGraphqlPatchBundle
@@ -28,11 +32,14 @@ import app.universal.patch.manager.domain.bundles.JsonPatchBundle
 import app.universal.patch.manager.data.room.bundles.Source as SourceInfo
 import app.universal.patch.manager.domain.bundles.LocalPatchBundle
 import app.universal.patch.manager.domain.bundles.PatchBundleChangelogEntry
+import app.universal.patch.manager.domain.bundles.PatchBundleChangelogResult
+import app.universal.patch.manager.domain.bundles.isSameRelease
 import app.universal.patch.manager.domain.bundles.mergePatchBundleChangelogs
 import app.universal.patch.manager.domain.bundles.PatchBundleDownloadProgress
 import app.universal.patch.manager.domain.bundles.PatchBundleDownloadResult
 import app.universal.patch.manager.domain.bundles.legacyOfficialBundleRegistryUrl
 import app.universal.patch.manager.domain.bundles.isLegacyOfficialBundle
+import app.universal.patch.manager.domain.bundles.NoAvailableBundleException
 import app.universal.patch.manager.domain.bundles.RemotePatchBundle
 import app.universal.patch.manager.domain.bundles.PatchBundleSource
 import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
@@ -40,23 +47,36 @@ import app.universal.patch.manager.domain.bundles.RepositoryBundleReleaseChannel
 import app.universal.patch.manager.domain.bundles.RepositoryBundleSettings
 import app.universal.patch.manager.domain.bundles.RepositoryBundleSettingsStore
 import app.universal.patch.manager.domain.bundles.legacyDiscoveryEndpoint
+import app.universal.patch.manager.domain.bundles.numericDiscoverySource
+import app.universal.patch.manager.domain.bundles.sameDiscoveryRepository
+import app.universal.patch.manager.domain.bundles.LegacyDiscoveryEndpoint
+import app.universal.patch.manager.domain.bundles.conflictsWithRepository
+import app.universal.patch.manager.domain.bundles.conflictsWithSavedRepository
 import app.universal.patch.manager.domain.bundles.discoveryRegistryMigration
 import app.universal.patch.manager.domain.bundles.DiscoveryRegistryMigration
-import app.universal.patch.manager.domain.bundles.registryBundleIconSource
+import app.universal.patch.manager.domain.bundles.registryReleaseSource
+import app.universal.patch.manager.domain.bundles.registryBundleQuery
 import app.universal.patch.manager.domain.bundles.toExternalBundleMetadata
+import app.universal.patch.manager.network.service.CatalogRequestPolicy
 import app.universal.patch.manager.network.api.ExternalBundlesApi
 import app.universal.patch.manager.network.api.ExternalBundlesEndpoints
 import app.universal.patch.manager.network.dto.ExternalBundleSnapshot
 import app.universal.patch.manager.network.dto.ReVancedAsset
 import app.universal.patch.manager.network.utils.getOrNull
+import app.universal.patch.manager.domain.manager.GitLabBundleCredentials
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.patcher.morphe.MorpheRuntimeBridge
 import app.universal.patch.manager.patcher.revanced.Revanced21RuntimeBridge
 import app.universal.patch.manager.patcher.revanced.Revanced22RuntimeBridge
+import app.universal.patch.manager.network.runtime.LoadedPatcherRuntimePlugin
+import app.universal.patch.manager.network.runtime.PatcherRuntimeKind
+import app.universal.patch.manager.patcher.patch.BundleMetadata
 import app.universal.patch.manager.patcher.patch.PatchInfo
+import app.universal.patch.manager.patcher.runtime.PatcherRuntimePluginRegistry
 import app.universal.patch.manager.patcher.patch.PatchBundle
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo
 import app.universal.patch.manager.patcher.patch.PatchBundleType
+import app.universal.patch.manager.patcher.patch.missingBuild
 import app.universal.patch.manager.patcher.patch.ReseamBundleFormat
 import app.universal.patch.manager.patcher.reseam.ReseamRuntimeBridge
 import app.universal.patch.manager.patcher.runtime.reseam.ReseamRuntimeAssets
@@ -65,6 +85,7 @@ import app.universal.patch.manager.patcher.runtime.revanced.Revanced21RuntimeAss
 import app.universal.patch.manager.patcher.runtime.revanced.Revanced22RuntimeAssets
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.util.DownloadProgressNotifier
+import app.universal.patch.manager.util.removeStaleBundleNotifications
 import app.universal.patch.manager.util.removeUpdatedBundleNotifications
 import app.universal.patch.manager.util.PatchSelection
 import app.universal.patch.manager.util.Options
@@ -82,6 +103,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -89,6 +111,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -121,18 +144,120 @@ import kotlin.collections.LinkedHashSet
 import kotlin.collections.joinToString
 import kotlin.collections.map
 import kotlin.text.ifEmpty
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 
-class PatchBundleRepository(
+// Map equality ignores order, but bundle tabs and recommendation tie-breaks use it.
+private fun <T : Map<Int, PatchBundleInfo.Global>?> Flow<T>.distinctBundleInfo(): Flow<T> =
+    distinctUntilChanged { previous, current ->
+        previous === current || previous?.entries?.toList() == current?.entries?.toList()
+    }
+
+internal suspend fun RemotePatchBundle.hydrateDiscoveryMetadata(
+    resolved: DiscoveryRegistryMigration,
+    hydrated: ExternalBundleMetadata?,
+    fallbackSnapshot: ExternalBundleSnapshot?,
+    migrationEndpoint: String?,
+    expected: ExternalBundleMetadata? = ExternalBundleMetadataStore.read(bundleDirectory)
+): Boolean {
+    val directory = bundleDirectory
+    val latest = ExternalBundleMetadataStore.read(directory)
+    if (!ownsDiscoveryMetadata() || !ExternalBundleMetadataStore.sameSelection(expected, latest)) return false
+    // A legacy endpoint can prove the target without proving who published the saved artifact.
+    // Wait for a selected snapshot rather than relabeling it before Room commits the new URL.
+    if (hydrated == null && !latest?.sourceUrl.isNullOrBlank() &&
+        legacyDiscoveryEndpoint(endpoint)?.sourceUrl != null &&
+        !sameDiscoveryRepository(latest.sourceUrl, resolved.sourceUrl)
+    ) return false
+    val updatedMetadata = hydrated?.copy(
+        iconUrl = hydrated.iconUrl ?: latest?.iconUrl ?: fallbackSnapshot?.iconUrl,
+        ownerAvatarUrl = hydrated.ownerAvatarUrl ?: latest?.ownerAvatarUrl ?: fallbackSnapshot?.ownerAvatarUrl
+    ) ?: latest?.copy(
+        bundleId = 0,
+        sourceUrl = resolved.sourceUrl,
+        apiHost = ExternalBundlesEndpoints.REGISTRY_HOST,
+        // Room may still point at the legacy endpoint after this write. Keep the
+        // saved artifact's channel until a selected snapshot replaces the artifact.
+        iconUrl = latest.iconUrl ?: fallbackSnapshot?.iconUrl,
+        ownerAvatarUrl = latest.ownerAvatarUrl ?: fallbackSnapshot?.ownerAvatarUrl
+    )
+    if (updatedMetadata == null && (this !is JsonPatchBundle || migrationEndpoint != resolved.endpoint ||
+        legacyDiscoveryEndpoint(endpoint)?.let { discoveryRegistryMigration(it) } != resolved)
+    ) return false
+    if (this is ExternalGraphqlPatchBundle) {
+        preserveHistoryScope(latest)
+        if (endpoint != resolved.endpoint && latest != null) {
+            BundleChangelogStore(directory).prepareDiscoveryMigration(this, migrationEndpoint ?: resolved.endpoint, latest)
+        }
+    }
+    coroutineContext.ensureActive()
+    synchronized(ExternalBundleMetadataStore) {
+        val current = ExternalBundleMetadataStore.read(directory)
+        if (!ownsDiscoveryMetadata() || !ExternalBundleMetadataStore.sameSelection(expected, current)) return false
+        val value = updatedMetadata?.let { ExternalBundleMetadataStore.mergeIcons(it, expected, current) }
+        if (endpoint != resolved.endpoint) {
+            ExternalBundleMetadataStore.writeMigration(directory, value, uid, endpoint, migrationEndpoint ?: resolved.endpoint)
+        } else {
+            ExternalBundleMetadataStore.write(directory, checkNotNull(value))
+        }
+    }
+    return true
+}
+
+// Only the original catalog can supply a missing forge. A download URL can be a mirror,
+// and even complete owner/repository names are shared across providers.
+internal suspend fun resolveNumericDiscoveryMigration(
+    legacy: LegacyDiscoveryEndpoint,
+    metadata: ExternalBundleMetadata?,
+    lookup: suspend () -> ExternalBundleSnapshot?
+): DiscoveryRegistryMigration? {
+    requireNotNull(legacy.bundleId)
+    val saved = metadata?.let { numericDiscoverySource(it.sourceUrl, it.ownerName, it.repoName) }
+    if (saved != null) return discoveryRegistryMigration(legacy, saved, isPrerelease = metadata.isPrerelease)
+    val snapshot = lookup() ?: return null
+    if (snapshot.bundleId != legacy.bundleId || snapshot.apiHost != legacy.host ||
+        snapshot.conflictsWithSavedRepository(metadata)) return null
+    val source = numericDiscoverySource(snapshot.sourceUrl, snapshot.ownerName, snapshot.repoName) ?: return null
+    return discoveryRegistryMigration(
+        legacy, source, isPrerelease = if (metadata != null) metadata.isPrerelease else snapshot.isPrerelease
+    )
+}
+
+internal data class DiscoveryHydration(
+    val selected: ExternalBundleSnapshot?,
+    val icons: ExternalBundleSnapshot?
+)
+
+internal suspend fun ExternalBundlesApi.lookupDiscoveryHydration(
+    resolved: DiscoveryRegistryMigration, requestedVersion: String
+): DiscoveryHydration? {
+    val url = resolved.sourceUrl
+    val path = Url(url).encodedPath.trim('/')
+    if ('/' !in path) return null
+    val owner = path.substringBeforeLast('/')
+    val repo = path.substringAfterLast('/')
+    fun accepts(row: ExternalBundleSnapshot) = !row.conflictsWithRepository(owner, repo, url)
+
+    // The cache predicate prevents reuse but still returns a conflicting network reply.
+    // Stop before fallback or publication so the next ordinary check can retry.
+    val reply = getBundleForSource(url, resolved.prerelease, requestedVersion, cacheRelease = ::accepts).getOrNull()
+    if (reply != null && !accepts(reply)) return null
+    val selected = reply?.takeIf { !it.isBundleV3 && !it.downloadUrl.isNullOrBlank() }?.let {
+        if (it.ownerName.isBlank() || it.repoName.isBlank()) it.copy(ownerName = owner, repoName = repo) else it
+    }
+    val icons = if (selected == null || (selected.iconUrl.isNullOrBlank() && selected.ownerAvatarUrl.isNullOrBlank())) {
+        getBundleForSource(url, null, cacheRelease = ::accepts).getOrNull()?.also { if (!accepts(it)) return null }
+    } else null
+    return DiscoveryHydration(selected, icons)
+}
+
+class PatchBundleRepository internal constructor(
     private val app: Application,
     private val networkInfo: NetworkInfo,
     private val prefs: PreferencesManager,
     private val downloadProgressNotifier: DownloadProgressNotifier,
     private val externalBundlesApi: ExternalBundlesApi,
     filesystem: Filesystem,
-    db: AppDatabase,
+    private val db: AppDatabase,
+    private val gitLabCredentials: GitLabBundleCredentials,
 ) {
     private val dao = db.patchBundleDao()
     // Construct Filesystem first so stale bundle DEX caches are gone before a bundle loads.
@@ -141,23 +266,58 @@ class PatchBundleRepository(
 
     private val scope = CoroutineScope(Dispatchers.Default)
     private val store = Store(scope, State(metadataLoaded = false))
-    private val bundleDigestHashCache = ConcurrentHashMap<Int, String>()
+    private val bundleDigestCache = ConcurrentHashMap<Int, CheckedBundleDigest>()
 
     val sources = store.state.map { it.sources.values.toList() }
+    val hasSources = store.state.map { it.sources.isNotEmpty() }.distinctUntilChanged()
     val bundles = store.state.map {
         it.sources.mapNotNull { (uid, src) ->
             uid to (src.patchBundle ?: return@mapNotNull null)
         }.toMap()
     }
     private val cachedAppList = MutableStateFlow<Map<Int, PatchBundleInfo.Global>>(emptyMap())
+    private val pendingCacheWrites = ConcurrentHashMap<Int, PendingCacheWrite>()
+    private val cacheWrites = Channel<Unit>(Channel.CONFLATED).also { writes ->
+        scope.launch(Dispatchers.IO) {
+            for (request in writes) {
+                for ((uid, write) in pendingCacheWrites) {
+                    if (!pendingCacheWrites.remove(uid, write)) continue
+                    if (BundleFileStamp.read(write.archive) != write.digest.stamp ||
+                        readBundleDigestInfo(uid) != write.digest
+                    ) continue
+                    val directory = write.archive.parentFile ?: continue
+                    val info = write.info
+                    if (info == null) {
+                        PatchableAppCache.invalidate(directory)
+                        BundleMetadataCache.invalidate(directory)
+                    } else {
+                        PatchableAppCache.write(directory, write.digest.stamp, info)
+                        write.metadata?.let { BundleMetadataCache.write(directory, it.first, it.second) }
+                    }
+                }
+            }
+        }
+    }
+
+    private data class PendingCacheWrite(
+        val uid: Int,
+        val archive: File,
+        val digest: BundleDigestInfo,
+        val info: PatchBundleInfo.Global?,
+        val metadata: Pair<BundleMetadataCache.Key, BundleMetadata>?,
+    )
     // Preview metadata is never exposed to patch execution or option editors.
-    val appListBundleInfoFlow = kotlinx.coroutines.flow.combine(cachedAppList, store.state) { cached, state ->
-        (if (state.metadataLoaded) state.info else cached).filterValues { it.enabled }
-    }
-    val allBundlesInfoFlow = store.state.map { it.info }
+    val appListBundleInfoFlow = kotlinx.coroutines.flow.combine(
+        cachedAppList,
+        store.state.map { state -> state.info.takeIf { state.metadataLoaded } }
+            .distinctBundleInfo()
+    ) { cached, loaded ->
+        (loaded ?: cached).filterValues { it.enabled }
+    }.distinctBundleInfo()
+    val allBundlesInfoFlow = store.state.map { it.info }.distinctBundleInfo()
     val enabledBundlesInfoFlow = allBundlesInfoFlow.map { info ->
-        info.filter { (_, bundleInfo) -> bundleInfo.enabled }
-    }
+        info.filterValues { it.enabled }
+    }.distinctBundleInfo()
     val bundleInfoFlow = enabledBundlesInfoFlow
 
     fun bundlesByType(type: PatchBundleType) = store.state.map { state ->
@@ -210,8 +370,7 @@ class PatchBundleRepository(
 
         val info = allBundlesInfoFlow.first()
         return activeSelection.keys.any { uid ->
-            info[uid]?.bundleType == PatchBundleType.REVANCED &&
-                resolvedRevancedPatcherVersion(uid) == RevancedPatcherVersion.V22
+            info[uid]?.bundleType == PatchBundleType.REVANCED && bundleUsesRevancedPatcher22(uid)
         }
     }
 
@@ -219,13 +378,12 @@ class PatchBundleRepository(
         packageName: String,
         version: String?,
         versionCode: Long? = null,
-        selectedApp: SelectedApp? = null
+        selectedApp: SelectedApp? = null,
+        resolvedFormFactor: String? = null,
     ) = enabledBundlesInfoFlow.map { bundles ->
-        val factors = if (selectedApp == null) emptySet() else bundles.values.asSequence()
-            .filter { it.bundleType == PatchBundleType.MORPHE }
-            .flatMap { it.patches }.flatMap { it.compatiblePackages.orEmpty() }
-            .filter { it.packageName == packageName }.mapNotNull { it.formFactor }.toSet()
-        val factor = if (factors.size < 2) null else withContext(Dispatchers.IO) {
+        val factor = if (selectedApp == null || bundles.values.none { it.splitsBuildsOf(packageName) }) {
+            null
+        } else resolvedFormFactor ?: withContext(Dispatchers.IO) {
             val apk = when (selectedApp) {
                 is SelectedApp.Local -> selectedApp.file
                 is SelectedApp.Installed -> runCatching {
@@ -248,39 +406,35 @@ class PatchBundleRepository(
 
     val patchCountsFlow = allBundlesInfoFlow.map { it.mapValues { (_, info) -> info.patches.size } }
 
-    private fun suggestedVersionsForFlow(flow: Flow<Map<Int, PatchBundleInfo.Global>>) = flow.map { bundleInfos ->
-        val revancedPatches = bundleInfos.values
+    private fun suggestedVersionsFor(bundleInfos: Collection<PatchBundleInfo>): Map<String, String?> {
+        val revancedPatches = bundleInfos
             .filter { it.bundleType == PatchBundleType.REVANCED }
             .flatMap { info -> info.patches.map(PatchInfo::toPatcherPatch) }
             .toSet()
-        val morphePatches = bundleInfos.values
+        val morphePatches = bundleInfos
             .filter { it.bundleType == PatchBundleType.MORPHE || it.bundleType == PatchBundleType.RESEAM }
             .flatMap { info -> info.patches }
-        val morpheSuggested = suggestedVersionsForMorphe(morphePatches)
+        val morpheSuggested = suggestedMorpheVersions(morphePatches)
         val revancedSuggested = suggestedVersionsForRevanced(revancedPatches)
-        morpheSuggested + revancedSuggested
+        return morpheSuggested + revancedSuggested
     }
 
-    private fun suggestedVersionsByBundleForFlow(flow: Flow<Map<Int, PatchBundleInfo.Global>>) = flow.map { bundleInfos ->
-        bundleInfos.mapValues { (_, info) ->
-            when (info.bundleType) {
-                PatchBundleType.REVANCED -> {
-                    val patches = info.patches.map(PatchInfo::toPatcherPatch).toSet()
-                    suggestedVersionsForRevanced(patches)
-                }
-                PatchBundleType.MORPHE -> {
-                    suggestedVersionsForMorphe(info.patches)
-                }
-                PatchBundleType.RESEAM -> suggestedVersionsForMorphe(info.patches)
-                PatchBundleType.AMPLE -> emptyMap()
+    internal fun suggestedVersionsForBundle(info: PatchBundleInfo): Map<String, String?> =
+        when (info.bundleType) {
+            PatchBundleType.REVANCED -> {
+                val patches = info.patches.map(PatchInfo::toPatcherPatch).toSet()
+                suggestedVersionsForRevanced(patches)
             }
+            PatchBundleType.MORPHE, PatchBundleType.RESEAM -> suggestedMorpheVersions(info.patches)
+            PatchBundleType.AMPLE -> emptyMap()
         }
-    }
 
-    val suggestedVersions = suggestedVersionsForFlow(enabledBundlesInfoFlow)
-    val suggestedVersionsByBundle = suggestedVersionsByBundleForFlow(enabledBundlesInfoFlow)
-    val appListSuggestedVersions = suggestedVersionsForFlow(appListBundleInfoFlow)
-    val appListSuggestedVersionsByBundle = suggestedVersionsByBundleForFlow(appListBundleInfoFlow)
+    internal fun suggestedVersionsByBundleFor(bundleInfos: Collection<PatchBundleInfo>) =
+        bundleInfos.associate { it.uid to suggestedVersionsForBundle(it) }
+
+    val suggestedVersions = enabledBundlesInfoFlow.map { suggestedVersionsFor(it.values) }
+    val suggestedVersionsByBundle = enabledBundlesInfoFlow.map { suggestedVersionsByBundleFor(it.values) }
+    val appListSuggestedVersionsByBundle = appListBundleInfoFlow.map { suggestedVersionsByBundleFor(it.values) }
 
     private val manualUpdateInfoFlow = MutableStateFlow<Map<Int, ManualBundleUpdateInfo>>(emptyMap())
     val manualUpdateInfo: StateFlow<Map<Int, ManualBundleUpdateInfo>> = manualUpdateInfoFlow.asStateFlow()
@@ -302,7 +456,42 @@ class PatchBundleRepository(
     val discoveryImportQueued: StateFlow<Set<String>> = discoveryImportQueuedFlow.asStateFlow()
 
     private val discoveryMigrationMutex = Mutex()
+    private val pendingDownloads = PendingBundleDownloads()
     private val updateJobMutex = Mutex()
+
+    private val historyRevision = MutableStateFlow(0L)
+    internal val changelogRevision = historyRevision.asStateFlow()
+    // Lists observe every write. An open dialog only needs changes to its own store.
+    private val sourceHistoryRevisions = ConcurrentHashMap<Int, MutableStateFlow<Long>>()
+
+    internal fun changelogRevisionFor(uid: Int): StateFlow<Long> =
+        sourceHistoryRevisions.getOrPut(uid) { MutableStateFlow(0L) }
+
+    private fun notifyChangelogChanged(uid: Int) {
+        sourceHistoryRevisions[uid]?.update { it + 1 }
+        historyRevision.update { it + 1 }
+    }
+
+    private val accountRevision = MutableStateFlow(0L)
+    internal val changelogAccountRevision = accountRevision.asStateFlow()
+
+    init {
+        scope.launch {
+            gitLabCredentials.generation.collect {
+                accountRevision.update { it + 1 }
+                historyRevision.update { it + 1 }
+                // Both badge publishers hold this lock. Re-read after waiting so an older
+                // change cannot clear a badge already fetched by the next account.
+                updateJobMutex.withLock {
+                    val active = gitLabCredentials.generation.first()
+                    manualUpdateInfoFlow.update { badges -> badges.filterValues { it.visibleFor(active) } }
+                    // Posted notifications survive process death, even when no badges have loaded yet.
+                    runCatching { removeStaleBundleNotifications(app, active) }
+                        .onFailure { Log.w(tag, "Failed to refresh bundle update notification", it) }
+                }
+            }
+        }
+    }
     private var updateJob: Job? = null
     private val updateStateMutex = Mutex()
     private val changelogHistoryMutex = Mutex()
@@ -330,10 +519,6 @@ class PatchBundleRepository(
     private val discoveryImportQueue = ArrayDeque<DiscoveryImportRequest>()
     private val discoveryImportQueuedKeys = LinkedHashSet<String>()
     private var discoveryImportJob: Job? = null
-    private val changelogHistoryJson = Json {
-        encodeDefaults = true
-        ignoreUnknownKeys = true
-    }
 
     private fun nextBundleProgressOrder(): Long = bundleProgressOrder.incrementAndGet()
 
@@ -446,6 +631,8 @@ class PatchBundleRepository(
             enabled &&
             state is PatchBundleSource.State.Available
 
+    private fun RemotePatchBundle.canHaveUpdateBadge() = isManualUpdateEligible() || (updatesAutomatically && enabled)
+
     private suspend fun cancelUpdateJob() {
         updateJobMutex.withLock {
             updateJob?.cancel()
@@ -503,14 +690,24 @@ class PatchBundleRepository(
 
     private fun localImportBundleCount(): Int = localImportTotalBundles.coerceAtLeast(1)
 
-    private fun changelogHistoryFile(uid: Int): File =
-        directoryOf(uid).resolve("changelog_history.json")
+    private fun changelogStore(uid: Int) = BundleChangelogStore(directoryOf(uid))
 
-    private fun changelogHistoryIdentityFile(uid: Int): File =
-        directoryOf(uid).resolve("changelog_history_identity.txt")
+    // Check under changelogHistoryMutex, not before a network request that can span migration.
+    private suspend fun isCurrentHistory(uid: Int, identity: String?): Boolean {
+        if (identity == null) return true
+        // A request can outlive a change of endpoint, channel, account or publisher.
+        // Accept equivalent reconstructions, but retry if the live source changed during lookup.
+        while (true) {
+            val current = store.state.value.sources[uid] as? RemotePatchBundle ?: return false
+            val matches = current.changelogHistoryIdentity() == identity
+            if (store.state.value.sources[uid] === current) return matches
+        }
+    }
 
-    suspend fun getChangelogHistory(source: PatchBundleSource): List<PatchBundleChangelogEntry> =
-        getChangelogHistory(source.uid, resolveChangelogHistoryIdentity(source))
+    suspend fun getChangelogHistory(source: PatchBundleSource): List<PatchBundleChangelogEntry> {
+        if (source.hasProvisionalHistoryIdentity()) return emptyList()
+        return getChangelogHistory(source.uid, resolveChangelogHistoryIdentity(source))
+    }
 
     suspend fun getChangelogHistory(uid: Int): List<PatchBundleChangelogEntry> =
         getChangelogHistory(uid, expectedIdentity = null)
@@ -522,15 +719,32 @@ class PatchBundleRepository(
         withContext(Dispatchers.IO) {
             val storageLimit = normalizedChangelogStorageLimit()
             changelogHistoryMutex.withLock {
-                reconcileChangelogHistoryIdentityInternal(uid, expectedIdentity)
-                val current = trimChangelogHistoryEntries(readChangelogHistoryInternal(uid), storageLimit)
-                writeChangelogHistoryInternal(uid, current)
+                if (!isCurrentHistory(uid, expectedIdentity)) return@withLock emptyList()
+                val store = changelogStore(uid)
+                val entries = store.read(expectedIdentity)
+                val current = trimChangelogHistoryEntries(entries, storageLimit)
+                if (current != entries) {
+                    store.write(expectedIdentity, current)
+                    // A failed cache write leaves the old rows in place. Don't trigger a read loop.
+                    if (store.read(expectedIdentity) == current) notifyChangelogChanged(uid)
+                }
                 current
             }
         }
 
-    suspend fun setChangelogHistory(source: PatchBundleSource, entries: List<PatchBundleChangelogEntry>) {
-        setChangelogHistory(source.uid, entries, resolveChangelogHistoryIdentity(source))
+    suspend fun restoreChangelogHistory(
+        source: PatchBundleSource,
+        entries: List<PatchBundleChangelogEntry>
+    ): Boolean = withContext(Dispatchers.IO) {
+        val storageLimit = normalizedChangelogStorageLimit()
+        changelogHistoryMutex.withLock {
+            if (source.hasProvisionalHistoryIdentity()) return@withLock false
+            val identity = resolveChangelogHistoryIdentity(source)
+            if (!isCurrentHistory(source.uid, identity)) return@withLock false
+            changelogStore(source.uid).restore(identity, entries, storageLimit).also { changed ->
+                if (changed) notifyChangelogChanged(source.uid)
+            }
+        }
     }
 
     suspend fun setChangelogHistory(uid: Int, entries: List<PatchBundleChangelogEntry>) {
@@ -545,8 +759,8 @@ class PatchBundleRepository(
         withContext(Dispatchers.IO) {
             val storageLimit = normalizedChangelogStorageLimit()
             changelogHistoryMutex.withLock {
-                reconcileChangelogHistoryIdentityInternal(uid, expectedIdentity)
-                writeChangelogHistoryInternal(uid, trimChangelogHistoryEntries(entries, storageLimit))
+                changelogStore(uid).write(expectedIdentity, trimChangelogHistoryEntries(entries, storageLimit))
+                notifyChangelogChanged(uid)
             }
         }
     }
@@ -559,65 +773,144 @@ class PatchBundleRepository(
     private suspend fun mergeChangelogHistory(
         uid: Int,
         entries: List<PatchBundleChangelogEntry>,
-        expectedIdentity: String?
+        expectedIdentity: String?,
+        includeFetched: Boolean = false,
+        provisionalLatest: PatchBundleChangelogEntry? = null,
+        fetchedSource: RemotePatchBundle? = null,
+        keepDownloadedRelease: Boolean = false,
     ): List<PatchBundleChangelogEntry> = withContext(Dispatchers.IO) {
         val storageLimit = normalizedChangelogStorageLimit()
         changelogHistoryMutex.withLock {
-            reconcileChangelogHistoryIdentityInternal(uid, expectedIdentity)
-            val current = trimChangelogHistoryEntries(readChangelogHistoryInternal(uid), storageLimit)
-            val updated = mergeChangelogHistoryEntries(current, entries, storageLimit)
-            writeChangelogHistoryInternal(uid, updated)
-            updated
+            if (fetchedSource != null && fetchedSource.changelogHistoryIdentity() != expectedIdentity) {
+                return@withLock emptyList()
+            }
+            if (!isCurrentHistory(uid, expectedIdentity)) return@withLock emptyList()
+            val store = changelogStore(uid)
+            val stored = store.read(expectedIdentity)
+            val current = trimChangelogHistoryEntries(stored, storageLimit)
+            // Check both sources under the lock. Even a summary from the resolved
+            // repository owns its release URL and notes over a provisional asset.
+            val incoming = if (provisionalLatest != null &&
+                current.none { it.isSameRelease(provisionalLatest) } &&
+                entries.none { it.isSameRelease(provisionalLatest) }
+            ) entries + provisionalLatest else entries
+            val accepted = store.filteredEntries(expectedIdentity, incoming)
+            val merged = mergeChangelogHistoryEntries(current, accepted, Int.MAX_VALUE)
+            val updated = merged.take(storageLimit)
+            val importedVersion = if (keepDownloadedRelease || fetchedSource?.importBaseline != null) {
+                accepted.singleOrNull()?.version
+            } else null
+            store.write(expectedIdentity, updated, importedVersion)
+            if (updated != stored && store.read(expectedIdentity) == updated) notifyChangelogChanged(uid)
+            if (includeFetched) merged else updated
         }
     }
 
-    suspend fun synchronizeChangelogHistory(source: RemotePatchBundle): List<PatchBundleChangelogEntry> {
-        runCatching { source.fetchLatestReleaseInfo() }
-            .getOrNull()
-            ?.let { latestAsset ->
-                recordChangelog(source, latestAsset)
-            }
+    suspend fun synchronizeChangelogHistory(
+        source: RemotePatchBundle,
+        includeFetched: Boolean = false
+    ): List<PatchBundleChangelogEntry> = synchronizeScopedChangelogHistory(source, includeFetched).entries
+
+    internal suspend fun synchronizeScopedChangelogHistory(
+        source: RemotePatchBundle,
+        includeFetched: Boolean
+    ): RemotePatchBundle.FetchedHistory {
+        // Capture the key used by the disk read, even when a refresh supersedes the query.
+        suspend fun fromDisk(): RemotePatchBundle.FetchedHistory {
+            val identity = source.changelogHistoryIdentity()
+            val rows = if (source.hasProvisionalHistoryIdentity()) emptyList()
+                else getChangelogHistory(source.uid, identity)
+            return RemotePatchBundle.FetchedHistory(identity, rows)
+        }
+        val historyIdentity = source.changelogHistoryIdentity()
+        // Each bundle has a single history file. A warm latest lookup can leave a numeric
+        // source unresolved, so merge its latest and history together after resolution.
+        val unresolved = source.hasProvisionalHistoryIdentity()
+        suspend fun readLatest() = try {
+            source.fetchLatestChangelogAsset()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        val result = readLatest()
+        val pendingLookup = unresolved || result?.provisional == true
+        val latest = result?.asset
+        if (!pendingLookup && latest != null) recordChangelog(source, latest, historyIdentity)
         val historyFetchLimit = normalizedChangelogFetchLimit().let { limit ->
             if (limit == Int.MAX_VALUE) limit else limit + 1
         }
-        val historyEntries = source.fetchHistoricalChangelogEntries(historyFetchLimit)
-        return if (historyEntries.isEmpty()) {
-            getChangelogHistory(source)
+        val historyEntries: List<PatchBundleChangelogEntry>
+        val resolvedIdentity: String
+        if (source is ExternalGraphqlPatchBundle) {
+            // The ID lookup can resolve a provisional source. Use the key captured
+            // with the actual query, not whatever a later refresh has published.
+            val fetched = source.fetchScopedHistory(historyFetchLimit) ?: return fromDisk()
+            historyEntries = fetched.entries
+            resolvedIdentity = fetched.identity
         } else {
-            mergeChangelogHistory(source.uid, historyEntries, source.changelogHistoryIdentity())
+            historyEntries = source.fetchHistoricalChangelogEntries(historyFetchLimit)
+            resolvedIdentity = historyIdentity
         }
+        if (source.changelogHistoryIdentity() != resolvedIdentity) return fromDisk()
+        val provisionalLatest = if (pendingLookup && result != null) {
+            // The history lookup can disprove the warm asset's origin. Never let
+            // that release displace a row in the newly resolved repository.
+            val origin = (source as? ExternalGraphqlPatchBundle)?.changelogOrigin()
+            val candidate = if (origin != null && result.discoveryOrigin?.matches(origin) == false) {
+                readLatest()
+            } else result
+            if (source.changelogHistoryIdentity() != resolvedIdentity) return fromDisk()
+            candidate?.takeIf { origin == null || it.discoveryOrigin?.matches(origin) != false }
+                ?.let { PatchBundleChangelogEntry.fromAsset(it.asset, hasReleaseBody = false) }
+        } else null
+        if (historyEntries.isEmpty() && provisionalLatest == null) return fromDisk()
+        val rows = mergeChangelogHistory(
+            source.uid, historyEntries, resolvedIdentity, includeFetched, provisionalLatest, fetchedSource = source
+        )
+        return if (source.changelogHistoryIdentity() == resolvedIdentity) {
+            RemotePatchBundle.FetchedHistory(resolvedIdentity, rows)
+        } else fromDisk()
     }
 
     suspend fun recordChangelog(
         source: RemotePatchBundle,
         asset: app.universal.patch.manager.network.dto.ReVancedAsset,
-        hasReleaseBody: Boolean = false
+        historyIdentity: String,
+        keepDownloadedRelease: Boolean = false
+    ) = recordChangelog(
+        source, PatchBundleChangelogResult(asset), historyIdentity, keepDownloadedRelease = keepDownloadedRelease
+    )
+
+    internal suspend fun recordChangelog(
+        source: RemotePatchBundle,
+        result: PatchBundleChangelogResult,
+        historyIdentity: String,
+        keepDownloadedRelease: Boolean = false
     ) {
-        recordChangelog(source.uid, asset, source.changelogHistoryIdentity(), hasReleaseBody)
+        val asset = result.asset
+        val hasReleaseBody = result.hasReleaseBody
+        // A slow download must not relabel a previous account's release notes with the current identity.
+        if (source.hasProvisionalHistoryIdentity()) return
+        if (historyIdentity != source.changelogHistoryIdentity()) return
+        if (!hasReleaseBody && source is ExternalGraphqlPatchBundle) {
+            val cached = source.cachedDiscoveryChangelog(asset) ?: return
+            if (cached.provisional) {
+                mergeChangelogHistory(source.uid, emptyList(), historyIdentity,
+                    provisionalLatest = PatchBundleChangelogEntry.fromAsset(asset, hasReleaseBody = false))
+                return
+            }
+        }
+        if (hasReleaseBody && !result.matchesSource(source)) return
+        mergeChangelogHistory(
+            source.uid, listOf(PatchBundleChangelogEntry.fromAsset(asset, hasReleaseBody)),
+            historyIdentity, fetchedSource = source, keepDownloadedRelease = keepDownloadedRelease
+        )
     }
 
     suspend fun recordChangelog(uid: Int, asset: app.universal.patch.manager.network.dto.ReVancedAsset) {
-        recordChangelog(uid, asset, expectedIdentity = null)
-    }
-
-    private suspend fun recordChangelog(
-        uid: Int,
-        asset: app.universal.patch.manager.network.dto.ReVancedAsset,
-        expectedIdentity: String?,
-        hasReleaseBody: Boolean = false
-    ) {
-        val entry = PatchBundleChangelogEntry.fromAsset(asset, hasReleaseBody)
-        withContext(Dispatchers.IO) {
-            val storageLimit = normalizedChangelogStorageLimit()
-            changelogHistoryMutex.withLock {
-                reconcileChangelogHistoryIdentityInternal(uid, expectedIdentity)
-                val current = trimChangelogHistoryEntries(readChangelogHistoryInternal(uid), storageLimit)
-                val updated = mergePatchBundleChangelogs(
-                    current, listOf(entry), storageLimit
-                )
-                writeChangelogHistoryInternal(uid, updated)
-            }
-        }
+        val entry = PatchBundleChangelogEntry.fromAsset(asset, hasReleaseBody = false)
+        mergeChangelogHistory(uid, listOf(entry), expectedIdentity = null)
     }
 
     private fun mergeChangelogHistoryEntries(
@@ -641,61 +934,8 @@ class PatchBundleRepository(
         prefs.bundleChangelogStorageLimit.get()
             .coerceAtLeast(PreferencesManager.MIN_BUNDLE_CHANGELOG_HISTORY_LIMIT)
 
-    private fun readChangelogHistoryInternal(uid: Int): List<PatchBundleChangelogEntry> {
-        val file = changelogHistoryFile(uid)
-        if (!file.exists()) return emptyList()
-        val content = runCatching { file.readText() }.getOrDefault("")
-        if (content.isBlank()) return emptyList()
-        return runCatching {
-            changelogHistoryJson.decodeFromString<List<PatchBundleChangelogEntry>>(content)
-        }.getOrDefault(emptyList())
-    }
-
-    private fun writeChangelogHistoryInternal(uid: Int, entries: List<PatchBundleChangelogEntry>) {
-        val file = changelogHistoryFile(uid)
-        if (entries.isEmpty()) {
-            runCatching { file.delete() }
-            return
-        }
-        file.parentFile?.mkdirs()
-        runCatching {
-            file.writeText(changelogHistoryJson.encodeToString(entries))
-        }
-    }
-
-    private fun readChangelogHistoryIdentityInternal(uid: Int): String? {
-        val file = changelogHistoryIdentityFile(uid)
-        if (!file.exists()) return null
-        return runCatching { file.readText().trim() }
-            .getOrNull()
-            ?.takeIf { it.isNotEmpty() }
-    }
-
-    private fun writeChangelogHistoryIdentityInternal(uid: Int, identity: String?) {
-        val file = changelogHistoryIdentityFile(uid)
-        val normalized = identity?.trim()?.takeIf { it.isNotEmpty() }
-        if (normalized == null) {
-            runCatching { file.delete() }
-            return
-        }
-        file.parentFile?.mkdirs()
-        runCatching { file.writeText(normalized) }
-    }
-
-    private fun reconcileChangelogHistoryIdentityInternal(uid: Int, expectedIdentity: String?) {
-        val normalized = expectedIdentity?.trim()?.takeIf { it.isNotEmpty() }
-        val current = readChangelogHistoryIdentityInternal(uid)
-        if (normalized == null) {
-            if (current != null) writeChangelogHistoryIdentityInternal(uid, null)
-            return
-        }
-        if (current != null && current != normalized) {
-            writeChangelogHistoryInternal(uid, emptyList())
-        }
-        if (current != normalized) {
-            writeChangelogHistoryIdentityInternal(uid, normalized)
-        }
-    }
+    private fun PatchBundleSource.hasProvisionalHistoryIdentity() =
+        this is ExternalGraphqlPatchBundle && mayResolveHistoryIdentity()
 
     private suspend fun resolveChangelogHistoryIdentity(source: PatchBundleSource): String? =
         source.asRemoteOrNull
@@ -738,11 +978,45 @@ class PatchBundleRepository(
         return bundle.name
     }
 
-    suspend fun snapshotSelection(selection: PatchSelection) =
-        selection.toPayload(sources.first(), bundleInfoFlow.first())
+    suspend fun snapshotSelection(selection: PatchSelection) = store.state.first().let { state ->
+        selection.toPayload(state.sources.values.toList(), state.info)
+    }
 
-    suspend fun snapshotSelection(selection: PatchSelection, options: Options) =
-        selection.toPayload(sources.first(), bundleInfoFlow.first(), options)
+    suspend fun snapshotSelection(selection: PatchSelection, options: Options) = store.state.first().let { state ->
+        selection.toPayload(state.sources.values.toList(), state.info, options)
+    }
+
+    internal class AppliedSelectionSnapshot(
+        private val payload: PatchProfilePayload,
+        private val archives: Map<Int, Pair<File, BundleArchiveIdentity>>
+    ) {
+        fun confirmedPayload(): PatchProfilePayload = payload.copy(bundles = payload.bundles.map { bundle ->
+            val unchanged = archives[bundle.bundleUid]?.let { (archive, identity) ->
+                BundleArchiveIdentity.read(archive) == identity
+            } == true
+            if (unchanged) bundle else bundle.withoutRevision()
+        })
+    }
+
+    internal suspend fun snapshotAppliedSelection(
+        selection: PatchSelection,
+        options: Options,
+        patchedAt: Long
+    ): AppliedSelectionSnapshot? = withContext(Dispatchers.IO) {
+        val state = store.state.value
+        val payload = selection.toPayload(
+            state.sources.values.toList(), state.info, options, includeRevision = true
+        )?.withPatchTimeIfMissing(patchedAt) ?: return@withContext null
+        val archives = payload.bundles.mapNotNull { bundle ->
+            val uid = bundle.bundleUid
+            val archive = state.sources[uid]?.patchesJarFile ?: return@mapNotNull null
+            val digest = bundleDigestCache[uid]?.takeIf { it.info.hash == bundle.archiveSha256 }
+            val identity = digest?.archiveIdentity ?: return@mapNotNull null
+            if (BundleArchiveIdentity.read(archive) != identity) return@mapNotNull null
+            uid to (archive to identity)
+        }.toMap()
+        AppliedSelectionSnapshot(payload, archives)
+    }
 
     private suspend inline fun dispatchAction(
         name: String,
@@ -752,6 +1026,46 @@ class PatchBundleRepository(
             override suspend fun ActionContext.execute(current: State) = block(current)
             override fun toString() = name
         })
+    }
+
+    // The update slot serializes publications. A reload can also retry an unresolved
+    // decision, so consume each backup once. Sidecar snapshots live in this process.
+    private val pendingSelections = ConcurrentHashMap<Int, suspend () -> Unit>()
+    private val recoveryMutex = Mutex()
+
+    private suspend fun recoverSelections(onlyUid: Int? = null) = recoveryMutex.withLock {
+        for ((uid, recover) in pendingSelections) {
+            if (onlyUid != null && uid != onlyUid) continue
+            recover()
+            pendingSelections.remove(uid, recover)
+        }
+    }
+
+    // Store.dispatch normally logs action failures and resumes the caller. Remote updates
+    // need the actual outcome before publishing history or clearing notifications.
+    private suspend fun dispatchUpdate(
+        afterReload: suspend () -> Unit,
+        block: suspend (markChanged: (Int) -> Unit) -> State
+    ) {
+        var result: Result<State>? = null
+        dispatchAction("Apply updated bundles") {
+            val changed = mutableSetOf<Int>()
+            val applied = runCatching { block { uid -> changed += uid } }
+            result = applied
+            // A late exception can leave Room ahead of Redux. Return the durable state to
+            // the store before propagating the original failure or cancellation to settings.
+            applied.getOrElse { failure ->
+                if (changed.isEmpty()) throw failure
+                try {
+                    doReload(changed)
+                } catch (reloadFailure: Exception) {
+                    failure.addSuppressed(reloadFailure)
+                    throw failure
+                }
+            }
+        }
+        afterReload()
+        checkNotNull(result).getOrThrow()
     }
 
     private suspend inline fun <T> withTrackedReload(crossinline block: suspend () -> T): T {
@@ -769,16 +1083,12 @@ class PatchBundleRepository(
     /**
      * Performs a reload. Do not call this outside of a store action.
      */
-    private suspend fun doReload(): State {
+    private suspend fun doReload(replacedBundles: Set<Int> = emptySet()): State {
+        recoverSelections()
+        val useMetadataCache = !store.state.value.metadataLoaded
         val entities = loadFromDb()
-
-        val sources = entities.associate { it.uid to it.load() }.toMutableMap()
-        cachedAppList.value = withContext(Dispatchers.IO) {
-            sources.mapNotNull { (uid, source) ->
-                if (source.patchBundle == null) return@mapNotNull null
-                PatchableAppCache.read(directoryOf(uid), uid, source.displayTitle, source.version, source.enabled)
-                    ?.let { uid to it }
-            }.toMap()
+        val sources = withContext(Dispatchers.IO) {
+            entities.associate { it.uid to it.load() }.toMutableMap()
         }
         val entityByUid = entities.associateBy { it.uid }
         sources.forEach { (uid, source) ->
@@ -787,7 +1097,8 @@ class PatchBundleRepository(
             val isExternal = remote is ExternalGraphqlPatchBundle
             var effectiveEntity = entity
 
-            if (isExternal && entity.versionHash.isNullOrBlank()) {
+            // Before the first download the sidecar describes a choice, not an installation.
+            if (isExternal && entity.versionHash.isNullOrBlank() && remote.patchesJarFile.isFile) {
                 val externalMeta = ExternalBundleMetadataStore.read(directoryOf(uid))
                 val externalVersion = externalMeta?.version?.takeIf { it.isNotBlank() }
                 if (externalVersion != null) {
@@ -824,6 +1135,7 @@ class PatchBundleRepository(
             val sources = state.sources.toMutableMap()
             val info = state.info.toMutableMap()
             nameChanges.forEach { (uid, name) ->
+                recoverSelections(uid)
                 updateDb(uid) { it.copy(name = name) }
                 sources[uid] = sources[uid]!!.copy(name = name)
                 info[uid] = info[uid]?.copy(name = name) ?: return@forEach
@@ -831,30 +1143,38 @@ class PatchBundleRepository(
 
             State(sources.toPersistentMap(), info.toPersistentMap())
         }
-        val info = loadMetadata(sources).toMutableMap()
-        // Reseam stores identity in its signed catalog rather than a Java JAR manifest.
-        // Read it through the runtime so malformed or untrusted catalogs cannot supply names.
-        info.filterValues { it.bundleType == PatchBundleType.RESEAM }.keys.forEach { uid ->
-            val source = sources[uid] ?: return@forEach
-            val bundle = source.patchBundle ?: return@forEach
-            val catalogName = runCatching { ReseamRuntimeBridge.loadBundleName(bundle.patchesJar) }
-                .getOrNull() ?: return@forEach
-            if (catalogName != source.name) {
-                updateDb(uid) { it.copy(name = catalogName) }
-                val renamedSource = source.copy(name = catalogName)
-                sources[uid] = renamedSource
-                info[uid] = info[uid]?.copy(name = renamedSource.displayTitle) ?: return@forEach
-            }
-        }
+        val info = loadMetadata(sources, useMetadataCache, replacedBundles)
 
         manualUpdateInfoFlow.update { current ->
             current.filterKeys { uid ->
-                val bundle = sources[uid] as? RemotePatchBundle
-                bundle?.isManualUpdateEligible() == true
+                val bundle = sources[uid] as? RemotePatchBundle ?: return@filterKeys false
+                bundle.canHaveUpdateBadge()
             }
         }
 
         return State(sources.toPersistentMap(), info.toPersistentMap())
+    }
+
+    /** Read app-list previews while the initial runtime scan is still in progress. */
+    suspend fun loadStartupPreview() = withContext(Dispatchers.IO) {
+        if (store.state.value.metadataLoaded) return@withContext
+        val legacyRemoved = prefs.legacyOfficialBundleRemoved.get()
+        cachedAppList.value = dao.all().mapNotNull { entity ->
+            if (!entity.enabled || (legacyRemoved && isLegacyOfficialBundle(entity.uid, entity.source.toString()))) {
+                return@mapNotNull null
+            }
+            val directory = bundlesDir.resolve(entity.uid.toString())
+            val archive = directory.resolve(PatchBundleSource.ARCHIVE_FILE_NAME)
+            val stamp = BundleFileStamp.read(archive) ?: return@mapNotNull null
+            try {
+                loadGuard.checkReadable(entity.uid, archive)
+            } catch (_: PatchBundleHeldBackException) {
+                return@mapNotNull null
+            }
+            val title = entity.displayName?.takeUnless { it.isBlank() }
+                ?: entity.name.ifEmpty { app.getString(R.string.patches_name_fallback) }
+            PatchableAppCache.read(directory, stamp, entity.uid, title, true)?.let { entity.uid to it }
+        }.toMap()
     }
 
     suspend fun reload() = withTrackedReload {
@@ -865,6 +1185,11 @@ class PatchBundleRepository(
 
     suspend fun awaitReady() {
         reloadInProgress.first { inProgress -> !inProgress }
+    }
+
+    internal suspend fun sourcesForBackup(): List<PatchBundleSource> {
+        awaitReady()
+        return sources.first()
     }
 
     private suspend fun loadFromDb(): List<PatchBundleEntity> =
@@ -956,40 +1281,63 @@ class PatchBundleRepository(
         }
     }
 
+    internal data class BundleArchiveIdentity(
+        val device: Long,
+        val inode: Long,
+        val size: Long,
+        val modifiedAt: Long,
+        val changedAt: Long
+    ) {
+        companion object {
+            fun read(file: File): BundleArchiveIdentity? = runCatching {
+                val stat = Os.stat(file.path)
+                BundleArchiveIdentity(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime, stat.st_ctime)
+            }.getOrNull()
+        }
+    }
+
     private data class BundleDigestInfo(
         val hash: String,
         val size: Long,
         val lastModified: Long,
-    )
+        val archiveUpdatedAt: Long? = null
+    ) {
+        val stamp get() = BundleFileStamp(size, lastModified)
+        val knownArchiveUpdateTime get() = archiveUpdatedAt ?: lastModified.takeIf { it > 0L }
+    }
 
-    private fun bundleDigestFile(uid: Int) = directoryOf(uid).resolve("patches.sha256")
+    private fun bundleDigestFile(uid: Int) = bundlesDir.resolve(uid.toString()).resolve("patches.sha256")
 
     private fun readBundleDigestInfo(uid: Int): BundleDigestInfo? {
-        val file = bundleDigestFile(uid)
-        if (!file.exists()) return null
-        val content = runCatching { file.readText() }.getOrDefault("").trim()
-        if (content.isBlank()) return null
+        val content = runCatching { bundleDigestFile(uid).readText().trim() }.getOrNull()
+            ?.takeIf { it.isNotEmpty() } ?: return null
         val parts = content.split('|')
         if (parts.size < 3) return null
         val hash = parts[0].trim().takeIf { it.isNotEmpty() } ?: return null
         val size = parts[1].toLongOrNull() ?: return null
         val lastModified = parts[2].toLongOrNull() ?: return null
-        return BundleDigestInfo(hash, size, lastModified)
+        return BundleDigestInfo(hash, size, lastModified, parts.getOrNull(3)?.toLongOrNull())
     }
 
-    fun installedBundleSha256(uid: Int): String? = bundleDigestHashCache[uid]
+    fun installedBundleSha256(uid: Int): String? = bundleDigestCache[uid]?.info?.hash
 
     private fun writeBundleDigestInfo(uid: Int, info: BundleDigestInfo) {
         val file = bundleDigestFile(uid)
         file.parentFile?.mkdirs()
-        runCatching { file.writeText("${info.hash}|${info.size}|${info.lastModified}") }
+        runCatching {
+            writeBundleCacheFile(
+                file,
+                "${info.hash}|${info.size}|${info.lastModified}|${info.archiveUpdatedAt ?: ""}",
+                maxBytes = 256
+            )
+        }
     }
 
     private fun computeBundleHash(file: File): String? {
         return runCatching {
             val digest = MessageDigest.getInstance("SHA-256")
             file.inputStream().use { input ->
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                val buffer = ByteArray(64 * 1024)
                 while (true) {
                     val read = input.read(buffer)
                     if (read == -1) break
@@ -1041,55 +1389,74 @@ class PatchBundleRepository(
         }
     }
 
-    private suspend fun ensureBundleCacheValid(uid: Int, bundle: PatchBundle) {
-        withContext(Dispatchers.IO) {
-            val file = File(bundle.patchesJar)
-            if (!file.exists()) {
-                bundleDigestHashCache.remove(uid)
-                return@withContext
-            }
+    private data class CheckedBundleDigest(
+        val info: BundleDigestInfo,
+        val verifiedContents: Boolean,
+        // A cached hash can be attributed to a patch run only for the file that was verified.
+        val archiveIdentity: BundleArchiveIdentity?
+    )
 
-            val size = runCatching { file.length() }.getOrDefault(0L)
-            val lastModified = runCatching { file.lastModified() }.getOrDefault(0L)
-            val existing = readBundleDigestInfo(uid)
-            if (existing != null && existing.size == size && existing.lastModified == lastModified) {
-                bundleDigestHashCache[uid] = existing.hash
-                return@withContext
-            }
-
-            val hash = computeBundleHash(file) ?: run {
-                bundleDigestHashCache.remove(uid)
-                return@withContext
-            }
-            val changed = existing == null || existing.hash != hash
-            if (changed) {
-                clearBundleOdex(uid)
-            }
-            writeBundleDigestInfo(uid, BundleDigestInfo(hash, size, lastModified))
-            bundleDigestHashCache[uid] = hash
+    private fun ensureBundleCacheValid(
+        uid: Int,
+        file: File,
+        verifyContents: Boolean,
+        sourceUpdatedAt: Long?
+    ): CheckedBundleDigest? {
+        val archiveIdentity = BundleArchiveIdentity.read(file)
+        val stamp = BundleFileStamp.read(file)
+        if (stamp == null) {
+            bundleDigestCache.remove(uid)
+            return null
         }
+
+        val existing = readBundleDigestInfo(uid)
+        if (!verifyContents && existing != null && existing.stamp == stamp) {
+            val verifiedIdentity = bundleDigestCache[uid]
+                ?.takeIf { it.info == existing && it.archiveIdentity == archiveIdentity }
+                ?.archiveIdentity
+            return CheckedBundleDigest(existing, verifiedContents = false, archiveIdentity = verifiedIdentity)
+                .also { bundleDigestCache[uid] = it }
+        }
+
+        // Reuse a previously trusted inspection only after verifying the current archive bytes,
+        // even if its size and modification time match the existing DEX cache.
+        val hash = computeBundleHash(file)
+        if (hash == null || BundleFileStamp.read(file) != stamp ||
+            (archiveIdentity != null && BundleArchiveIdentity.read(file) != archiveIdentity)
+        ) {
+            bundleDigestCache.remove(uid)
+            return null
+        }
+        if (existing?.hash != hash) clearBundleOdex(uid)
+
+        val archiveUpdatedAt = when {
+            existing == null -> sourceUpdatedAt ?: stamp.lastModified.takeIf { it > 0L }
+            existing.hash == hash -> existing.knownArchiveUpdateTime ?: sourceUpdatedAt
+            else -> System.currentTimeMillis()
+        }
+        val digest = BundleDigestInfo(hash, stamp.size, stamp.lastModified, archiveUpdatedAt)
+        if (existing != digest) writeBundleDigestInfo(uid, digest)
+        return CheckedBundleDigest(digest, verifiedContents = true, archiveIdentity = archiveIdentity)
+            .also { bundleDigestCache[uid] = it }
     }
 
     private fun loadBundleMetadataInternal(
         bundle: PatchBundle,
-        source: PatchBundleSource? = null
-    ): Pair<PatchBundleType, List<PatchInfo>> {
+        source: PatchBundleSource,
+        declaredType: PatchBundleType?,
+    ): BundleMetadata {
         val bundlePath = bundle.patchesJar
-        val declaredType = detectDeclaredBundleType(bundle, source)
         if (declaredType == PatchBundleType.RESEAM) {
             if (!ReseamRuntimeAssets.isAvailable(app)) {
                 throw IllegalStateException("Reseam runtime plugin is not installed or trusted.")
             }
-            return PatchBundleType.RESEAM to
-                ReseamRuntimeBridge.loadMetadata(bundlePath)
+            return ReseamRuntimeBridge.loadCatalogMetadata(bundlePath)
         }
         if (declaredType == PatchBundleType.MORPHE) {
-            return PatchBundleType.MORPHE to MorpheRuntimeBridge.loadMetadata(bundlePath)
+            return BundleMetadata(PatchBundleType.MORPHE, MorpheRuntimeBridge.loadMetadataEntries(bundlePath))
         }
 
-        val preferredRevancedVersion = source?.uid
-            ?.let(::resolvedRevancedPatcherVersion)
-            ?: RevancedPatcherVersion.V22
+        val preferredRevancedVersion = resolvedRevancedPatcherVersion(source.uid)
         val revancedVersionsToTry = buildList {
             add(preferredRevancedVersion)
             add(
@@ -1102,12 +1469,12 @@ class PatchBundleRepository(
 
         val revancedFailures = linkedMapOf<RevancedPatcherVersion, Throwable>()
         for ((index, version) in revancedVersionsToTry.withIndex()) {
-            val revancedResult = runCatching { loadRevancedMetadata(bundle, bundlePath, version) }
+            val revancedResult = runCatching {
+                BundleMetadata(PatchBundleType.REVANCED, loadRevancedMetadataEntries(bundlePath, version))
+            }
             if (revancedResult.isSuccess) {
-                source?.uid?.let { uid ->
-                    persistRevancedPatcherHint(uid, version)
-                }
-                return PatchBundleType.REVANCED to revancedResult.getOrThrow()
+                persistRevancedPatcherHint(source.uid, version)
+                return revancedResult.getOrThrow()
             }
 
             val throwable = revancedResult.exceptionOrNull()
@@ -1138,12 +1505,12 @@ class PatchBundleRepository(
         }
 
         val morpheResult = if (MorpheRuntimeAssets.isAvailable(app)) {
-            runCatching { MorpheRuntimeBridge.loadMetadata(bundlePath) }
+            runCatching { BundleMetadata(PatchBundleType.MORPHE, MorpheRuntimeBridge.loadMetadataEntries(bundlePath)) }
         } else {
             Result.failure(missingRuntimeException("Morphe"))
         }
         if (morpheResult.isSuccess) {
-            return PatchBundleType.MORPHE to morpheResult.getOrThrow()
+            return morpheResult.getOrThrow()
         }
 
         val error = IllegalStateException("Failed to load patch bundle metadata")
@@ -1155,20 +1522,19 @@ class PatchBundleRepository(
         throw error
     }
 
-    private fun loadRevancedMetadata(
-        bundle: PatchBundle,
+    private fun loadRevancedMetadataEntries(
         bundlePath: String,
         version: RevancedPatcherVersion
-    ): List<PatchInfo> = when (version) {
+    ): List<Map<String, Any?>> = when (version) {
         RevancedPatcherVersion.V21 -> {
             if (!Revanced21RuntimeAssets.isAvailable(app)) {
                 throw missingRuntimeException("ReVanced v21")
             }
-            Revanced21RuntimeBridge.loadMetadata(bundlePath)
+            Revanced21RuntimeBridge.loadMetadataEntries(bundlePath)
         }
         RevancedPatcherVersion.V22 -> {
             if (!Revanced22RuntimeAssets.isAvailable(app)) throw missingRuntimeException("ReVanced v22")
-            Revanced22RuntimeBridge.loadMetadata(bundlePath)
+            Revanced22RuntimeBridge.loadMetadataEntries(bundlePath)
         }
     }
 
@@ -1246,6 +1612,9 @@ class PatchBundleRepository(
         return RevancedPatcherVersion.fromStorage(raw)
     }
 
+    internal fun bundleUsesRevancedPatcher22(uid: Int): Boolean =
+        resolvedRevancedPatcherVersion(uid) == RevancedPatcherVersion.V22
+
     private fun resolvedRevancedPatcherVersion(uid: Int): RevancedPatcherVersion =
         readRevancedPatcherHint(uid) ?: RevancedPatcherVersion.V21
 
@@ -1260,87 +1629,165 @@ class PatchBundleRepository(
         runCatching { file.delete() }
     }
 
-    private suspend fun loadBundleMetadata(
-        uid: Int,
+    private fun loadBundleMetadata(
         bundle: PatchBundle,
-        source: PatchBundleSource? = null
-    ): Pair<PatchBundleType, List<PatchInfo>> {
-        ensureBundleCacheValid(uid, bundle)
-        val initial = runCatching { loadGuard.read(uid, File(bundle.patchesJar)) { loadBundleMetadataInternal(bundle, source) } }
-        if (initial.isSuccess || initial.exceptionOrNull() is PatchBundleHeldBackException) return initial.getOrThrow()
+        source: PatchBundleSource,
+        declaredType: PatchBundleType?,
+    ): BundleMetadata {
+        fun load() = loadGuard.read(source.uid, File(bundle.patchesJar)) {
+            loadBundleMetadataInternal(bundle, source, declaredType)
+        }
 
-        clearBundleOdex(uid)
-        val retry = runCatching { loadGuard.read(uid, File(bundle.patchesJar)) { loadBundleMetadataInternal(bundle, source) } }
+        val initial = runCatching { load() }
+        val failure = initial.exceptionOrNull()
+        if (failure is CancellationException || failure is PatchBundleHeldBackException) throw failure
+        if (initial.isSuccess) return initial.getOrThrow()
+
+        clearBundleOdex(source.uid)
+        val retry = runCatching { load() }
+        val retryFailure = retry.exceptionOrNull()
+        if (retryFailure is CancellationException || retryFailure is PatchBundleHeldBackException) throw retryFailure
         if (retry.isSuccess) return retry.getOrThrow()
 
         val error = IllegalStateException("Failed to load patch bundle metadata")
-        initial.exceptionOrNull()?.let(error::addSuppressed)
-        retry.exceptionOrNull()?.let(error::addSuppressed)
+        failure?.let(error::addSuppressed)
+        retryFailure?.let(error::addSuppressed)
         throw error
     }
 
-    private suspend fun loadMetadata(sources: MutableMap<Int, PatchBundleSource>): Map<Int, PatchBundleInfo.Global> {
-        // Map bundles -> sources
-        val map = sources.mapNotNull { (_, src) ->
-            (src.patchBundle ?: return@mapNotNull null) to src
-        }.toMap()
+    private fun reseamSignerPin(directory: File): String? = runCatching {
+        val file = directory.resolve("reseam-signer")
+        if (file.length() !in 64L..128L) return null
+        file.readText().trim().lowercase(Locale.ROOT).takeIf { signer ->
+            signer.length == 64 && signer.all { it in '0'..'9' || it in 'a'..'f' }
+        }
+    }.getOrNull()
 
-        if (map.isEmpty()) return emptyMap()
+    private fun metadataRuntimeIdentity(runtime: LoadedPatcherRuntimePlugin): BundleMetadataCache.RuntimeIdentity? {
+        val apk = runtime.apkFile
+        val stamp = BundleFileStamp(runtime.apkSize, runtime.apkLastModified)
+        if (BundleFileStamp.read(apk) != stamp) return null
+        val hash = computeBundleHash(apk) ?: return null
+        if (BundleFileStamp.read(apk) != stamp) return null
+        return BundleMetadataCache.RuntimeIdentity(
+            runtime.kind.id, runtime.id, runtime.version, apk.absolutePath, stamp.size, stamp.lastModified, hash
+        )
+    }
 
+    private suspend fun loadMetadata(
+        sources: MutableMap<Int, PatchBundleSource>,
+        useMetadataCache: Boolean,
+        replacedBundles: Set<Int>,
+    ): Map<Int, PatchBundleInfo.Global> = withContext(Dispatchers.IO) {
+        if (sources.values.none { it.patchBundle != null }) return@withContext emptyMap()
         ensureBundleCacheInitialized()
 
-        val failures = mutableListOf<Pair<Int, Throwable>>()
+        val runtimes = PatcherRuntimePluginRegistry.trustedSnapshot()
+        val runtimeIdentities = mutableMapOf<PatcherRuntimeKind, BundleMetadataCache.RuntimeIdentity?>()
+        // Patch code can use either Java's default locale or Android's resource locale.
+        val language = Locale.getDefault().toLanguageTag() + "/" + app.resources.configuration.locales.toLanguageTags()
         val metadata = mutableMapOf<Int, PatchBundleInfo.Global>()
+        val cacheBatch = mutableListOf<PendingCacheWrite>()
 
-        for ((bundle, src) in map) {
-            try {
-                val (bundleType, patches) = loadBundleMetadata(src.uid, bundle, src)
-                metadata[src.uid] = PatchBundleInfo.Global(
-                    src.displayTitle,
-                    src.version,
-                    src.uid,
-                    bundleType,
-                    src.enabled,
-                    patches
+        for ((uid, source) in sources) {
+            ensureActive()
+            val bundle = source.patchBundle ?: continue
+            val archive = File(bundle.patchesJar)
+            val directory = requireNotNull(archive.parentFile)
+            val declaredType = detectDeclaredBundleType(bundle, source)
+            val checkedDigest = ensureBundleCacheValid(
+                uid, archive,
+                verifyContents = useMetadataCache || uid in replacedBundles || !BundleMetadataCache.hasSnapshot(directory),
+                sourceUpdatedAt = source.updatedAt
+            )
+            val digest = checkedDigest?.info
+            val relevantRuntimes = runtimes.values.filter { runtime ->
+                if (checkedDigest?.verifiedContents != true) return@filter false
+                when (declaredType) {
+                    PatchBundleType.MORPHE -> runtime.kind == PatcherRuntimeKind.MORPHE
+                    PatchBundleType.RESEAM -> runtime.kind == PatcherRuntimeKind.RESEAM
+                    PatchBundleType.REVANCED ->
+                        runtime.kind == PatcherRuntimeKind.REVANCED_V21 || runtime.kind == PatcherRuntimeKind.REVANCED_V22
+                    else -> runtime.kind != PatcherRuntimeKind.RESEAM && runtime.kind != PatcherRuntimeKind.SHARED_SUPPORT
+                }
+            }.sortedBy { it.kind.id }
+            val identities = relevantRuntimes.mapNotNull { runtime ->
+                if (runtime.kind !in runtimeIdentities) {
+                    runtimeIdentities[runtime.kind] = metadataRuntimeIdentity(runtime)
+                }
+                runtimeIdentities[runtime.kind]
+            }
+            val key = digest?.takeIf { identities.isNotEmpty() && identities.size == relevantRuntimes.size }?.let {
+                BundleMetadataCache.Key(
+                    it.hash, BuildConfig.VERSION_CODE, Build.VERSION.SDK_INT, language, identities,
+                    declaredType?.name, resolvedRevancedPatcherVersion(uid).storageValue,
+                    if (declaredType == PatchBundleType.RESEAM) reseamSignerPin(directory) else null
                 )
-                withContext(Dispatchers.IO) {
-                    PatchableAppCache.write(directoryOf(src.uid), metadata.getValue(src.uid))
-                }
+            }
+
+            var cacheHit = false
+            val loaded = try {
+                val cached = if (useMetadataCache && key != null && PatcherRuntimePluginRegistry.trustedSnapshot() == runtimes) {
+                    loadGuard.checkReadable(uid, archive)
+                    BundleMetadataCache.read(directory, key)?.takeIf {
+                        BundleFileStamp.read(archive) == digest.stamp &&
+                            PatcherRuntimePluginRegistry.trustedSnapshot() == runtimes &&
+                            (it.type != PatchBundleType.RESEAM || reseamSignerPin(directory) == key.reseamSigner)
+                    }
+                } else null
+                cacheHit = cached != null
+                cached ?: loadBundleMetadata(bundle, source, declaredType)
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Throwable) {
-                detectDeclaredBundleType(bundle, src)?.let { declaredType ->
-                    metadata[src.uid] = PatchBundleInfo.Global(
-                        src.displayTitle,
-                        src.version,
-                        src.uid,
-                        declaredType,
-                        src.enabled,
-                        emptyList()
-                    )
+                declaredType?.let {
+                    metadata[uid] = PatchBundleInfo.Global(source.displayTitle, source.version, uid, it, source.enabled, emptyList())
                 }
-                failures += src.uid to error
-                Log.e(tag, "Failed to load bundle ${src.name}", error)
+                // Record the failure in the same reload so it cannot overwrite a later success.
+                sources[uid] = source.copy(error = error)
+                if (digest != null) cacheBatch += PendingCacheWrite(uid, archive, digest, info = null, metadata = null)
+                Log.e(tag, "Failed to load bundle ${source.name}", error)
+                continue
+            }
+
+            val catalogName = loaded.catalogName
+            val currentSource = if (catalogName != null && catalogName != source.name) {
+                updateDb(uid) { it.copy(name = catalogName) }
+                source.copy(name = catalogName).also { sources[uid] = it }
+            } else source
+            val info = PatchBundleInfo.Global(
+                currentSource.displayTitle, currentSource.version, uid, loaded.type, currentSource.enabled,
+                loaded.patches, archiveSha256 = digest?.hash,
+                archiveUpdatedAt = digest?.knownArchiveUpdateTime
+            )
+            metadata[uid] = info
+            if (digest != null) {
+                val writeKey = key?.takeIf { !cacheHit && PatcherRuntimePluginRegistry.trustedSnapshot() == runtimes }?.copy(
+                    revancedPatcher = resolvedRevancedPatcherVersion(uid).storageValue,
+                    reseamSigner = if (loaded.type == PatchBundleType.RESEAM) reseamSignerPin(directory) else null
+                )
+                cacheBatch += PendingCacheWrite(uid, archive, digest, info, writeKey?.let { it to loaded })
             }
         }
 
-        // Commit failures with this reload. A queued action could otherwise overwrite
-        // a newer successful reload after a runtime install or trust change.
-        failures.forEach { (uid, throwable) ->
-            sources[uid] = sources[uid]?.copy(error = throwable) ?: return@forEach
+        for (write in cacheBatch) {
+            pendingCacheWrites.merge(write.uid, write) { previous, latest ->
+                // Preserve a pending snapshot only when the newer reload still accepts this archive.
+                if (latest.info != null && latest.metadata == null && previous.digest == latest.digest) {
+                    latest.copy(metadata = previous.metadata)
+                } else latest
+            }
         }
-
-        return metadata
+        if (cacheBatch.isNotEmpty()) cacheWrites.trySend(Unit)
+        metadata
     }
 
-    suspend fun findBestBundleVersionMatch(
+    private fun findBestBundleVersionMatch(
+        scopedBundles: List<PatchBundleInfo.Scoped>,
         packageName: String,
-        version: String?,
-        versionCode: Long? = null
-    ): BundleVersionMatch? =
-        withContext(Dispatchers.Default) {
-            val scopedBundles = scopedBundleInfoFlow(packageName, version, versionCode).first()
-            if (scopedBundles.isEmpty()) return@withContext null
-
-            val suggestedByBundle = suggestedVersionsByBundle.first()
+        version: String?
+    ): BundleVersionMatch? = run {
+            val suggestedByBundle = suggestedVersionsByBundleFor(scopedBundles)
             val normalizedVersion = version?.trim().orEmpty()
             var best: BundleVersionCandidate? = null
 
@@ -1402,14 +1849,15 @@ class PatchBundleRepository(
     suspend fun assessVersionSelection(
         packageName: String,
         version: String,
-        versionCode: Long? = null
+        versionCode: Long? = null,
+        selectedApp: SelectedApp? = null
     ) =
         withContext(Dispatchers.Default) {
-            val match = findBestBundleVersionMatch(packageName, version, versionCode)
-            val suggestedVersion = suggestedVersions.first()[packageName]
+            val bundles = scopedBundleInfoFlow(packageName, version, versionCode, selectedApp).first()
+            val match = findBestBundleVersionMatch(bundles, packageName, version)
+            val suggestedVersion = suggestedVersionsFor(bundles)[packageName]
             val suggestedVersionCodes = suggestedVersion?.let { targetVersion ->
-                enabledBundlesInfoFlow.first().values
-                    .asSequence()
+                bundles.asSequence()
                     .filter { it.bundleType == PatchBundleType.MORPHE }
                     .flatMap { it.patches.asSequence() }
                     .flatMap { it.compatiblePackages.orEmpty().asSequence() }
@@ -1444,7 +1892,8 @@ class PatchBundleRepository(
                 suggestedVersion = suggestedVersion,
                 suggestedVersionCodes = suggestedVersionCodes,
                 canContinueWithUniversalFallback = canContinueWithUniversalFallback,
-                requiresUniversalPatchesEnabled = requiresUniversalPatchesEnabled
+                requiresUniversalPatchesEnabled = requiresUniversalPatchesEnabled,
+                missingBuild = bundles.missingBuild()
             )
         }
 
@@ -1453,7 +1902,9 @@ class PatchBundleRepository(
      */
     private fun directoryOf(uid: Int) = bundlesDir.resolve(uid.toString()).also { it.mkdirs() }
 
-    private fun PatchBundleEntity.load(): PatchBundleSource {
+    private fun PatchBundleEntity.load(): PatchBundleSource = load(null)
+
+    private fun PatchBundleEntity.load(stagedMetadata: ExternalBundleMetadata?): PatchBundleSource {
         val dir = directoryOf(uid)
         val actualName =
             name.ifEmpty { app.getString(R.string.patches_name_fallback) }
@@ -1495,8 +1946,11 @@ class PatchBundleRepository(
                     repositorySettings.useSpecificVersion,
                     repositorySettings.selectedVersion,
                 ).let { jsonBundle ->
-                    val external = ExternalBundleMetadataStore.read(dir)
-                    if (external == null) {
+                    val external = stagedMetadata ?: ExternalBundleMetadataStore.read(dir)
+                    val pinnedLegacySidecar = stagedMetadata == null && external != null &&
+                        repositorySettings.useSpecificVersion &&
+                        ExternalBundleMetadataStore.retainsLegacySelection(dir, uid, source.url.toString(), external)
+                    if (external == null || pinnedLegacySidecar) {
                         jsonBundle
                     } else {
                         ExternalGraphqlPatchBundle(
@@ -1811,50 +2265,31 @@ class PatchBundleRepository(
     suspend fun setDisplayName(uid: Int, displayName: String?): DisplayNameUpdateResult {
         val normalized = displayName?.trim()?.takeUnless { it.isEmpty() }
 
-        val result = withContext(Dispatchers.IO) {
-            val props = dao.getProps(uid) ?: return@withContext DisplayNameUpdateResult.NOT_FOUND
-            val currentName = props.displayName?.trim()
-
-            if (normalized == null && currentName == null) {
-                return@withContext DisplayNameUpdateResult.NO_CHANGE
+        // Serialize the read and write with selection commits. A stale whole-row upsert
+        // could otherwise restore the previous endpoint after a successful download.
+        var result: kotlin.Result<DisplayNameUpdateResult>? = null
+        dispatchAction("Set display name ($uid)") { state ->
+            val change = runCatching {
+                val props = dao.getProps(uid) ?: return@runCatching DisplayNameUpdateResult.NOT_FOUND
+                when {
+                    normalized == props.displayName?.trim() -> DisplayNameUpdateResult.NO_CHANGE
+                    normalized != null && dao.hasDisplayNameConflict(uid, normalized) -> DisplayNameUpdateResult.DUPLICATE
+                    else -> {
+                        updateDb(uid) { it.copy(displayName = normalized) }
+                        DisplayNameUpdateResult.SUCCESS
+                    }
+                }
             }
-            if (normalized != null && currentName != null && normalized == currentName) {
-                return@withContext DisplayNameUpdateResult.NO_CHANGE
-            }
-
-            if (normalized != null && dao.hasDisplayNameConflict(uid, normalized)) {
-                return@withContext DisplayNameUpdateResult.DUPLICATE
-            }
-
-            dao.upsert(
-                PatchBundleEntity(
-                    uid = uid,
-                    name = props.name,
-                    displayName = normalized,
-                    versionHash = props.versionHash,
-                    source = props.source,
-                    autoUpdate = props.autoUpdate,
-                    searchUpdate = props.searchUpdate,
-                    lastNotifiedVersion = props.lastNotifiedVersion,
-                    enabled = props.enabled,
-                    sortOrder = props.sortOrder,
-                    createdAt = props.createdAt,
-                    updatedAt = props.updatedAt
-                )
-            )
-            DisplayNameUpdateResult.SUCCESS
-        }
-
-        if (result == DisplayNameUpdateResult.SUCCESS || result == DisplayNameUpdateResult.NO_CHANGE) {
-            dispatchAction("Sync display name ($uid)") { state ->
-                val src = state.sources[uid] ?: return@dispatchAction state
-                val updated = src.copy(displayName = normalized)
-                state.copy(sources = state.sources.put(uid, updated))
+            result = change
+            when (change.getOrNull()) {
+                DisplayNameUpdateResult.SUCCESS, DisplayNameUpdateResult.NO_CHANGE -> {
+                    val src = state.sources[uid] ?: return@dispatchAction state
+                    state.copy(sources = state.sources.put(uid, src.copy(displayName = normalized)))
+                }
+                else -> state
             }
         }
-
-
-        return result
+        return checkNotNull(result).getOrThrow()
     }
 
     suspend fun updateRemoteEndpoint(
@@ -1862,10 +2297,11 @@ class PatchBundleRepository(
         newUrl: String,
         onProgress: PatchBundleDownloadProgress? = null,
         discoverySettings: RepositoryBundleSettings? = null,
+        allowMeteredOnce: Boolean = false,
     ): Boolean = scope.async {
         // The accepted change and its download must survive the details screen closing.
         // Return failures to the caller without cancelling the repository's store scope.
-        runCatching { updateRemoteEndpointInternal(src, newUrl, onProgress, discoverySettings) }
+        runCatching { updateRemoteEndpointInternal(src, newUrl, onProgress, discoverySettings, allowMeteredOnce) }
     }.await().getOrThrow()
 
     private suspend fun updateRemoteEndpointInternal(
@@ -1873,6 +2309,7 @@ class PatchBundleRepository(
         newUrl: String,
         onProgress: PatchBundleDownloadProgress?,
         discoverySettings: RepositoryBundleSettings?,
+        allowMeteredOnce: Boolean,
     ): Boolean {
         val normalizedUrl = try {
             normalizeRemoteBundleUrl(newUrl)
@@ -1884,7 +2321,7 @@ class PatchBundleRepository(
         }
 
         if (discoverySettings != null) {
-            return updateDiscoveryReleaseSelection(src.uid, normalizedUrl, discoverySettings, onProgress)
+            return updateDiscoveryReleaseSelection(src, normalizedUrl, discoverySettings, onProgress, allowMeteredOnce)
         }
 
         var endpointChanged = false
@@ -1892,6 +2329,7 @@ class PatchBundleRepository(
             dispatchAction("Update bundle url (${src.uid})") { state ->
                 val currentSource = state.sources[src.uid] as? RemotePatchBundle
                     ?: return@dispatchAction state
+                recoverSelections(src.uid)
                 if (normalizedUrl == currentSource.endpoint) {
                     if (discoverySettings != null) {
                         RepositoryBundleSettingsStore.write(directoryOf(src.uid), discoverySettings)
@@ -1903,8 +2341,7 @@ class PatchBundleRepository(
                 val props = dao.getProps(src.uid) ?: return@dispatchAction state
                 val now = System.currentTimeMillis()
                 changelogHistoryMutex.withLock {
-                    writeChangelogHistoryInternal(src.uid, emptyList())
-                    writeChangelogHistoryIdentityInternal(src.uid, null)
+                    changelogStore(src.uid).clear()
                 }
                 if (discoverySettings != null) {
                     RepositoryBundleSettingsStore.write(directoryOf(src.uid), discoverySettings)
@@ -1941,6 +2378,7 @@ class PatchBundleRepository(
                     updatedAt = updatedProps.updatedAt
                 )
                 val updatedSource = entity.load()
+                if (updatedSource is JsonPatchBundle) updatedSource.rememberInstalledRepository(currentSource.endpoint)
                 // The new link is another source: the signer pinned for the old one says nothing about it
                 updatedSource.resetTrustedSigner()
                 manualUpdateInfoFlow.update { current -> current - src.uid }
@@ -1954,14 +2392,12 @@ class PatchBundleRepository(
         if (!endpointChanged) return false
 
         val updatedSource = store.state.value.sources[src.uid] as? RemotePatchBundle ?: return true
-        val allowUnsafeDownload = prefs.allowMeteredUpdates.get()
         val progressNotification =
             downloadProgressNotifier.begin(bundleImportLabel(updatedSource.endpoint, progressLabelFor(updatedSource)))
         val updated = try {
             updateNow(
                 force = true,
                 showToast = true,
-                allowUnsafeNetwork = allowUnsafeDownload,
                 onPerBundleProgress = { bundle, bytesRead, bytesTotal ->
                     if (bundle.uid == updatedSource.uid) {
                         progressNotification.update(bytesRead, bytesTotal)
@@ -1982,25 +2418,35 @@ class PatchBundleRepository(
 
     /** Preserve the active Discovery endpoint until its replacement has downloaded successfully. */
     private suspend fun updateDiscoveryReleaseSelection(
-        uid: Int,
+        source: RemotePatchBundle,
         endpoint: String,
         settings: RepositoryBundleSettings,
-        onProgress: PatchBundleDownloadProgress?
+        onProgress: PatchBundleDownloadProgress?,
+        allowMeteredOnce: Boolean,
     ): Boolean = withRemoteUpdateReservation(onQueued = ::notifyQueuedBundleSetting) {
+        recoverSelections()
+        val uid = source.uid
         val props = dao.getProps(uid) ?: return@withRemoteUpdateReservation false
+        if (props.source != SourceInfo.from(source.endpoint)) {
+            // Recovery may have resolved a previously unreadable commit. Reject stale
+            // consent, but let the picker observe the current row on its next attempt.
+            dispatchAction("Reconcile discovery selection ($uid)") { state ->
+                val live = state.sources[uid] as? RemotePatchBundle
+                if (live?.endpoint == source.endpoint) withTrackedReload { doReload(setOf(uid)) } else state
+            }
+            return@withRemoteUpdateReservation false
+        }
         val candidate = PatchBundleEntity(
             uid = uid, name = props.name, displayName = props.displayName,
             versionHash = props.versionHash, source = SourceInfo.from(endpoint),
             autoUpdate = props.autoUpdate, searchUpdate = props.searchUpdate,
             lastNotifiedVersion = props.lastNotifiedVersion, enabled = props.enabled,
             sortOrder = props.sortOrder, createdAt = props.createdAt, updatedAt = props.updatedAt
-        ).load() as? RemotePatchBundle ?: return@withRemoteUpdateReservation false
-        val directory = directoryOf(uid)
-        val previousMetadata = ExternalBundleMetadataStore.read(directory)
-        var committed = false
+        ).load() as? ExternalGraphqlPatchBundle ?: return@withRemoteUpdateReservation false
+        candidate.stageReleaseSelection(source.endpoint)
         try {
-            committed = performRemoteUpdate(
-                force = true, showToast = true, allowUnsafeNetwork = prefs.allowMeteredUpdates.get(),
+            performRemoteUpdate(
+                force = true, showToast = true, allowUnsafeNetwork = allowMeteredOnce,
                 showProgress = true,
                 onPerBundleProgress = onProgress?.let { callback ->
                     { _: RemotePatchBundle, bytes: Long, total: Long? -> callback(bytes, total) }
@@ -2008,15 +2454,8 @@ class PatchBundleRepository(
                 onBundleUpdated = null, predicate = { it.uid == uid }, refreshMetadata = true,
                 selectionOverrides = mapOf(uid to candidate), discoverySelections = mapOf(uid to settings)
             ).updated
-            committed
         } finally {
-            // Metadata lookup can write the candidate's version before the APK has downloaded.
-            if (!committed) withContext(NonCancellable) {
-                if (dao.getProps(uid) != null) {
-                    if (previousMetadata != null) ExternalBundleMetadataStore.write(directory, previousMetadata)
-                    else ExternalBundleMetadataStore.clear(directory)
-                }
-            }
+            candidate.discardReleaseSelection()
         }
     }
 
@@ -2025,6 +2464,9 @@ class PatchBundleRepository(
 
         dispatchAction("Update timestamps (${src.uid})") { state ->
             val currentSource = state.sources[src.uid] ?: return@dispatchAction state
+            // Restore can change either timestamp without publishing a new archive.
+            // Resolve the pending commit against the untouched row first.
+            recoverSelections(src.uid)
             updateDb(src.uid) {
                 it.copy(
                     createdAt = createdAt ?: it.createdAt,
@@ -2065,6 +2507,7 @@ class PatchBundleRepository(
                     bytesTotal = null,
                 )
 
+                var replacedUid: Int? = null
                 val tempFile = withContext(Dispatchers.IO) {
                     File.createTempFile("local_bundle", ".jar", app.cacheDir)
                 }
@@ -2133,8 +2576,12 @@ class PatchBundleRepository(
                     val localBundle = LocalPatchBundle(
                         displayName, uid, existingProps?.displayName, null, null, null, directoryOf(uid), true
                     )
-                    val fileHint = if (ReseamBundleFormat.isCandidate(tempFile, sourceNameHint)) "bundle.reseam" else sourceNameHint
+                    val reseam = ReseamBundleFormat.isCandidate(tempFile, sourceNameHint)
+                    val fileHint = if (reseam) "bundle.reseam" else sourceNameHint
                     try {
+                        require(!reseam || ReseamBundleFormat.isBundle(tempFile)) {
+                            "Invalid Reseam bundle."
+                        }
                         val moved = localBundle.replaceFromTempFile(
                             tempFile,
                             totalBytes = replaceTotal
@@ -2165,6 +2612,7 @@ class PatchBundleRepository(
                                 }
                             }
                         }
+                        replacedUid = uid
                         writeLocalBundleHint(uid, fileHint)
                         createEntity(
                             name = manifestName ?: existingProps?.name.orEmpty(),
@@ -2193,7 +2641,7 @@ class PatchBundleRepository(
                     bytesTotal = null,
                 )
                 withTrackedReload {
-                    dispatchAction("Add bundle") { doReload() }
+                    dispatchAction("Add bundle") { doReload(setOfNotNull(replacedUid)) }
                 }
                 setLocalImportProgress(
                     baseProcessed = baseProcessed,
@@ -2251,14 +2699,15 @@ class PatchBundleRepository(
         onProgress: PatchBundleDownloadProgress? = null,
         useSpecificVersion: Boolean = false,
         selectedVersion: ReVancedAsset? = null,
-    ) {
+        keepDownloadedRelease: Boolean = false,
+    ): RemotePatchBundle? {
         val normalizedUrl = try {
             normalizeRemoteBundleUrl(url)
         } catch (e: IllegalArgumentException) {
             withContext(Dispatchers.Main) {
                 app.toast(e.message ?: "Invalid bundle URL")
             }
-            return
+            return null
         }
 
         val entity = createEntity(
@@ -2281,41 +2730,47 @@ class PatchBundleRepository(
             )
         }
         val src = entity.load() as RemotePatchBundle
-        dispatchAction("Add bundle ($url)") { state ->
-            state.copy(sources = state.sources.put(src.uid, src))
-        }
-        withTimeoutOrNull(2_000) {
-            sources.first { list -> list.any { it.uid == src.uid } }
-        }
-
-        val allowUnsafeDownload = prefs.allowMeteredUpdates.get()
-        val progressNotification = downloadProgressNotifier.begin(
-            importLabel ?: bundleImportLabel(normalizedUrl).let { label ->
-                if (label.equals("patches patch bundle", ignoreCase = true) ||
-                    label.equals("patch patch bundle", ignoreCase = true)
-                ) app.getString(R.string.patch_bundle_download_title) else label
+        // Register before publication so even a concurrent refresh can hand off the selection.
+        // A new publisher at the same UID is not the source the importer created.
+        return pendingDownloads.track(mapOf(src.uid to src.downloadSelectionKey)) { requested ->
+            dispatchAction("Add bundle ($url)") { state ->
+                state.copy(sources = state.sources.put(src.uid, src))
             }
-        )
-        val updated = try {
-            updateNow(
-                allowUnsafeNetwork = allowUnsafeDownload,
-                showProgress = showInAppProgress,
-                onPerBundleProgress = { bundle, bytesRead, bytesTotal ->
-                    if (bundle.uid == src.uid) {
-                        progressNotification.update(bytesRead, bytesTotal)
-                        onProgress?.invoke(bytesRead, bytesTotal)
-                    }
-                },
-                predicate = { it.uid == src.uid }
+            withTimeoutOrNull(2_000) {
+                sources.first { list -> list.any { it.uid == src.uid } }
+            }
+
+            val progressNotification = downloadProgressNotifier.begin(
+                importLabel ?: bundleImportLabel(normalizedUrl).let { label ->
+                    if (label.equals("patches patch bundle", ignoreCase = true) ||
+                        label.equals("patch patch bundle", ignoreCase = true)
+                    ) app.getString(R.string.patch_bundle_download_title) else label
+                }
             )
-        } catch (error: CancellationException) {
-            progressNotification.cancel()
-            throw error
-        } catch (error: Exception) {
-            progressNotification.fail()
-            throw error
+            val updated = try {
+                updateNow(
+                    showProgress = showInAppProgress,
+                    onPerBundleProgress = { bundle, bytesRead, bytesTotal ->
+                        if (bundle.uid == src.uid) {
+                            progressNotification.update(bytesRead, bytesTotal)
+                            onProgress?.invoke(bytesRead, bytesTotal)
+                        }
+                    },
+                    keepDownloadedRelease = keepDownloadedRelease,
+                    predicate = { requested.matches(it.uid, it.downloadSelectionKey) }
+                )
+            } catch (error: CancellationException) {
+                progressNotification.cancel()
+                throw error
+            } catch (error: Exception) {
+                progressNotification.fail()
+                throw error
+            }
+            if (updated) progressNotification.complete() else progressNotification.fail()
+            (store.state.value.sources[src.uid] as? RemotePatchBundle)?.takeIf {
+                requested.matches(it.uid, it.downloadSelectionKey)
+            }
         }
-        if (updated) progressNotification.complete() else progressNotification.fail()
     }
 
     suspend fun createRemoteFromDiscovery(
@@ -2347,45 +2802,52 @@ class PatchBundleRepository(
             prerelease = if (preferLatestAcrossChannels) null else bundle.isPrerelease
         )
 
-        val entity = createEntity(
-            "",
-            SourceInfo.from(validatedUrl),
-            autoUpdate,
-            searchUpdate = searchUpdate
-        )
-        ExternalBundleMetadataStore.write(directoryOf(entity.uid), metadata)
-
-        val src = entity.load() as RemotePatchBundle
-        dispatchAction("Add bundle (${bundle.bundleId})") { state ->
-            state.copy(sources = state.sources.put(src.uid, src))
-        }
-        withTimeoutOrNull(2_000) {
-            sources.first { list -> list.any { it.uid == src.uid } }
-        }
-        val allowUnsafeDownload = prefs.allowMeteredUpdates.get()
-        val progressNotification = downloadProgressNotifier.begin(
-            discoveryImportLabel(bundle, preferLatestAcrossChannels)
-        )
-        val updated = try {
-            updateNow(
-                allowUnsafeNetwork = allowUnsafeDownload,
-                showProgress = false,
-                onPerBundleProgress = { bundleSrc, bytesRead, bytesTotal ->
-                    if (bundleSrc.uid == src.uid) {
-                        progressNotification.update(bytesRead, bytesTotal)
-                        onProgress?.invoke(bytesRead, bytesTotal)
-                    }
-                },
-                predicate = { it.uid == src.uid }
+        // Reserve before publishing the source. An automatic check can otherwise replace
+        // a historical selection with the latest release before the first download.
+        withRemoteUpdateReservation {
+            val uid = generateUid()
+            check(dao.getProps(uid) == null && !bundlesDir.resolve(uid.toString()).exists())
+            val source = SourceInfo.from(validatedUrl)
+            // Room must never expose a moving endpoint without the initial selection.
+            ExternalBundleMetadataStore.write(directoryOf(uid), metadata.copy(pendingDiscoveryEndpoint = source.toString()))
+            val entity = createEntity(
+                "",
+                source,
+                autoUpdate,
+                searchUpdate = searchUpdate,
+                uid = uid
             )
-        } catch (error: CancellationException) {
-            progressNotification.cancel()
-            throw error
-        } catch (error: Exception) {
-            progressNotification.fail()
-            throw error
+
+            val src = entity.load() as RemotePatchBundle
+            dispatchAction("Add bundle (${bundle.bundleId})") { state ->
+                state.copy(sources = state.sources.put(src.uid, src))
+            }
+            withTimeoutOrNull(2_000) {
+                sources.first { list -> list.any { it.uid == src.uid } }
+            }
+            val progressNotification = downloadProgressNotifier.begin(
+                discoveryImportLabel(bundle, preferLatestAcrossChannels)
+            )
+            val updated = try {
+                performRemoteUpdate(
+                    force = false, showToast = false, allowUnsafeNetwork = false, showProgress = false,
+                    onPerBundleProgress = { bundleSrc, bytesRead, bytesTotal ->
+                        if (bundleSrc.uid == src.uid) {
+                            progressNotification.update(bytesRead, bytesTotal)
+                            onProgress?.invoke(bytesRead, bytesTotal)
+                        }
+                    },
+                    onBundleUpdated = null, predicate = { it.uid == src.uid }
+                ).updated
+            } catch (error: CancellationException) {
+                progressNotification.cancel()
+                throw error
+            } catch (error: Exception) {
+                progressNotification.fail()
+                throw error
+            }
+            if (updated) progressNotification.complete() else progressNotification.fail()
         }
-        if (updated) progressNotification.complete() else progressNotification.fail()
     }
 
     private fun externalBundleEndpoint(
@@ -2470,7 +2932,20 @@ class PatchBundleRepository(
             return normalizeRemoteBundleUrl(repositoryUrl)
         }
 
-        repositoryManifestUrl(parsed)?.let { manifestUrl ->
+        // Preserve authority: never normalize an alternate port or URL with userinfo
+        // into a source on an origin the user authorized for a GitLab credential.
+        val inputOrigin = validatedGitLabImportUri(trimmed, parsed) {
+            app.getString(R.string.patch_bundle_url_gitlab_https_required)
+        }?.let { uri ->
+            if (parsed.encodedPath.startsWith("/api/v4/projects/")) {
+                return requireNotNull(gitLabProjectApiManifestUrl(uri)) {
+                    app.getString(R.string.patch_bundle_url_invalid_json_or_external)
+                }
+            }
+            "${uri.scheme.lowercase()}://${uri.rawAuthority}"
+        }
+        val gitLabOrigin = inputOrigin.takeIf { parsed.host.equals("gitlab.com", true) }
+        repositoryManifestUrl(parsed, gitLabOrigin)?.let { manifestUrl ->
             return manifestUrl
         }
         customGitRepositoryUrl(trimmed)?.let { return it }
@@ -2498,8 +2973,10 @@ class PatchBundleRepository(
             pathSegments = listOf(owner, repo) + branchAndPath
         }
 
-        if (host.equals("gitlab.com", ignoreCase = true)) {
-            gitLabBlobUrlToRawUrl(pathSegments)?.let { return it }
+        if (gitLabOrigin != null) {
+            gitLabBlobUrlToRawUrl(pathSegments, gitLabOrigin)?.let { raw ->
+                return parsed.encodedQuery.takeIf { it.isNotEmpty() }?.let { "$raw?$it" } ?: raw
+            }
         }
 
         val normalizedPath = "/" + pathSegments.joinToString("/")
@@ -2517,8 +2994,7 @@ class PatchBundleRepository(
             )
         }
 
-        val query = parsed.encodedQuery.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
-        return "https://$host$normalizedPath$query"
+        return normalizedJsonManifestUrl(parsed, host, normalizedPath, inputOrigin)
     }
 
     private fun morpheAddSourceRepositoryUrl(parsed: Url): String? {
@@ -2557,17 +3033,17 @@ class PatchBundleRepository(
         return "https://$defaultHost/$repositoryPath"
     }
 
-    private fun repositoryManifestUrl(parsed: Url): String? {
+    private fun repositoryManifestUrl(parsed: Url, gitLabOrigin: String?): String? {
         val host = parsed.host.lowercase(Locale.US)
         val pathSegments = parsed.encodedPath.trim('/').split('/').filter { it.isNotBlank() }
         return when (host) {
             "github.com" -> gitHubRepositoryManifestUrl(pathSegments)
-            "gitlab.com" -> gitLabRepositoryManifestUrl(pathSegments)
+            "gitlab.com" -> gitLabOrigin?.let { gitLabRepositoryManifestUrl(pathSegments, it, parsed.encodedQuery) }
             else -> null
         }
     }
 
-    private fun gitLabBlobUrlToRawUrl(pathSegments: List<String>): String? {
+    private fun gitLabBlobUrlToRawUrl(pathSegments: List<String>, origin: String): String? {
         val markerIndex = pathSegments.indexOf("-")
         if (markerIndex < 0) return null
         val repoSegments = pathSegments.take(markerIndex)
@@ -2579,58 +3055,69 @@ class PatchBundleRepository(
         val ref = branchAndPath.first()
         val filePath = branchAndPath.drop(1).joinToString("/")
         if (!filePath.endsWith(".json", ignoreCase = true)) return null
-        return "https://gitlab.com/${repoSegments.joinToString("/")}/-/raw/$ref/$filePath"
+        return "$origin/${repoSegments.joinToString("/")}/-/raw/$ref/$filePath"
     }
 
 
-    suspend fun RemotePatchBundle.setAutoUpdate(value: Boolean) {
+    suspend fun RemotePatchBundle.setAutoUpdate(
+        value: Boolean, userInitiated: Boolean = false, checkUpdates: Boolean = true
+    ) {
         dispatchAction("Set auto update ($name, $value)") { state ->
             updateDb(uid) { it.copy(autoUpdate = value) }
             val newSrc = (state.sources[uid] as? RemotePatchBundle)?.copy(autoUpdate = value)
                 ?: return@dispatchAction state
-            if (!newSrc.isManualUpdateEligible()) {
+            if (!newSrc.canHaveUpdateBadge()) {
                 manualUpdateInfoFlow.update { map -> map - uid }
             }
 
             state.copy(sources = state.sources.put(uid, newSrc))
         }
 
-        if (!value) {
-            checkManualUpdates(uid)
+        if (!value && checkUpdates) {
+            checkManualUpdates(uid, userInitiated = userInitiated)
         }
     }
 
-    suspend fun RemotePatchBundle.setSearchUpdate(value: Boolean) {
+    suspend fun RemotePatchBundle.setSearchUpdate(
+        value: Boolean, userInitiated: Boolean = false, checkUpdates: Boolean = true
+    ) {
         dispatchAction("Set search update ($name, $value)") { state ->
             updateDb(uid) { it.copy(searchUpdate = value) }
             val newSrc = (state.sources[uid] as? RemotePatchBundle)?.copy(searchUpdate = value)
                 ?: return@dispatchAction state
-            if (!newSrc.isManualUpdateEligible()) {
+            if (!newSrc.canHaveUpdateBadge()) {
                 manualUpdateInfoFlow.update { map -> map - uid }
             }
 
             state.copy(sources = state.sources.put(uid, newSrc))
         }
-        if (value) checkManualUpdates(uid)
+        if (value && checkUpdates) checkManualUpdates(uid, userInitiated = userInitiated)
     }
 
     /** Download a candidate first; publish its release preferences only with a successful update. */
     suspend fun JsonPatchBundle.updateRepositorySelection(
+        allowMeteredOnce: Boolean = false,
         transform: (JsonPatchBundle) -> RepositoryBundleSettings
     ): Boolean = withRemoteUpdateReservation(onQueued = ::notifyQueuedBundleSetting) {
         val current = store.state.value.sources[uid] as? JsonPatchBundle ?: return@withRemoteUpdateReservation false
+        if (allowMeteredOnce && current.releaseSelectionKey != releaseSelectionKey) return@withRemoteUpdateReservation false
         val settings = transform(current)
         if (settings == current.repositorySettings) return@withRemoteUpdateReservation true
         val candidate = current.withRepositorySettings(settings)
         if (settings.useSpecificVersion && settings.selectedVersion == null) {
-            // An empty pin is intentional. Check access before accepting it, so rate limiting
-            // does not change an existing release preference.
+            // An empty pin needs metadata only. It can use metered data, but never an offline network.
+            if (downloadNetworkBlock() == BundleUpdateNetworkBlock.OFFLINE) {
+                toast(R.string.bundle_update_offline)
+                return@withRemoteUpdateReservation false
+            }
             try {
                 current.fetchAvailableVersions()
                 dispatchAction("Enable bundle version selection") { state ->
                     val active = state.sources[uid] as? JsonPatchBundle ?: return@dispatchAction state
+                    val updated = active.withRepositorySettings(settings)
                     RepositoryBundleSettingsStore.write(directoryOf(uid), settings)
-                    state.copy(sources = state.sources.put(uid, active.withRepositorySettings(settings)))
+                    if (!updated.canHaveUpdateBadge()) manualUpdateInfoFlow.update { it - uid }
+                    state.copy(sources = state.sources.put(uid, updated))
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -2639,7 +3126,7 @@ class PatchBundleRepository(
             }
         } else {
             performRemoteUpdate(
-                force = true, showToast = true, allowUnsafeNetwork = false, showProgress = true,
+                force = true, showToast = true, allowUnsafeNetwork = allowMeteredOnce, showProgress = true,
                 onPerBundleProgress = null, onBundleUpdated = null, predicate = { it.uid == uid },
                 refreshMetadata = true, selectionOverrides = mapOf(uid to candidate)
             )
@@ -2684,20 +3171,191 @@ class PatchBundleRepository(
 
     suspend fun JsonPatchBundle.restoreRepositorySettings(
         settings: RepositoryBundleSettings
-    ): JsonPatchBundle {
-        var restored = this
+    ): JsonPatchBundle? {
+        var restored: JsonPatchBundle? = null
         withRemoteUpdateReservation {
             dispatchAction("Restore repository bundle settings ($uid)") { state ->
                 val source = state.sources[uid] as? JsonPatchBundle ?: return@dispatchAction state
-                restored = source
-                if (source.repositorySettings == settings) return@dispatchAction state
+                // A queued restore or rollback must not follow a reused UID or a newer selection.
+                if (source.endpoint != endpoint || source.repositorySettings != repositorySettings ||
+                    dao.getProps(uid)?.source?.toString() != endpoint
+                ) return@dispatchAction state
+                val next = source.withRepositorySettings(settings)
                 RepositoryBundleSettingsStore.write(directoryOf(uid), settings)
-                restored = source.withRepositorySettings(settings)
                 manualUpdateInfoFlow.update { it - uid }
-                state.copy(sources = state.sources.put(uid, restored))
+                state.copy(sources = state.sources.put(uid, next)).also { restored = next }
             }
         }
         return restored
+    }
+
+    // Search checks can hydrate this source, including when a sibling enabled checks first.
+    // Follow only a verified handoff. The normal history guard still checks the final identity.
+    internal suspend fun restoreImportedHistory(
+        source: RemotePatchBundle,
+        entries: List<PatchBundleChangelogEntry>
+    ): Boolean {
+        val current = store.state.value.sources[source.uid] as? RemotePatchBundle ?: return false
+        if (!source.ownsDiscoveryMetadata()) return false
+        val target = if (source.downloadSelectionKey == current.downloadSelectionKey) source
+        else current.takeIf { it is ExternalGraphqlPatchBundle && (
+            (source is JsonPatchBundle && source.endpoint == it.endpoint && registryBundleQuery(it.endpoint) != null) ||
+                ExternalBundleMetadataStore.matchesMigration(directoryOf(source.uid), source.uid, source.endpoint, it.endpoint)
+            )
+        } ?: return false
+        return restoreChangelogHistory(target, entries)
+    }
+
+    private suspend fun JsonPatchBundle.rollbackImportedSelection(
+        previous: JsonPatchBundle,
+        requested: SelectedBundleDownloads?,
+        previousMetadata: ExternalBundleMetadata? = null
+    ) {
+        if (requested == null) {
+            restoreRepositorySettings(previous.repositorySettings)
+            return
+        }
+        // Only pins are applied before the download. They cannot migrate, and a
+        // deferred archive decision must finish before changing any of its files.
+        withRemoteUpdateReservation {
+            dispatchAction("Roll back imported pin ($uid)") { state ->
+                recoverSelections(uid)
+                val current = state.sources[uid] as? JsonPatchBundle ?: return@dispatchAction state
+                val row = dao.all().firstOrNull { it.uid == uid } ?: return@dispatchAction state
+                val directory = directoryOf(uid)
+                val saved = ExternalBundleMetadataStore.read(directory)
+                if (!ownsDiscoveryMetadata() || !requested.matches(uid, current.downloadSelectionKey) ||
+                    current.endpoint != endpoint || current.repositorySettings != repositorySettings ||
+                    row.source.toString() != endpoint || row.versionHash != installedVersionSignature ||
+                    RepositoryBundleSettingsStore.read(directory) != repositorySettings ||
+                    (saved != null && !ExternalBundleMetadataStore.sameSelection(saved, previousMetadata))
+                ) return@dispatchAction state
+                RepositoryBundleSettingsStore.write(directory, previous.repositorySettings)
+                state.copy(sources = state.sources.put(uid, row.load()))
+            }
+        }
+    }
+
+    // A previous attempt can have published the new endpoint before a sibling failed.
+    // Resolve the exact local migration, never a backup UID or a repository name alone.
+    internal fun bindMigratedBundleTargets(
+        targets: MutableMap<String, RemotePatchBundle?>,
+        installed: List<RemotePatchBundle>,
+        saved: Set<String>
+    ) {
+        val byEndpoint = installed.groupBy { it.endpoint }
+        for ((endpoint, sources) in byEndpoint) {
+            if (sources.size > 1) targets[endpoint] = null
+        }
+        for (endpoint in saved) {
+            val matches = installed.filter { source ->
+                source.ownsDiscoveryMetadata() && (source is ExternalGraphqlPatchBundle || source is JsonPatchBundle) &&
+                    (ExternalBundleMetadataStore.matchesMigration(source.bundleDirectory, source.uid, endpoint, source.endpoint) ||
+                        ((source is ExternalGraphqlPatchBundle ||
+                            (source is JsonPatchBundle && source.isVersionPinned)) &&
+                            ExternalBundleMetadataStore.matchesMigration(source.bundleDirectory, source.uid, source.endpoint, endpoint)))
+            }
+            if (matches.isEmpty()) continue
+            val target = matches.singleOrNull()
+            targets[endpoint] = target?.takeIf { endpoint !in targets && targets[it.endpoint] === it }
+        }
+    }
+
+    internal data class RestoredSelections(
+        val sources: Map<Int, RemotePatchBundle>,
+        val failure: Exception? = null
+    )
+
+    internal data class ImportedSelection(
+        val source: RemotePatchBundle,
+        val settings: RepositoryBundleSettings,
+        val endpoint: String
+    ) {
+        // A redacted export can differ from a live signed URL without being a migration.
+        val reversesMigration = settings.useSpecificVersion && settings.selectedVersion != null &&
+            endpoint != source.endpoint && legacyDiscoveryEndpoint(endpoint) != null &&
+            registryBundleQuery(source.endpoint) != null
+        // A legacy GraphQL source can pin at its legacy endpoint or at the proven registry target.
+        val pinsDiscoveryBundle = settings.useSpecificVersion && settings.selectedVersion != null &&
+            (source is ExternalGraphqlPatchBundle ||
+                (source is JsonPatchBundle && endpoint != source.endpoint))
+    }
+
+    internal suspend fun restoreBundleSelections(
+        changes: List<ImportedSelection>
+    ): RestoredSelections {
+        if (changes.isEmpty()) return RestoredSelections(emptyMap())
+        val restored = mutableMapOf<Int, RemotePatchBundle>()
+        val committed = mutableMapOf<Int, RemotePatchBundle>()
+        val previousMetadata = mutableMapOf<Int, ExternalBundleMetadata?>()
+        var tracked: SelectedBundleDownloads? = null
+        try {
+            for (change in changes) {
+                val (source, settings) = change
+                previousMetadata[source.uid] = ExternalBundleMetadataStore.read(directoryOf(source.uid))
+                // Leave the old pin active until the replacement archive commits. This also
+                // keeps unrelated searches from migrating this source while restore waits.
+                restored[source.uid] = if (source !is JsonPatchBundle || !settings.useSpecificVersion || change.reversesMigration) source else {
+                    checkNotNull(source.restoreRepositorySettings(settings)) {
+                        "Could not restore patch bundle settings for ${source.uid}"
+                    }
+                }
+            }
+            val targets = changes.filter { (_, settings) -> !settings.useSpecificVersion || settings.selectedVersion != null }
+                .associateBy { it.source.uid }
+            return pendingDownloads.track(restored.mapValues { it.value.downloadSelectionKey }) { requested ->
+                tracked = requested
+                if (targets.isNotEmpty()) {
+                    val result = updateNowResult(
+                        force = true,
+                        importedSettings = targets,
+                        onBundleCommitted = { source ->
+                            committed[source.uid] = source
+                            requested.migrated(source.uid, restored.getValue(source.uid).downloadSelectionKey, source.downloadSelectionKey)
+                        },
+                        predicate = { current ->
+                            val active = restored[current.uid]
+                            current.uid in targets && active != null && active.ownsDiscoveryMetadata() &&
+                                current::class == active::class && (current as? JsonPatchBundle)?.repositorySettings ==
+                                    (active as? JsonPatchBundle)?.repositorySettings &&
+                                current.installedVersionSignature == active.installedVersionSignature &&
+                                requested.matches(current.uid, current.downloadSelectionKey)
+                        }
+                    )
+                    check(result.updated && committed.keys.containsAll(targets.keys)) {
+                        "Could not download the imported patch bundle release channels"
+                    }
+                }
+                RestoredSelections(restored.mapValues { (uid, _) ->
+                    val current = store.state.value.sources[uid] as? RemotePatchBundle
+                    checkNotNull(current?.takeIf { requested.matches(uid, it.downloadSelectionKey) })
+                })
+            }
+        } catch (failure: Throwable) {
+            withContext(NonCancellable) {
+                for (change in changes) {
+                    if (change.reversesMigration) continue
+                    val (previous, settings) = change
+                    if (previous !is JsonPatchBundle || !settings.useSpecificVersion || previous.uid in committed) continue
+                    val applied = restored[previous.uid] as? JsonPatchBundle ?: continue
+                    applied.rollbackImportedSelection(previous, tracked, previousMetadata[previous.uid])
+                }
+            }
+            // Finish preferences only for durable, still-owned successes. The importer
+            // reports the original failure after applying those rows, never on cancellation.
+            if (failure !is Exception || failure is CancellationException || committed.isEmpty() ||
+                committed.size == changes.size
+            ) throw failure
+            val completed = committed.mapNotNull { (uid, published) ->
+                val current = store.state.value.sources[uid] as? RemotePatchBundle ?: return@mapNotNull null
+                if (!published.ownsDiscoveryMetadata() ||
+                    tracked?.matches(uid, current.downloadSelectionKey) != true
+                ) return@mapNotNull null
+                uid to current
+            }.toMap()
+            if (completed.isEmpty()) throw failure
+            return RestoredSelections(completed, failure)
+        }
     }
 
     suspend fun JsonPatchBundle.setVersionSelection(
@@ -2800,10 +3458,13 @@ class PatchBundleRepository(
         showToast: Boolean = false,
         onPerBundleProgress: ((bundle: RemotePatchBundle, bytesRead: Long, bytesTotal: Long?) -> Unit)? = null,
         onBundleUpdated: ((bundle: RemotePatchBundle, updatedName: String?, updatedVersion: String) -> Unit)? = null,
+        refreshMetadata: Boolean = false,
+        keepDownloadedRelease: Boolean = false,
         predicate: (bundle: RemotePatchBundle) -> Boolean = { true },
     ): Boolean = updateNowResult(
         force, allowUnsafeNetwork, showProgress, showToast,
-        onPerBundleProgress, onBundleUpdated, predicate
+        onPerBundleProgress, onBundleUpdated, predicate, refreshMetadata = refreshMetadata,
+        keepDownloadedRelease = keepDownloadedRelease
     ).updated
 
     private suspend fun updateNowResult(
@@ -2815,6 +3476,10 @@ class PatchBundleRepository(
         onBundleUpdated: ((bundle: RemotePatchBundle, updatedName: String?, updatedVersion: String) -> Unit)? = null,
         predicate: (bundle: RemotePatchBundle) -> Boolean = { true },
         refreshMetadata: Boolean = false,
+        keepDownloadedRelease: Boolean = false,
+        selectedDownloads: SelectedBundleDownloads? = null,
+        importedSettings: Map<Int, ImportedSelection> = emptyMap(),
+        onBundleCommitted: ((RemotePatchBundle) -> Unit)? = null,
     ): RemoteUpdateResult = coroutineScope {
         while (true) {
             val operation = async(start = CoroutineStart.LAZY) {
@@ -2826,7 +3491,11 @@ class PatchBundleRepository(
                     onPerBundleProgress = onPerBundleProgress,
                     onBundleUpdated = onBundleUpdated,
                     predicate = predicate,
-                    refreshMetadata = refreshMetadata
+                    refreshMetadata = refreshMetadata,
+                    keepDownloadedRelease = keepDownloadedRelease,
+                    selectedDownloads = selectedDownloads,
+                    importedSettings = importedSettings,
+                    onBundleCommitted = onBundleCommitted,
                 )
             }
             val activeJob = updateJobMutex.withLock {
@@ -2914,24 +3583,34 @@ class PatchBundleRepository(
     suspend fun <T> withManualUpdateSnapshot(
         block: (Map<Int, ManualBundleUpdateInfo>) -> T,
     ): T = withRemoteUpdatesIdleLock {
-        block(manualUpdateInfoFlow.value)
+        // An automatic bundle can keep its badge without qualifying for a manual notification.
+        val current = store.state.value.sources
+        val active = gitLabCredentials.generation.first()
+        block(manualUpdateInfoFlow.value.filter { (uid, badge) ->
+            badge.visibleFor(active) && (current[uid] as? RemotePatchBundle)?.isManualUpdateEligible() == true
+        })
     }
 
     suspend fun redownloadRemoteBundles(): Boolean =
-        scope.async { updateNow(force = true) }.await()
+        scope.async { updateNow(force = true, refreshMetadata = true) }.await()
 
     /**
      * Updates all bundles that should be automatically updated.
      */
-    suspend fun updateCheck(showToast: Boolean = false) {
+    suspend fun updateCheck(showToast: Boolean = false, userInitiated: Boolean = false) {
         // Downloads belong to the repository, not the screen collecting refresh state.
         scope.async {
             awaitReady()
-            val automatic = updateNowResult(
+            // A pull-to-refresh may discover versions on mobile data, but must not start
+            // even an auto-update bundle download without consent on that network.
+            val versionsOnly = userInitiated && downloadNetworkBlock() == BundleUpdateNetworkBlock.METERED
+            val automatic = if (versionsOnly) RemoteUpdateResult() else updateNowResult(
                 predicate = { it.updatesAutomatically },
                 refreshMetadata = true
             )
-            val manualError = checkManualUpdates(refreshMetadata = true)
+            val manualError = checkManualUpdates(
+                refreshMetadata = true, userInitiated = userInitiated, includeAutomatic = versionsOnly
+            )
             if (showToast) {
                 val error = automatic.error ?: manualError
                 when {
@@ -2947,21 +3626,25 @@ class PatchBundleRepository(
     suspend fun fetchUpdatesAndNotify(
         context: Context,
         predicate: (bundle: RemotePatchBundle) -> Boolean = { true },
+        onInconclusive: (Int) -> Unit = {},
         onAlreadyNotified: ((
             bundle: RemotePatchBundle,
             bundleVersion: String,
-            notificationIdentity: String
+            notificationIdentity: String,
+            credentialGeneration: String?,
         ) -> Unit)? = null,
         onNotification: (
             bundle: RemotePatchBundle,
             bundleVersion: String,
-            notificationIdentity: String
+            notificationIdentity: String,
+            credentialGeneration: String?,
         ) -> Boolean
-    ): Boolean = coroutineScope {
-        val allowMeteredUpdates = prefs.allowMeteredUpdates.get()
-        if (!allowMeteredUpdates && !networkInfo.isSafe()) {
+    ): Boolean = withContext(catalogRequestPolicy(allowMetered = false)) {
+        if (downloadNetworkBlock() != null) {
             Log.d(tag, "Skipping background update check because the network is down or metered.")
-            return@coroutineScope false
+            sources.first().filterIsInstance<RemotePatchBundle>()
+                .filter { predicate(it) && it.isManualUpdateEligible() }.forEach { onInconclusive(it.uid) }
+            return@withContext false
         }
 
         migrateLegacyDiscoveryEndpoints()
@@ -2973,25 +3656,40 @@ class PatchBundleRepository(
                 if (!bundle.searchUpdate || !bundle.enabled) return@forEach
                 if (bundle.state !is PatchBundleSource.State.Available) return@forEach
 
+                val generation: String?
+                val publicationKey: String
                 val info = try {
-                    bundle.fetchAvailableUpdateInfo()
+                    generation = bundle.releaseCredentialGeneration()
+                    publicationKey = bundle.latestPublicationKey()
+                    bundle.availableUpdateOrNull(refresh = true)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
                     Log.e(tag, "Failed to check update for ${bundle.name}", error)
+                    onInconclusive(bundle.uid)
                     return@forEach
                 }
 
-                val decision = commitFetchedManualUpdate(
+                val result = commitFetchedManualUpdate(
                     fetchedFrom = bundle,
-                    info = info,
+                    generation = generation,
+                    publicationKey = publicationKey,
+                    fetchedInfo = info,
                     predicate = predicate,
                 ) ?: return@forEach
+                val decision = when (result) {
+                    ManualNotificationResult.Inconclusive -> {
+                        onInconclusive(bundle.uid)
+                        return@forEach
+                    }
+                    is ManualNotificationDecision -> result
+                }
                 if (decision.alreadyNotified) {
                     onAlreadyNotified?.invoke(
                         decision.bundle,
                         decision.bundleVersion,
                         decision.notificationIdentity,
+                        decision.credentialGeneration,
                     )
                     return@forEach
                 }
@@ -3000,6 +3698,7 @@ class PatchBundleRepository(
                     decision.bundle,
                     decision.bundleVersion,
                     decision.notificationIdentity,
+                    decision.credentialGeneration,
                 )
                 if (notified) {
                     updateLastNotifiedVersion(
@@ -3014,22 +3713,131 @@ class PatchBundleRepository(
         notifiedAny
     }
 
+    // A cold worker has no in-memory badges. Read eligible sources and current ownership
+    // under the same lock used to commit updates and to remove installed notifications.
+    internal suspend fun <T> withManualNotificationSnapshot(
+        block: (List<RemotePatchBundle>, Map<Int, ManualBundleUpdateInfo>, String?) -> T,
+    ): T = withRemoteUpdatesIdleLock {
+        val active = gitLabCredentials.generation.first()
+        val eligible = store.state.value.sources.values.filterIsInstance<RemotePatchBundle>()
+            .filter { it.isManualUpdateEligible() }
+        val badges = manualUpdateInfoFlow.value.filterValues { it.visibleFor(active) }
+        block(eligible, badges, active)
+    }
+
+    private fun catalogRequestPolicy(allowMetered: Boolean) = CatalogRequestPolicy {
+        when (bundleVersionCheckBlock(downloadNetworkBlock(), allowMetered)) {
+            BundleUpdateNetworkBlock.METERED -> app.getString(R.string.bundle_update_metered)
+            BundleUpdateNetworkBlock.OFFLINE -> app.getString(R.string.bundle_update_offline)
+            null -> null
+        }
+    }
+
+    private sealed interface ManualNotificationResult {
+        data object Inconclusive : ManualNotificationResult
+    }
+
     private data class ManualNotificationDecision(
         val bundle: RemotePatchBundle,
         val bundleVersion: String,
         val notificationIdentity: String,
+        val credentialGeneration: String?,
         val alreadyNotified: Boolean,
         val installedSha256: String?,
+    ) : ManualNotificationResult
+
+    // The captured generation guards the fetch. Only a confirmed anonymous response can outlive it.
+    private fun ReVancedAsset.updateOwner(generation: String?): String? =
+        if (gitLabNotesGeneration == "") null else generation
+
+    private suspend fun RemotePatchBundle.availableUpdateOrNull(refresh: Boolean): ReVancedAsset? = try {
+        fetchAvailableUpdateInfo(refresh)
+    } catch (_: NoAvailableBundleException) {
+        null
+    }
+
+    private data class ManualUpdateAnswer(
+        val allowed: Boolean,
+        val asset: ReVancedAsset?,
+        val publication: RemotePatchBundle.PublishedRelease?,
     )
+
+    // A newer completed lookup may already have published the authoritative answer to the
+    // release stream. Commit that answer instead of an older lookup's stale response.
+    private fun latestManualUpdateAnswer(
+        fetchedFrom: RemotePatchBundle,
+        publicationKey: String,
+        generation: String?,
+        fetched: ReVancedAsset?,
+    ): ManualUpdateAnswer {
+        val latest = fetchedFrom.latestPublishedRelease(publicationKey)
+            ?: return ManualUpdateAnswer(true, fetched, null)
+        if (latest.generation != generation) return ManualUpdateAnswer(false, null, latest)
+        return ManualUpdateAnswer(true, latest.asset, latest)
+    }
+
+    private data class AppliedManualPublication(
+        val publication: RemotePatchBundle.PublishedRelease,
+        val badgeVersion: String?,
+    )
+
+    private val manualAppliedPublications = ConcurrentHashMap<String, AppliedManualPublication>()
+
+    private fun publicationAlreadyApplied(
+        bundle: RemotePatchBundle,
+        publicationKey: String,
+        generation: String?,
+        publication: RemotePatchBundle.PublishedRelease?,
+    ): Boolean {
+        if (publication == null) return false
+        val applied = manualAppliedPublications[publicationKey] ?: return false
+        if (applied.publication !== publication) return false
+        val badge = manualUpdateInfoFlow.value[bundle.uid]
+        val expectedVersion = applied.badgeVersion ?: return badge == null
+        if (badge == null || !badge.visibleFor(generation)) return false
+        return normalizeVersionForCompare(expectedVersion) == normalizeVersionForCompare(badge.latestVersion)
+    }
+
+    private fun recordAppliedPublication(
+        publicationKey: String,
+        publication: RemotePatchBundle.PublishedRelease?,
+        badgeVersion: String?
+    ) {
+        if (publication == null) return
+        manualAppliedPublications[publicationKey] = AppliedManualPublication(publication, badgeVersion)
+        while (manualAppliedPublications.size > 128) {
+            manualAppliedPublications.remove(manualAppliedPublications.keys.first())
+        }
+    }
+
+    // Called under the same lock as the worker's final snapshot. Removing only the badge
+    // would let a later offline worker recover the old row from the active notification.
+    private fun removeWithdrawnAlerts(uids: Set<Int>) {
+        if (uids.isEmpty()) return
+        try {
+            removeUpdatedBundleNotifications(app, uids)
+        } catch (error: RuntimeException) {
+            Log.w(tag, "Failed to refresh bundle update notification", error)
+        }
+    }
 
     private suspend fun commitFetchedManualUpdate(
         fetchedFrom: RemotePatchBundle,
-        info: ReVancedAsset,
+        generation: String?,
+        publicationKey: String,
+        fetchedInfo: ReVancedAsset?,
         predicate: (bundle: RemotePatchBundle) -> Boolean,
-    ): ManualNotificationDecision? = withRemoteUpdatesIdleLock {
+    ): ManualNotificationResult? = withRemoteUpdatesIdleLock {
         val bundle = store.state.value.sources[fetchedFrom.uid] as? RemotePatchBundle
             ?: return@withRemoteUpdatesIdleLock null
         if (bundle.endpoint != fetchedFrom.endpoint) return@withRemoteUpdatesIdleLock null
+        val currentGeneration = try {
+            bundle.releaseCredentialGeneration()
+        } catch (_: java.io.IOException) {
+            // The worker may still retain a previously posted row for the active account.
+            return@withRemoteUpdatesIdleLock ManualNotificationResult.Inconclusive
+        }
+        if (generation != currentGeneration) return@withRemoteUpdatesIdleLock null
         if (
             bundle is JsonPatchBundle &&
             fetchedFrom is JsonPatchBundle &&
@@ -3040,41 +3848,58 @@ class PatchBundleRepository(
         if (!predicate(bundle)) return@withRemoteUpdatesIdleLock null
         if (!bundle.searchUpdate || !bundle.enabled) return@withRemoteUpdatesIdleLock null
         if (bundle.state !is PatchBundleSource.State.Available) return@withRemoteUpdatesIdleLock null
+        coroutineContext.ensureActive()
+        val answer = latestManualUpdateAnswer(fetchedFrom, publicationKey, generation, fetchedInfo)
+        if (!answer.allowed) return@withRemoteUpdatesIdleLock ManualNotificationResult.Inconclusive
+        val alreadyApplied = publicationAlreadyApplied(bundle, publicationKey, generation, answer.publication)
+        val info = answer.asset
 
-        val latestSignature = normalizeVersionForCompare(info.version)
-        if (latestSignature == null) {
+        if (info == null) {
+            if (alreadyApplied) return@withRemoteUpdatesIdleLock null
             if (!bundle.updatesAutomatically) {
                 manualUpdateInfoFlow.update { current -> current - bundle.uid }
+                removeWithdrawnAlerts(setOf(bundle.uid))
             }
+            recordAppliedPublication(publicationKey, answer.publication, null)
             return@withRemoteUpdatesIdleLock null
         }
+        val latestSignature = normalizeVersionForCompare(info.version)
+            ?: return@withRemoteUpdatesIdleLock ManualNotificationResult.Inconclusive
         val artifactChanged = (bundle as? ExternalGraphqlPatchBundle)
             ?.artifactDiffers(info, installedBundleSha256(bundle.uid))
             ?: false
         if (!artifactChanged && !bundle.isUpdateAvailable(info, forNotification = true)) {
+            if (alreadyApplied) return@withRemoteUpdatesIdleLock null
             if (!bundle.updatesAutomatically) {
                 manualUpdateInfoFlow.update { current -> current - bundle.uid }
+                removeWithdrawnAlerts(setOf(bundle.uid))
             }
+            recordAppliedPublication(publicationKey, answer.publication, null)
             return@withRemoteUpdatesIdleLock null
         }
 
+        val owner = info.updateOwner(generation)
         val versionLabel = latestSignature
         val artifactIdentity = (bundle as? ExternalGraphqlPatchBundle)
             ?.artifactNotificationIdentity(info)
         val notificationIdentity = artifactIdentity?.let {
             "$versionLabel|$it"
         } ?: versionLabel
-        if (!bundle.updatesAutomatically) {
+        if (!alreadyApplied && !bundle.updatesAutomatically) {
             manualUpdateInfoFlow.update { current ->
                 current + (
                     bundle.uid to ManualBundleUpdateInfo(
                         latestVersion = info.version,
                         pageUrl = info.pageUrl,
                         notificationIdentity = notificationIdentity,
+                        credentialGeneration = owner,
                     )
                     )
             }
         }
+        recordAppliedPublication(
+            publicationKey, answer.publication, manualUpdateInfoFlow.value[bundle.uid]?.latestVersion
+        )
         val installedSha256 = (bundle as? ExternalGraphqlPatchBundle)
             ?.let { installedBundleSha256(bundle.uid) }
         val persistedNotificationIdentity = bundle.lastNotifiedVersion
@@ -3103,6 +3928,7 @@ class PatchBundleRepository(
             }
         }
         if (alreadyNotified) {
+            if (alreadyApplied) return@withRemoteUpdatesIdleLock ManualNotificationResult.Inconclusive
             val effectiveNotificationIdentity = persistedNotificationIdentity
                 .takeIf { it.isNotBlank() }
                 ?: notificationIdentity
@@ -3110,6 +3936,7 @@ class PatchBundleRepository(
                 bundle = bundle,
                 bundleVersion = info.version,
                 notificationIdentity = effectiveNotificationIdentity,
+                credentialGeneration = owner,
                 alreadyNotified = true,
                 installedSha256 = installedSha256,
             )
@@ -3119,6 +3946,7 @@ class PatchBundleRepository(
             bundle = bundle,
             bundleVersion = info.version,
             notificationIdentity = notificationIdentity,
+            credentialGeneration = owner,
             alreadyNotified = false,
             installedSha256 = installedSha256,
         )
@@ -3128,54 +3956,72 @@ class PatchBundleRepository(
      * Retarget only recognized legacy discovery API entries. Keep the installed
      * bundle, selections, ordering and update preferences; catalog IDs are not portable.
      */
-    private suspend fun migrateLegacyDiscoveryEndpoints(allowUnsafeNetwork: Boolean = false) = discoveryMigrationMutex.withLock {
+    private suspend fun migrateLegacyDiscoveryEndpoints(
+        allowUnsafeNetwork: Boolean = false,
+        stagedImports: MutableMap<Int, RemotePatchBundle>? = null,
+        predicate: (RemotePatchBundle) -> Boolean = { true },
+    ) = discoveryMigrationMutex.withLock {
         val candidates = store.state.value.sources.values.filterIsInstance<RemotePatchBundle>()
         for (bundle in candidates) {
+            // One request's metered exception does not authorize lookups for unrelated sources.
+            if (allowUnsafeNetwork && !predicate(bundle)) continue
+            // Hydration would replace the JSON asset pin with the endpoint's release channel.
+            val staged = stagedImports?.get(bundle.uid) as? JsonPatchBundle
+            if (stagedImports != null && (staged == null || staged.useSpecificVersion || !predicate(bundle))) continue
+            if (bundle.isVersionPinned && staged == null) continue
             val legacy = legacyDiscoveryEndpoint(bundle.endpoint)
+            if (legacy == null && registryBundleQuery(bundle.endpoint) == null) continue
             try {
-                val directory = directoryOf(bundle.uid)
-                val metadata = ExternalBundleMetadataStore.read(directory)
-                val registrySource = registryBundleIconSource(
-                    bundle.endpoint, metadata?.sourceUrl, metadata?.ownerName, metadata?.repoName, metadata?.isPrerelease,
-                    metadata?.downloadUrl
+                // A failed transaction can leave either an unresolved sidecar or a committed
+                // channel that Redux never saw. Snapshot under the same queue as publication,
+                // then release it before looking up the registry. A failed read skips this UID.
+                var snapshotBeforeLookup: Pair<PatchBundleProperties, ExternalBundleMetadata?>? = null
+                dispatchAction("Read discovery source (${bundle.uid})") { state ->
+                    val current = state.sources[bundle.uid] as? RemotePatchBundle ?: return@dispatchAction state
+                    if (current.downloadSelectionKey != bundle.downloadSelectionKey) return@dispatchAction state
+                    recoverSelections(bundle.uid)
+                    val row = dao.getProps(bundle.uid) ?: return@dispatchAction state
+                    if (row.source.toString() != current.endpoint || row.versionHash != current.installedVersionSignature) {
+                        return@dispatchAction withTrackedReload { doReload(setOf(bundle.uid)) }
+                    }
+                    snapshotBeforeLookup = row to ExternalBundleMetadataStore.read(directoryOf(bundle.uid))
+                    state
+                }
+                val (before, metadata) = snapshotBeforeLookup ?: continue
+                val registrySource = if (legacy != null) null else registryReleaseSource(
+                    bundle.endpoint, metadata?.sourceUrl, metadata?.ownerName, metadata?.repoName, metadata?.isPrerelease
                 )
                 if (legacy == null && (registrySource == null ||
                     (bundle is ExternalGraphqlPatchBundle &&
                         metadata?.apiHost == ExternalBundlesEndpoints.REGISTRY_HOST &&
-                        (!metadata.iconUrl.isNullOrBlank() || !metadata.ownerAvatarUrl.isNullOrBlank())))) continue
+                        // The first download must use the selected release, even if it has no icon.
+                        ((metadata.bundleId > 0 && !bundle.patchesJarFile.exists()) ||
+                            !metadata.iconUrl.isNullOrBlank() || !metadata.ownerAvatarUrl.isNullOrBlank())))) continue
                 val canLookup = bundleUpdateNetworkBlock(networkInfo.isConnected(),
                     networkInfo.isUnmetered(), prefs.allowMeteredUpdates.get(), allowUnsafeNetwork) == null
-                var migration = if (legacy != null) discoveryRegistryMigration(
-                    legacy, metadata?.sourceUrl, metadata?.ownerName, metadata?.repoName, metadata?.isPrerelease,
-                    metadata?.downloadUrl
-                ) else registrySource?.let {
-                    DiscoveryRegistryMigration(bundle.endpoint, it.sourceUrl, it.prerelease)
-                }
-                if (migration == null && legacy?.bundleId != null && canLookup) {
-                    val snapshot = externalBundlesApi.getBundleById(legacy.bundleId, legacy.host).getOrNull()
-                    migration = snapshot?.let {
-                        discoveryRegistryMigration(
-                            legacy, it.sourceUrl, it.ownerName, it.repoName,
-                            if (metadata != null) metadata.isPrerelease else it.isPrerelease,
-                            it.downloadUrl
-                        )
+                val resolved = when {
+                    legacy == null -> registrySource?.let {
+                        DiscoveryRegistryMigration(bundle.endpoint, it.sourceUrl, it.prerelease)
                     }
-                }
-                val resolved = migration ?: continue
+                    legacy.bundleId != null -> resolveNumericDiscoveryMigration(legacy, metadata) {
+                        // Retry rejected partial identities against the original catalog, not its cached reply.
+                        if (canLookup) externalBundlesApi.getBundleById(
+                            legacy.bundleId, legacy.host, forceRefresh = true
+                        ) { row ->
+                            !row.conflictsWithSavedRepository(metadata) &&
+                                numericDiscoverySource(row.sourceUrl, row.ownerName, row.repoName) != null
+                        }.getOrNull() else null
+                    }
+                    else -> discoveryRegistryMigration(
+                        legacy, metadata?.sourceUrl, metadata?.ownerName, metadata?.repoName, metadata?.isPrerelease
+                    )
+                } ?: continue
                 val requestedVersion = legacy?.version
                     ?: runCatching { Url(resolved.endpoint).parameters["version"] }.getOrNull() ?: "latest"
-                var snapshot = if (canLookup) externalBundlesApi.getBundleForSource(
-                    resolved.sourceUrl, resolved.prerelease, requestedVersion
-                ).getOrNull()?.takeIf { !it.isBundleV3 && !it.downloadUrl.isNullOrBlank() } else null
-                val fallbackSnapshot = if (canLookup && (snapshot == null ||
-                    (snapshot.iconUrl.isNullOrBlank() && snapshot.ownerAvatarUrl.isNullOrBlank()))) {
-                    externalBundlesApi.getLatestBundleForSource(resolved.sourceUrl, null).getOrNull()
-                } else null
-                if (snapshot == null && fallbackSnapshot != null &&
-                    requestedVersion.equals("latest", ignoreCase = true) &&
-                    !fallbackSnapshot.isBundleV3 && !fallbackSnapshot.downloadUrl.isNullOrBlank()) {
-                    snapshot = fallbackSnapshot
-                }
+                val (snapshot, fallbackSnapshot) = if (canLookup) {
+                    externalBundlesApi.lookupDiscoveryHydration(resolved, requestedVersion) ?: continue
+                } else DiscoveryHydration(null, null)
+                // A cross-channel result can provide icons, never the selected artifact.
                 // Repair entries converted by earlier versions too. On failure, preserve the
                 // installed bundle and retry hydration at the next check.
                 if (legacy == null && snapshot == null && fallbackSnapshot == null) continue
@@ -3183,29 +4029,50 @@ class PatchBundleRepository(
                 dispatchAction("Migrate discovery source metadata (${bundle.uid})") { state ->
                     val current = state.sources[bundle.uid] as? RemotePatchBundle
                         ?: return@dispatchAction state
-                    if (current.endpoint != bundle.endpoint) return@dispatchAction state
+                    if (current.endpoint != bundle.endpoint ||
+                        current.downloadSelectionKey != bundle.downloadSelectionKey
+                    ) return@dispatchAction state
+                    // The lookup can span a second failed commit, even for a registry URL.
+                    recoverSelections(bundle.uid)
                     val entity = dao.all().firstOrNull { it.uid == bundle.uid } ?: return@dispatchAction state
-                    val latest = ExternalBundleMetadataStore.read(directory)
-                    if (hydrated == null && latest == null && fallbackSnapshot == null) return@dispatchAction state
-                    val updatedMetadata = hydrated?.copy(
-                        iconUrl = hydrated.iconUrl ?: latest?.iconUrl ?: fallbackSnapshot?.iconUrl,
-                        ownerAvatarUrl = hydrated.ownerAvatarUrl ?: latest?.ownerAvatarUrl ?: fallbackSnapshot?.ownerAvatarUrl
-                    ) ?: latest?.copy(
-                        bundleId = 0,
-                        sourceUrl = resolved.sourceUrl,
-                        apiHost = ExternalBundlesEndpoints.REGISTRY_HOST,
-                        isPrerelease = resolved.prerelease,
-                        iconUrl = latest.iconUrl ?: fallbackSnapshot?.iconUrl,
-                        ownerAvatarUrl = latest.ownerAvatarUrl ?: fallbackSnapshot?.ownerAvatarUrl
-                    ) ?: fallbackSnapshot?.takeIf { !it.downloadUrl.isNullOrBlank() || !latest?.downloadUrl.isNullOrBlank() }?.toExternalBundleMetadata(
-                        resolved.prerelease,
-                        fallbackDownloadUrl = latest?.downloadUrl
-                    )
-                    updatedMetadata?.let { ExternalBundleMetadataStore.write(directory, it) }
-                    val updated = entity.copy(source = SourceInfo.from(resolved.endpoint))
-                    dao.upsert(updated)
-                    manualUpdateInfoFlow.update { it - bundle.uid }
-                    state.copy(sources = state.sources.put(bundle.uid, updated.load()))
+                    if (entity.source.toString() != current.endpoint || entity.versionHash != current.installedVersionSignature) {
+                        return@dispatchAction withTrackedReload { doReload(setOf(bundle.uid)) }
+                    }
+                    if (entity.source != before.source || entity.versionHash != before.versionHash ||
+                        entity.name != before.name || entity.createdAt != before.createdAt || entity.updatedAt != before.updatedAt
+                    ) return@dispatchAction state
+                    // In-place icon hydration has no reason to rewrite the Room row.
+                    val updated = if (legacy == null) entity else entity.copy(source = SourceInfo.from(resolved.endpoint))
+                    if (staged != null) {
+                        // Hydration is private to this download. Even an empty result can
+                        // move a named legacy URL, but a numeric ID needs a verified snapshot.
+                        if (current !is JsonPatchBundle || metadata != null || !predicate(current) ||
+                            !current.ownsDiscoveryMetadata() || ExternalBundleMetadataStore.read(directoryOf(current.uid)) != null
+                        ) return@dispatchAction state
+                        val candidate = when {
+                            hydrated != null -> updated.load(hydrated) as ExternalGraphqlPatchBundle
+                            legacy != null && discoveryRegistryMigration(legacy) == resolved ->
+                                (updated.load() as JsonPatchBundle).withRepositorySettings(staged.repositorySettings)
+                            else -> return@dispatchAction state
+                        }
+                        stagedImports[current.uid] = candidate
+                        return@dispatchAction state
+                    }
+                    val migrationEndpoint = updated.source.toString().takeIf { legacy != null }
+                    changelogHistoryMutex.withLock {
+                        if (!current.hydrateDiscoveryMetadata(resolved, hydrated, fallbackSnapshot, migrationEndpoint, metadata)) {
+                            return@dispatchAction state
+                        }
+                    }
+                    if (legacy != null) dao.upsert(updated)
+                    val source = updated.load()
+                    val next = state.copy(sources = state.sources.put(bundle.uid, source))
+                    reconcileDiscoverySelection(
+                        current.uid, current.endpoint, current.downloadSelectionKey,
+                        (source as? RemotePatchBundle)?.downloadSelectionKey,
+                        legacyMigration = legacy != null, onMigration = pendingDownloads::migrated,
+                    ) { manualUpdateInfoFlow.update { it - bundle.uid } }
+                    next
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -3215,40 +4082,110 @@ class PatchBundleRepository(
         }
     }
 
-    suspend fun checkManualUpdates(
+    internal suspend fun downloadNetworkBlock(allowMeteredOnce: Boolean = false): BundleUpdateNetworkBlock? {
+        val allowMetered = prefs.allowMeteredUpdates.get()
+        return bundleUpdateNetworkBlock(networkInfo.isConnected(), networkInfo.isUnmetered(), allowMetered, allowMeteredOnce)
+    }
+
+    internal suspend fun planSelectedDownloads(sources: List<RemotePatchBundle>, force: Boolean) =
+        pendingDownloads.track(sources.associate { it.uid to it.downloadSelectionKey }) { requested ->
+            withContext(Dispatchers.IO) {
+                val block = downloadNetworkBlock()
+                // Resolve selected legacy endpoints before a metered version check, never for a forced download.
+                if (!force && block == BundleUpdateNetworkBlock.METERED &&
+                    sources.any { legacyDiscoveryEndpoint(it.endpoint) != null }
+                ) {
+                    migrateLegacyDiscoveryEndpoints(allowUnsafeNetwork = true) {
+                        requested.matches(it.uid, it.downloadSelectionKey) && legacyDiscoveryEndpoint(it.endpoint) != null
+                    }
+                }
+                val current = store.state.value.sources
+                val targets = sources.mapNotNull { original ->
+                    val source = current[original.uid] as? RemotePatchBundle ?: return@mapNotNull null
+                    source.takeIf { requested.matches(it.uid, it.downloadSelectionKey) }
+                }
+                planManualBundleDownload(targets, force, block, ::needsBundleDownload)
+            }
+        }
+
+    private val RemotePatchBundle.downloadSelectionKey: String
+        get() = (this as? JsonPatchBundle)?.releaseSelectionKey ?: endpoint
+
+    suspend fun updateSelectedBundles(sources: List<RemotePatchBundle>, force: Boolean, allowMeteredOnce: Boolean) {
+        // Register before dispatch or queue suspension. The download, not the tab, owns the request.
+        scope.async(start = CoroutineStart.UNDISPATCHED) {
+            pendingDownloads.track(sources.associate { it.uid to it.downloadSelectionKey }) { requested ->
+                updateNowResult(force = force, showToast = true, allowUnsafeNetwork = allowMeteredOnce,
+                    selectedDownloads = requested, refreshMetadata = true)
+            }
+        }.await()
+    }
+
+    /** Check the actual selected artifact (including pins) without fetching its payload. */
+    private suspend fun needsBundleDownload(bundle: RemotePatchBundle): Boolean {
+        if (bundle is JsonPatchBundle && bundle.useSpecificVersion && bundle.selectedVersion == null) return false
+        val badge = manualUpdateInfoFlow.value[bundle.uid]
+        val generation = runCatching { bundle.releaseCredentialGeneration() }.getOrNull()
+        val publicationKey = runCatching { bundle.latestPublicationKey() }.getOrNull()
+        val fetched = if (bundle.isVersionPinned) bundle.fetchLatestReleaseInfo(refresh = true)
+            else bundle.availableUpdateOrNull(refresh = true)
+        return withRemoteUpdatesIdleLock {
+            val answer = if (bundle.isVersionPinned || publicationKey == null) {
+                ManualUpdateAnswer(true, fetched, null)
+            } else latestManualUpdateAnswer(bundle, publicationKey, generation, fetched)
+            if (!answer.allowed) {
+                throw IllegalStateException(app.getString(R.string.patch_bundle_discovery_error))
+            }
+            val info = answer.asset
+            val needed = info != null && (bundle.isUpdateAvailable(info) ||
+                (bundle as? ExternalGraphqlPatchBundle)?.artifactDiffers(info, installedBundleSha256(bundle.uid)) == true)
+            if (needed || bundle.isVersionPinned || (info != null && normalizeVersionForCompare(info.version) == null)) {
+                return@withRemoteUpdatesIdleLock needed
+            }
+            clearWithdrawnDownload(bundle, badge)
+            false
+        }
+    }
+
+    // Caller holds updateJobMutex. A cold repository may have a posted row but no badge.
+    private suspend fun clearWithdrawnDownload(bundle: RemotePatchBundle, badge: ManualBundleUpdateInfo?) {
+        val current = store.state.value.sources[bundle.uid] as? RemotePatchBundle ?: return
+        if (current.updatedAt != bundle.updatedAt || current.installedVersionSignature != bundle.installedVersionSignature ||
+            current.isVersionPinned || bundle.downloadSelectionKey != current.downloadSelectionKey ||
+            manualUpdateInfoFlow.value[bundle.uid] !== badge) return
+        coroutineContext.ensureActive()
+        if (badge != null) manualUpdateInfoFlow.clearWithdrawnBundleBadge(
+            bundle.uid, badge, bundle.downloadSelectionKey, current.downloadSelectionKey, current.isVersionPinned
+        )
+        if (current.isManualUpdateEligible()) removeWithdrawnAlerts(setOf(bundle.uid))
+    }
+
+    private suspend fun checkManualUpdates(
         vararg bundleUids: Int,
-        refreshMetadata: Boolean = false
-    ): String? = coroutineScope {
-        migrateLegacyDiscoveryEndpoints()
+        refreshMetadata: Boolean = false,
+        userInitiated: Boolean = false,
+        includeAutomatic: Boolean = false,
+    ): String? = withContext(catalogRequestPolicy(allowMetered = userInitiated)) {
+        fun RemotePatchBundle.eligible() = isManualUpdateEligible() ||
+            (includeAutomatic && updatesAutomatically && enabled)
         val targetUids = bundleUids.toSet().takeIf { it.isNotEmpty() }
+        migrateLegacyDiscoveryEndpoints(allowUnsafeNetwork = userInitiated) {
+            it.eligible() && (targetUids == null || it.uid in targetUids)
+        }
         val snapshot = store.state.value
         val manualBundles = snapshot.sources.values
             .filterIsInstance<RemotePatchBundle>()
             .filter { bundle ->
-                bundle.isManualUpdateEligible() &&
+                bundle.eligible() &&
                     (targetUids == null || bundle.uid in targetUids)
             }
-        val eligibleUids = manualBundles.mapTo(mutableSetOf(), RemotePatchBundle::uid)
-
-        manualUpdateInfoFlow.update { map ->
-            if (targetUids != null) {
-                map - (targetUids - eligibleUids)
-            } else {
-                map.filterKeys { it in eligibleUids }
-            }
-        }
-
-        if (manualBundles.isEmpty()) {
-            return@coroutineScope null
-        }
-
-        val allowMeteredUpdates = prefs.allowMeteredUpdates.get()
-        val networkBlock = bundleUpdateNetworkBlock(
-            networkInfo.isConnected(), networkInfo.isUnmetered(), allowMeteredUpdates
-        )
+        // A skipped background check has no new information. In particular, keep the
+        // automatic-source badges discovered by a foreground metadata-only refresh.
+        val networkBlock = bundleVersionCheckBlock(downloadNetworkBlock(), userInitiated)
         if (networkBlock != null) {
             Log.d(tag, "Skipping manual update check because the network is down or metered.")
-            return@coroutineScope app.getString(
+            if (manualBundles.isEmpty()) return@withContext null
+            return@withContext app.getString(
                 if (networkBlock == BundleUpdateNetworkBlock.METERED) R.string.bundle_update_metered
                 else R.string.bundle_update_offline
             )
@@ -3257,8 +4194,10 @@ class PatchBundleRepository(
         val fetched = manualBundles.map { bundle ->
             async {
                 var failure: String? = null
-                val info = try {
-                    bundle.fetchAvailableUpdateInfo(refresh = refreshMetadata)
+                val result = try {
+                    val generation = bundle.releaseCredentialGeneration()
+                    val publicationKey = bundle.latestPublicationKey()
+                    Triple(generation, publicationKey, bundle.availableUpdateOrNull(refresh = refreshMetadata))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -3266,29 +4205,48 @@ class PatchBundleRepository(
                     failure = error.simpleMessage() ?: app.getString(R.string.patch_bundle_discovery_error)
                     null
                 }
-                Triple(bundle, info, failure)
+                Triple(bundle, result, failure)
             }
         }.awaitAll()
 
+        var checkError = fetched.firstNotNullOfOrNull { it.third }
         withRemoteUpdatesIdleLock {
             val current = store.state.value
             val currentManualUids = current.sources.values
                 .filterIsInstance<RemotePatchBundle>()
                 .filter { bundle ->
-                    bundle.isManualUpdateEligible() &&
+                    bundle.eligible() &&
                         (targetUids == null || bundle.uid in targetUids)
                 }
                 .mapTo(mutableSetOf(), RemotePatchBundle::uid)
-
+            val active = gitLabCredentials.generation.first()
+            // Finish every suspension before the state transition is computed. The
+            // final publication check inside the update lambda is non-suspending.
+            val currentGenerations = mutableMapOf<Int, String?>()
+            val failedGenerations = mutableSetOf<Int>()
+            for ((fetchedFrom, result) in fetched) {
+                if (result == null) continue
+                val bundle = current.sources[fetchedFrom.uid] as? RemotePatchBundle ?: continue
+                try {
+                    currentGenerations[bundle.uid] = bundle.releaseCredentialGeneration()
+                } catch (_: java.io.IOException) {
+                    failedGenerations += bundle.uid
+                }
+            }
+            val withdrawn = mutableSetOf<Int>()
+            val appliedPublications = mutableListOf<Triple<String, RemotePatchBundle.PublishedRelease, String?>>()
             manualUpdateInfoFlow.update { map ->
-                val next = map.toMutableMap()
-                if (targetUids == null) {
-                    next.keys.retainAll(currentManualUids)
-                } else {
-                    (targetUids - currentManualUids).forEach(next::remove)
+                withdrawn.clear()
+                val next = map.filterValues { it.visibleFor(active) }.toMutableMap()
+                // The manual lane did not check automatic downloads. In particular, a failed
+                // Wi-Fi download must not erase a known update discovered earlier on mobile data.
+                next.keys.removeAll { uid ->
+                    (targetUids == null || uid in targetUids) &&
+                        (current.sources[uid] as? RemotePatchBundle)?.canHaveUpdateBadge() != true
                 }
 
-                fetched.forEach { (fetchedFrom, info) ->
+                fetched.forEach { (fetchedFrom, result) ->
+                    val (generation, publicationKey, fetchedInfo) = result ?: return@forEach
                     val bundle = current.sources[fetchedFrom.uid] as? RemotePatchBundle
                         ?: return@forEach
                     if (bundle.uid !in currentManualUids) return@forEach
@@ -3301,19 +4259,29 @@ class PatchBundleRepository(
                         return@forEach
                     }
 
+                    if (bundle.uid in failedGenerations) {
+                        if (checkError == null) checkError = app.getString(R.string.patch_bundle_discovery_error)
+                        return@forEach
+                    }
+                    if (generation != currentGenerations[bundle.uid]) return@forEach
+                    val answer = latestManualUpdateAnswer(fetchedFrom, publicationKey, generation, fetchedInfo)
+                    if (!answer.allowed) return@forEach
+                    if (publicationAlreadyApplied(bundle, publicationKey, generation, answer.publication)) return@forEach
+                    val info = answer.asset
                     if (info == null) {
-                        return@forEach
-                    }
-                    val latestSignature = normalizeVersionForCompare(info.version)
-                    if (latestSignature == null) {
                         next.remove(bundle.uid)
+                        if (bundle.isManualUpdateEligible()) withdrawn += bundle.uid
+                        answer.publication?.let { appliedPublications += Triple(publicationKey, it, null) }
                         return@forEach
                     }
+                    val latestSignature = normalizeVersionForCompare(info.version) ?: return@forEach
                     val artifactChanged = (bundle as? ExternalGraphqlPatchBundle)
                         ?.artifactDiffers(info, installedBundleSha256(bundle.uid))
                         ?: false
                     if (!artifactChanged && !bundle.isUpdateAvailable(info, forNotification = true)) {
                         next.remove(bundle.uid)
+                        if (bundle.isManualUpdateEligible()) withdrawn += bundle.uid
+                        answer.publication?.let { appliedPublications += Triple(publicationKey, it, null) }
                     } else {
                         val artifactIdentity = (bundle as? ExternalGraphqlPatchBundle)
                             ?.artifactNotificationIdentity(info)
@@ -3324,13 +4292,19 @@ class PatchBundleRepository(
                             latestVersion = info.version,
                             pageUrl = info.pageUrl,
                             notificationIdentity = notificationIdentity,
+                            credentialGeneration = info.updateOwner(generation),
                         )
+                        answer.publication?.let { appliedPublications += Triple(publicationKey, it, info.version) }
                     }
                 }
                 next
             }
+            appliedPublications.forEach { (publicationKey, publication, badgeVersion) ->
+                recordAppliedPublication(publicationKey, publication, badgeVersion)
+            }
+            removeWithdrawnAlerts(withdrawn)
         }
-        fetched.firstNotNullOfOrNull { it.third }
+        checkError
     }
 
     suspend fun reorderBundles(prioritizedUids: List<Int>) = withTrackedReload {
@@ -3425,18 +4399,23 @@ class PatchBundleRepository(
         onBundleUpdated: ((bundle: RemotePatchBundle, updatedName: String?, updatedVersion: String) -> Unit)?,
         predicate: (bundle: RemotePatchBundle) -> Boolean,
         refreshMetadata: Boolean = false,
+        keepDownloadedRelease: Boolean = false,
         selectionOverrides: Map<Int, RemotePatchBundle> = emptyMap(),
         discoverySelections: Map<Int, RepositoryBundleSettings> = emptyMap(),
-    ): RemoteUpdateResult = coroutineScope {
+        selectedDownloads: SelectedBundleDownloads? = null,
+        importedSettings: Map<Int, ImportedSelection> = emptyMap(),
+        onBundleCommitted: ((RemotePatchBundle) -> Unit)? = null,
+    ): RemoteUpdateResult = withContext(catalogRequestPolicy(allowMetered = allowUnsafeNetwork)) {
+        // Imported candidates join the same private set after any legacy endpoint handoff.
+        val selectionOverrides = selectionOverrides.toMutableMap()
         val progressStartedOrder = if (showProgress) bundleUpdateProgressOrder() else 0L
         var updateFailed = false
         try {
+            recoverSelections()
             if (showProgress) {
                 cancelBundleUpdateAutoClear()
             }
-            val allowMeteredUpdates = prefs.allowMeteredUpdates.get()
-            val networkBlock = bundleUpdateNetworkBlock(networkInfo.isConnected(),
-                networkInfo.isUnmetered(), allowMeteredUpdates, allowUnsafeNetwork)
+            val networkBlock = downloadNetworkBlock(allowUnsafeNetwork)
             if (networkBlock != null) {
                 Log.d(tag, "Skipping update check because the network is down or metered.")
                 updateFailed = true
@@ -3449,14 +4428,42 @@ class PatchBundleRepository(
                     cancelBundleUpdateAutoClear()
                     bundleUpdateProgressFlow.value = null
                 }
-                return@coroutineScope RemoteUpdateResult(error = error)
+                return@withContext RemoteUpdateResult(error = error)
             }
 
-            migrateLegacyDiscoveryEndpoints(allowUnsafeNetwork)
+            // Metadata and earlier bundles can take time; the network may change before each payload.
+            suspend fun requireDownloadNetwork() {
+                downloadNetworkBlock(allowUnsafeNetwork)?.let { block ->
+                    error(app.getString(if (block == BundleUpdateNetworkBlock.METERED) R.string.bundle_update_metered
+                        else R.string.bundle_update_offline))
+                }
+            }
+            // Prepare unpinned candidates and legacy pins without publishing their sidecars.
+            for ((uid, selection) in importedSettings) {
+                val current = selection.source
+                selectionOverrides[uid] = when {
+                    selection.pinsDiscoveryBundle || selection.reversesMigration -> current.legacyPin(selection.endpoint, selection.settings)
+                    current is JsonPatchBundle -> current.withRepositorySettings(selection.settings)
+                    else -> error("Unexpected imported release source")
+                }
+            }
+            if (importedSettings.isNotEmpty()) {
+                migrateLegacyDiscoveryEndpoints(allowUnsafeNetwork, selectionOverrides, predicate)
+            }
+            fun isTarget(bundle: RemotePatchBundle) = predicate(bundle) &&
+                selectedDownloads?.matches(bundle.uid, bundle.downloadSelectionKey) != false
+            // Settings already chose a candidate from the current sidecar. Hydrating the old
+            // channel here can replace that baseline before the candidate even starts its lookup.
+            if (selectionOverrides.isEmpty()) migrateLegacyDiscoveryEndpoints(allowUnsafeNetwork, predicate = ::isTarget)
             val targets = store.state.value.sources.values
                 .filterIsInstance<RemotePatchBundle>()
-                .filter { predicate(it) }
-                .map { selectionOverrides[it.uid] ?: it }
+                .filter(::isTarget)
+                .map { bundle ->
+                    if (bundle.uid in importedSettings) {
+                        val candidate = selectionOverrides.getValue(bundle.uid)
+                        candidate.stageImportedSelection(bundle).also { selectionOverrides[bundle.uid] = it }
+                    } else selectionOverrides[bundle.uid] ?: bundle
+                }
 
             if (targets.isEmpty()) {
                 if (showToast) toast(R.string.patches_update_unavailable)
@@ -3464,7 +4471,7 @@ class PatchBundleRepository(
                     cancelBundleUpdateAutoClear()
                     bundleUpdateProgressFlow.value = null
                 }
-                return@coroutineScope RemoteUpdateResult()
+                return@withContext RemoteUpdateResult()
             }
 
             markActiveUpdateUids(targets.map(RemotePatchBundle::uid).toSet())
@@ -3480,6 +4487,7 @@ class PatchBundleRepository(
 
             var hadBundleFailures = false
             var lastUpdateError: Throwable? = null
+            val selectionHistory = mutableMapOf<RemotePatchBundle, String>()
             val updated: Map<RemotePatchBundle, PatchBundleDownloadResult> = try {
                 val results = LinkedHashMap<RemotePatchBundle, PatchBundleDownloadResult>()
                 var completed = 0
@@ -3490,7 +4498,7 @@ class PatchBundleRepository(
                         if (showProgress) {
                             bundleUpdateProgressFlow.value = null
                         }
-                        return@coroutineScope RemoteUpdateResult()
+                        return@withContext RemoteUpdateResult()
                     }
                     if (isRemoteUpdateCancelled(bundle.uid)) {
                         completed = (completed + 1).coerceAtMost(total)
@@ -3549,16 +4557,28 @@ class PatchBundleRepository(
                     }
 
                     var bundleFailed = false
+                    val badge = manualUpdateInfoFlow.value[bundle.uid]
+                    val lookupGeneration = runCatching { bundle.releaseCredentialGeneration() }.getOrNull()
+                    val publicationKey = runCatching { bundle.latestPublicationKey() }.getOrNull()
+                    // A pin or an uncommitted selection does not check the current notification channel.
+                    val checksChannel = !bundle.isVersionPinned && bundle.uid !in selectionOverrides
+                    var canWithdraw = false
+                    val historyIdentity = runCatching { bundle.changelogHistoryIdentity() }.getOrNull()
                     val result = try {
                         withTimeout(REMOTE_BUNDLE_UPDATE_TIMEOUT_MS) {
-                            // Explicit refresh must not reuse a stale discovery/changelog cache.
-                            if (refreshMetadata) bundle.fetchLatestReleaseInfo(refresh = true)
+                            // A dismissed version picker leaves no artifact to refresh or download.
+                            if (bundle is JsonPatchBundle && bundle.useSpecificVersion && bundle.selectedVersion == null) {
+                                return@withTimeout null
+                            }
+                            val refreshed = if (refreshMetadata) bundle.fetchLatestReleaseInfo(refresh = true) else null
                             if (force) {
-                                bundle.downloadLatest(onProgress)
+                                bundle.downloadLatest(onProgress, ::requireDownloadNetwork)
                             } else {
+                                // A cached or blank version can also make update() return null.
+                                canWithdraw = checksChannel && normalizeVersionForCompare(refreshed?.version) != null
                                 val external = bundle as? ExternalGraphqlPatchBundle
                                 if (external == null) {
-                                    bundle.update(onProgress)
+                                    bundle.update(onProgress, ::requireDownloadNetwork)
                                 } else {
                                     val latest = external.fetchLatestReleaseInfo()
                                     if (
@@ -3567,14 +4587,15 @@ class PatchBundleRepository(
                                             installedBundleSha256(external.uid)
                                         )
                                     ) {
-                                        external.downloadLatest(onProgress)
+                                        external.downloadLatest(onProgress, ::requireDownloadNetwork)
                                     } else {
-                                        external.update(onProgress)
+                                        external.update(onProgress, ::requireDownloadNetwork)
                                     }
                                 }
                             }
                         }
                     } catch (e: BundleUpdateCancelled) {
+                        canWithdraw = false
                         null
                     } catch (e: TimeoutCancellationException) {
                         bundleFailed = true
@@ -3587,14 +4608,34 @@ class PatchBundleRepository(
                         progressNotification?.cancel()
                         throw e
                     } catch (e: Exception) {
-                        bundleFailed = true
-                        hadBundleFailures = true
-                        updateFailed = true
-                        if (lastUpdateError == null) lastUpdateError = e
-                        Log.e(tag, "Failed to update patch bundle: ${bundle.name}", e)
+                        if (e is NoAvailableBundleException && checksChannel) {
+                            canWithdraw = true
+                        } else {
+                            bundleFailed = true
+                            hadBundleFailures = true
+                            updateFailed = true
+                            if (lastUpdateError == null) lastUpdateError = e
+                            Log.e(tag, "Failed to update patch bundle: ${bundle.name}", e)
+                        }
                         null
                     }
 
+                    if (result == null && !bundleFailed && canWithdraw) {
+                        // This job owns the update slot, so it does not wait for idle here.
+                        updateJobMutex.withLock {
+                            if (!isRemoteUpdateCancelled(bundle.uid)) {
+                                val answer = if (publicationKey == null) ManualUpdateAnswer(true, null, null)
+                                    else latestManualUpdateAnswer(bundle, publicationKey, lookupGeneration, null)
+                                val latest = answer.asset
+                                val latestNeedsDownload = latest != null &&
+                                    (bundle.isUpdateAvailable(latest) ||
+                                        (bundle as? ExternalGraphqlPatchBundle)?.artifactDiffers(
+                                            latest, installedBundleSha256(bundle.uid)
+                                        ) == true)
+                                if (answer.allowed && !latestNeedsDownload) clearWithdrawnDownload(bundle, badge)
+                            }
+                        }
+                    }
                     when {
                         result != null -> progressNotification?.complete()
                         bundleFailed -> progressNotification?.fail()
@@ -3631,9 +4672,17 @@ class PatchBundleRepository(
 
                     if (result != null) {
                         results[bundle] = result
-                        result.changelogAsset?.let { asset ->
-                            runCatching { recordChangelog(bundle, asset) }
-                        } ?: runCatching { recordChangelog(bundle, bundle.fetchLatestReleaseInfo()) }
+                        if (historyIdentity != null) {
+                            if (bundle.uid in selectionOverrides) selectionHistory[bundle] = historyIdentity
+                            else runCatching {
+                                recordChangelog(
+                                    bundle,
+                                    result.changelogAsset ?: bundle.fetchLatestReleaseInfo(),
+                                    historyIdentity,
+                                    keepDownloadedRelease = keepDownloadedRelease
+                                )
+                            }
+                        }
                         onBundleUpdated?.invoke(
                             bundle,
                             downloadedName ?: displayLabel,
@@ -3665,33 +4714,31 @@ class PatchBundleRepository(
                         toast(R.string.patches_update_unavailable)
                     }
                 }
-                return@coroutineScope RemoteUpdateResult(error = failureMessage)
+                return@withContext RemoteUpdateResult(error = failureMessage)
             }
 
+            val updatedUids = updated.keys.mapTo(mutableSetOf(), RemotePatchBundle::uid)
             withContext(NonCancellable) {
                 // Store commits outlive their caller; keep the update slot until they finish.
                 withTrackedReload {
-                    dispatchAction("Apply updated bundles") {
+                    // A migrated identity becomes current only after Redux accepts the reload.
+                    // Keep notes for earlier commits even if a later sibling fails.
+                    val importedHistory = mutableListOf<suspend () -> Unit>()
+                    dispatchUpdate(afterReload = { importedHistory.forEach { it() } }) { markChanged ->
                         updated.forEach { (src, downloadResult) ->
-                            if (dao.getProps(src.uid) == null) return@forEach
-                            val settings = discoverySelections[src.uid]
-                                ?: (selectionOverrides[src.uid] as? JsonPatchBundle)?.repositorySettings
-                            settings?.let { RepositoryBundleSettingsStore.write(directoryOf(src.uid), it) }
-                            if (src.uid in discoverySelections) {
-                                changelogHistoryMutex.withLock {
-                                    writeChangelogHistoryInternal(src.uid, emptyList())
-                                    writeChangelogHistoryIdentityInternal(src.uid, null)
-                                }
-                            }
+                            val previous = checkNotNull(dao.getProps(src.uid)) { "Missing bundle ${src.uid}" }
+                            val imported = importedSettings[src.uid]?.settings
+                            val settings = discoverySelections[src.uid] ?: imported
+                            val archive = if (settings != null) src.stagedReleaseFile else src.patchesJarFile
                             val rawName = runCatching {
-                                PatchBundle(src.patchesJarFile.absolutePath).manifestAttributes?.name
+                                PatchBundle(archive.absolutePath).manifestAttributes?.name
                             }.getOrNull()?.trim().takeUnless { it.isNullOrBlank() } ?: src.name
                             val name = ensureUniqueName(rawName, src.uid)
                             val now = System.currentTimeMillis()
 
-                            updateDb(src.uid) {
+                            suspend fun saveProperties() = updateDb(src.uid) {
                                 it.copy(
-                                    source = if (src.uid in discoverySelections) SourceInfo.from(src.endpoint) else it.source,
+                                    source = if (settings != null) SourceInfo.from(src.endpoint) else it.source,
                                     versionHash = downloadResult.versionSignature,
                                     lastNotifiedVersion = null,
                                     name = name,
@@ -3699,17 +4746,97 @@ class PatchBundleRepository(
                                     updatedAt = now
                                 )
                             }
+
+                            if (settings != null) {
+                                // Room can still fail after the transaction body returns. Recheck the
+                                // durable row before undoing files in case the commit actually succeeded.
+                                if (imported != null) {
+                                    val active = checkNotNull(src.importBaseline)
+                                    val current = store.state.value.sources[src.uid] as? RemotePatchBundle
+                                    check(current != null && current::class == active::class &&
+                                        current.downloadSelectionKey == active.downloadSelectionKey &&
+                                        active.ownsDiscoveryMetadata() && previous.source.toString() == active.endpoint &&
+                                        previous.versionHash == active.installedVersionSignature)
+                                }
+                                fun committed() {
+                                    markChanged(src.uid)
+                                    onBundleCommitted?.invoke(src)
+                                }
+                                var readAttempts = 0
+                                src.commitReleaseSelection(
+                                    settings, rolledBack = {
+                                        withContext(NonCancellable) {
+                                            // Preferences can change while recovery waits for Room. Only
+                                            // compare the publication, including same-version replacements.
+                                            val current = try {
+                                                dao.getProps(src.uid)
+                                            } catch (error: Exception) {
+                                                // Restore can still read the full row when both projections fail.
+                                                if (imported == null || ++readAttempts < 2) throw error
+                                                dao.all().firstOrNull { it.uid == src.uid }?.let { row ->
+                                                    previous.copy(source = row.source, versionHash = row.versionHash,
+                                                        name = row.name, createdAt = row.createdAt, updatedAt = row.updatedAt)
+                                                }
+                                            }
+                                            current != null && current.source == previous.source &&
+                                                current.versionHash == previous.versionHash &&
+                                                current.name == previous.name && current.createdAt == previous.createdAt &&
+                                                current.updatedAt == previous.updatedAt
+                                        }
+                                    },
+                                    onDurableChange = ::committed,
+                                    onUnresolved = { pendingSelections[src.uid] = it },
+                                    withChangelogLock = { block ->
+                                        changelogHistoryMutex.withLock { block() }
+                                    }
+                                ) { publish ->
+                                    db.withTransaction {
+                                        // A second source can claim the old URL while its pin downloads.
+                                        if (src.movesDiscoveryEndpoint) {
+                                            check(dao.all().none { it.uid != src.uid && it.source.toString() == src.endpoint })
+                                        }
+                                        saveProperties()
+                                        publish()
+                                    }
+                                    // Room committed even if clearing history or reloading fails next.
+                                    committed()
+                                }
+                                if (imported == null) {
+                                    changelogHistoryMutex.withLock { changelogStore(src.uid).clear() }
+                                } else {
+                                    val identity = selectionHistory.remove(src)
+                                    val asset = downloadResult.changelogAsset
+                                    if (identity != null && asset != null) importedHistory.add {
+                                        runCatching { recordChangelog(src, asset, identity) }
+                                    }
+                                }
+                            } else {
+                                (selectionOverrides[src.uid] as? JsonPatchBundle)?.repositorySettings?.let {
+                                    RepositoryBundleSettingsStore.write(directoryOf(src.uid), it)
+                                }
+                                saveProperties()
+                                markChanged(src.uid)
+                            }
                         }
 
-                        doReload()
+                        doReload(updatedUids)
                     }
                 }
 
-                val updatedUids = updated.keys.map(RemotePatchBundle::uid).toSet()
-                manualUpdateInfoFlow.update { currentMap -> currentMap - updatedUids }
-                runCatching {
-                    removeUpdatedBundleNotifications(app, updatedUids)
-                }.onFailure { error -> Log.w(tag, "Failed to refresh bundle update notification", error) }
+                // Only the committed channel owns the downloaded notes. Keep the pre-download
+                // identity so a later account or source change still rejects this writer.
+                selectionHistory.forEach { (bundle, identity) ->
+                    updated.getValue(bundle).changelogAsset?.let { asset ->
+                        runCatching { recordChangelog(bundle, asset, identity) }
+                    }
+                }
+
+                updateJobMutex.withLock {
+                    manualUpdateInfoFlow.update { currentMap -> currentMap - updatedUids }
+                    runCatching {
+                        removeUpdatedBundleNotifications(app, updatedUids)
+                    }.onFailure { error -> Log.w(tag, "Failed to refresh bundle update notification", error) }
+                }
                 if (showToast) {
                     if (hadBundleFailures) toast(R.string.patches_download_fail,
                         lastUpdateError?.simpleMessage() ?: app.getString(R.string.patch_bundle_discovery_error))
@@ -3724,10 +4851,11 @@ class PatchBundleRepository(
             updateFailed = true
             Log.e(tag, "Failed to update patch bundles", error)
             if (showToast) toast(R.string.patches_download_fail, error.simpleMessage())
-            return@coroutineScope RemoteUpdateResult(
+            return@withContext RemoteUpdateResult(
                 error = error.simpleMessage() ?: app.getString(R.string.patch_bundle_discovery_error)
             )
         } finally {
+            selectionOverrides.values.forEach { it.discardReleaseSelection() }
             withContext(NonCancellable) {
                 if (showProgress) {
                     val progress = bundleUpdateProgressFlow.value
@@ -3763,44 +4891,6 @@ class PatchBundleRepository(
         }
     }
 
-    private fun suggestedVersionsForMorphe(patches: Iterable<PatchInfo>): Map<String, String?> {
-        val versionCounts = mutableMapOf<String, MutableMap<String, MorpheVersionStats>>()
-
-        patches.forEach { patch ->
-            patch.compatiblePackages?.forEach { pkg ->
-                val versions = pkg.versions ?: return@forEach
-                val counts = versionCounts.getOrPut(pkg.packageName) { linkedMapOf() }
-                versions.sorted().forEach { version ->
-                    val stats = counts.getOrPut(version) { MorpheVersionStats() }
-                    if (pkg.experimentalVersions?.contains(version) == true) {
-                        stats.experimentalPatchCount += 1
-                    } else {
-                        stats.stablePatchCount += 1
-                    }
-                }
-            }
-        }
-
-        return versionCounts.mapValues { (_, versions) ->
-            if (versions.isEmpty()) return@mapValues null
-
-            val stableVersions = versions.mapValues { (_, stats) -> stats.stablePatchCount }
-                .filterValues { it > 0 }
-            val selectedVersions = stableVersions.ifEmpty {
-                versions.mapValues { (_, stats) -> stats.totalPatchCount }
-            }
-            selectSuggestedPatchVersion(selectedVersions)
-        }
-    }
-
-    private data class MorpheVersionStats(
-        var stablePatchCount: Int = 0,
-        var experimentalPatchCount: Int = 0
-    ) {
-        val totalPatchCount: Int
-            get() = stablePatchCount + experimentalPatchCount
-    }
-
     data class BundleVersionMatch(
         val bundleUid: Int,
         val versionOverride: String?,
@@ -3813,7 +4903,8 @@ class PatchBundleRepository(
         val suggestedVersion: String?,
         val suggestedVersionCodes: Set<Long> = emptySet(),
         val canContinueWithUniversalFallback: Boolean = false,
-        val requiresUniversalPatchesEnabled: Boolean = false
+        val requiresUniversalPatchesEnabled: Boolean = false,
+        val missingBuild: String? = null
     )
 
     private data class BundleVersionCandidate(
@@ -3891,11 +4982,17 @@ class PatchBundleRepository(
         Finalizing,
     }
 
-    data class ManualBundleUpdateInfo(
+    // Each instance marks one publication. With value equality, StateFlow would discard a
+    // refresh confirming the same version and let an older metered check erase its badge.
+    class ManualBundleUpdateInfo(
         val latestVersion: String?,
         val pageUrl: String?,
         val notificationIdentity: String,
-    )
+        internal val credentialGeneration: String? = null,
+    ) {
+        internal fun visibleFor(activeGeneration: String?) =
+            credentialGeneration == null || credentialGeneration == activeGeneration
+    }
 
     private fun normalizeVersionForCompare(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()

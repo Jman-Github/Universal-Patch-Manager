@@ -11,10 +11,10 @@ import android.content.res.AssetManager
 import android.os.Build
 import app.universal.patch.manager.util.PM
 import java.io.File
-import java.nio.file.Files
-import java.util.Locale
 import java.util.UUID
 import java.util.zip.ZipFile
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -34,6 +34,7 @@ object SplitArchiveDisplayResolver {
             source = source,
             workspace = workspace,
             maxExtractedBytes = SplitApkPreparer.MAX_EXTRACTED_ENTRY_BYTES,
+            checkTotalSize = true,
             maxArchiveEntries = SplitApkPreparer.MAX_ARCHIVE_ENTRIES,
             validateEntryName = SplitApkPreparer::requireSafeArchiveEntryName,
             requireBase = true,
@@ -69,10 +70,9 @@ object SplitArchiveDisplayResolver {
         var label: String? = null
 
         try {
-            val extractedApks = extractRelevantApks(source, extractionDir)
-            val baseApk = extractedApks.firstOrNull { SplitApkPreparer.isExplicitBaseApkEntryName(it.name) }
-                ?: extractedApks.firstOrNull()
-                ?: return@withContext null
+            val checkCancelled = coroutineContext::ensureActive
+            val extractedApks = runInterruptible { extractRelevantApks(source, extractionDir, checkCancelled) }
+            val baseApk = extractedApks.firstOrNull() ?: return@withContext null
 
             packageInfo = pm.getPatchInputInfo(baseApk)
             if (packageInfo == null) return@withContext null
@@ -102,57 +102,20 @@ object SplitArchiveDisplayResolver {
         }
     }
 
-    private fun extractRelevantApks(source: File, extractionDir: File): List<File> {
-        val output = mutableListOf<File>()
-        val selectedEntryNames = SplitApkPreparer.splitApkEntryNames(source)
-
-        ZipFile(source).use { zip ->
-            val entries = zip.entries().asSequence()
-                .filterNot { it.isDirectory }
-                .filter { it.name in selectedEntryNames }
-                .toList()
-            if (entries.isEmpty()) return emptyList()
-
-            val base = entries.firstOrNull { SplitApkPreparer.isExplicitBaseApkEntryName(it.name) }
-                ?: entries.filter { !isConfigLikeApkName(it.name) }
-                    .maxByOrNull { entry -> entry.size }
-            val selected = LinkedHashSet<String>()
-            base?.let { selected.add(it.name) }
-
-            val matchingConfigEntries = SplitApkPreparer.selectDeviceMatchingConfigEntryNames(
-                entries.map { it.name }
-            )
-            entries.forEach { entry ->
-                if (entry.name in matchingConfigEntries) {
-                    selected.add(entry.name)
-                }
-            }
-
-            if (selected.isEmpty()) {
-                selected += entries.first().name
-            }
-
-            selected.forEachIndexed { index, name ->
-                val entry = zip.getEntry(name) ?: return@forEachIndexed
-                val fileName = "${index}-${entry.name.substringAfterLast('/')}"
-                val destination = File(extractionDir, fileName)
-                zip.getInputStream(entry).use { input ->
-                    Files.newOutputStream(destination.toPath()).use { outputStream ->
-                        input.copyTo(outputStream)
-                    }
-                }
-                output += destination
-            }
+    /** PackageManager and AssetManager must both see the manifest-declared base first. */
+    internal fun extractRelevantApks(
+        source: File, extractionDir: File, checkCancelled: () -> Unit = {},
+        matchingConfigs: (Collection<String>) -> Set<String> = SplitApkPreparer::selectDeviceMatchingConfigEntryNames,
+    ): List<File> {
+        val names = SplitApkPreparer.splitApkEntryNames(source, checkCancelled = checkCancelled)
+        if (names.isEmpty()) return emptyList()
+        val baseName = ZipFile(source).use { zip ->
+            SplitApkPreparer.checkedArchiveOrder(zip, names, checkCancelled).first()
         }
-
-        return output
-    }
-
-    private fun isConfigLikeApkName(name: String): Boolean {
-        val lower = name.lowercase(Locale.ROOT)
-        return lower.startsWith("config") ||
-            lower.contains("split_config") ||
-            lower.contains("config.")
+        val base = names.single { it.substringAfterLast('/') == baseName }
+        val selected = linkedSetOf(base).apply { addAll(matchingConfigs(names)) }
+        val files = SplitApkFiles.extract(source, extractionDir, selected).associateBy(File::getName)
+        return selected.map { files.getValue(it.substringAfterLast('/')) }
     }
 
     private data class ResourcesSession(

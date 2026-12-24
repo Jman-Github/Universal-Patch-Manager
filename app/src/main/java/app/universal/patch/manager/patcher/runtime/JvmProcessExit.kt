@@ -4,7 +4,7 @@ package app.universal.patch.manager.patcher.runtime
 // https://github.com/MorpheApp/morphe-manager/pull/1474
 
 internal data class JvmProcessExit(val status: Int, val output: List<String>) {
-    val heapNotReserved get() = output.any { "Could not reserve enough space" in it || "corrupted size vs. prev_size" in it }
+    val heapNotReserved get() = output.any { "Could not reserve enough space" in it }
 
     fun describe(context: String): String {
         val reason = when (status) {

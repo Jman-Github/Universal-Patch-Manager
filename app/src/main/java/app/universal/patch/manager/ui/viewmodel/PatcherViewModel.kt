@@ -69,6 +69,7 @@ import app.universal.patch.manager.domain.installer.root.AndroidPackageStateRead
 import app.universal.patch.manager.domain.installer.root.LibsuRootShellGateway
 import app.universal.patch.manager.domain.installer.root.RootMountOperation
 import app.universal.patch.manager.domain.installer.root.RootMountPhase
+import app.universal.patch.manager.domain.installer.root.RootDowngradeTarget
 import app.universal.patch.manager.domain.installer.root.RootMountRequest
 import app.universal.patch.manager.domain.installer.root.RootMountResult
 import app.universal.patch.manager.domain.installer.root.RootMountSuspension
@@ -83,6 +84,8 @@ import app.universal.patch.manager.domain.installer.root.requireSuccess
 import app.universal.patch.manager.domain.installer.root.suspendRootMountForPackageInstall
 import app.universal.patch.manager.domain.installer.root.verifiedStockSet
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.patcher.worker.forOutputWithoutRevisionRecord
+import app.universal.patch.manager.patcher.worker.readPatchedSelection
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.manager.SignatureMetadataInjectionMode
 import app.universal.patch.manager.domain.manager.SignatureMetadataInjectorManager
@@ -95,6 +98,7 @@ import app.universal.patch.manager.domain.repository.DownloadedAppRepository
 import app.universal.patch.manager.domain.repository.DownloaderPluginRepository
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.domain.repository.PatchOptionsRepository
+import app.universal.patch.manager.domain.repository.resolveWorkerOptions
 import app.universal.patch.manager.domain.repository.PatchSelectionRepository
 import app.universal.patch.manager.domain.repository.InstalledAppRepository
 import app.universal.patch.manager.domain.repository.PendingHistoricalSavedEntry
@@ -104,6 +108,7 @@ import app.universal.patch.manager.patcher.ProgressEvent
 import app.universal.patch.manager.patcher.RemoteError
 import app.universal.patch.manager.patcher.StepId
 import app.universal.patch.manager.patcher.logger.LogLevel
+import app.universal.patch.manager.patcher.logger.PatchRunWarnings
 import app.universal.patch.manager.patcher.logger.Logger
 import app.universal.patch.manager.patcher.logger.isVerbosePatcherExportLog
 import app.universal.patch.manager.patcher.runCancellableBlockingIo
@@ -124,6 +129,11 @@ import app.universal.patch.manager.ui.model.Step
 import app.universal.patch.manager.ui.model.PatcherProgressTracker
 import app.universal.patch.manager.ui.model.StepCategory
 import app.universal.patch.manager.ui.model.StepDetail
+import app.universal.patch.manager.ui.model.forPreflight
+import app.universal.patch.manager.ui.model.shouldDeferRenameSelection
+import app.universal.patch.manager.ui.model.missingDownloadOptions
+import app.universal.patch.manager.ui.model.morpheStepLabels
+import app.universal.patch.manager.ui.model.patchExecutionSteps
 import app.universal.patch.manager.ui.model.withState
 import app.universal.patch.manager.patcher.parsePatcherSessionInfo
 import app.universal.patch.manager.patcher.updatedFromLog
@@ -137,6 +147,8 @@ import app.universal.patch.manager.util.PatchedAppExportData
 import app.universal.patch.manager.util.Options
 import app.universal.patch.manager.util.PatchSelection
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo
+import app.universal.patch.manager.patcher.patch.PatchBundleInfo.Extensions.toPatchSelection
+import app.universal.patch.manager.patcher.patch.resolveForPreflight
 import app.universal.patch.manager.patcher.patch.applyAvailability
 import app.universal.patch.manager.patcher.patch.installerTypeFor
 import app.universal.patch.manager.patcher.patch.isCompatibleWithInstallerRules
@@ -153,7 +165,7 @@ import app.universal.patch.manager.util.simpleMessage
 import app.universal.patch.manager.util.tag
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.awaitUserConfirmation
-import app.universal.patch.manager.util.toastHandle
+import app.universal.patch.manager.util.showInstallProgressToast
 import app.universal.patch.manager.util.uiSafe
 import app.universal.patch.manager.util.versionCodeFor
 import kotlinx.coroutines.CancellationException
@@ -306,9 +318,10 @@ private class PendingPatchedAppReplacement private constructor(
 }
 
 @Serializable
-private data class PatcherRunConfigurationSnapshot(
+internal data class PatcherRunConfigurationSnapshot(
     val selectedPatches: Map<Int, List<String>>,
-    val options: Map<Int, Map<String, Map<String, PatcherRunOptionValue>>>
+    val options: Map<Int, Map<String, Map<String, PatcherRunOptionValue>>>,
+    val deferredRenameSelection: Boolean = false,
 ) {
     fun selection(): PatchSelection = selectedPatches
         .mapValues { (_, patches) -> patches.toSet() }
@@ -316,7 +329,7 @@ private data class PatcherRunConfigurationSnapshot(
 }
 
 @Serializable
-private data class PatcherRunOptionValue(
+internal data class PatcherRunOptionValue(
     val kind: PatcherRunOptionKind,
     val scalar: String? = null,
     val items: List<PatcherRunOptionValue> = emptyList()
@@ -353,7 +366,7 @@ private data class PatcherRunOptionValue(
 }
 
 @Serializable
-private enum class PatcherRunOptionKind {
+internal enum class PatcherRunOptionKind {
     NULL,
     BOOLEAN,
     INT,
@@ -389,16 +402,19 @@ class PatcherViewModel(
     private val skipApkSigning = prefs.skipApkSigning.getBlocking()
     private val savedStateHandle: SavedStateHandle = get()
     private val ackpineUninstaller: PackageUninstaller = get()
-    private val selectionBundleType by lazy(LazyThreadSafetyMode.NONE) {
-        runBlocking { patchBundleRepository.selectionBundleType(appliedSelection) }
-    }
-    private val selectionMorpheBytecodeMode by lazy(LazyThreadSafetyMode.NONE) {
-        if (selectionBundleType == PatchBundleType.MORPHE) {
-            runBlocking { prefs.morpheBytecodeMode.get().runtimeValue }
-        } else {
-            null
+    private val initialProgressInfo by lazy(LazyThreadSafetyMode.NONE) {
+        runBlocking {
+            val type = patchBundleRepository.selectionBundleType(appliedSelection)
+            // Before preflight, only read the in-memory metadata. Scoping can inspect the APK.
+            val labels = if (type == PatchBundleType.MORPHE) {
+                appliedSelection.morpheStepLabels(patchBundleRepository.allBundlesInfoFlow.first())
+            } else emptyMap()
+            type to labels
         }
     }
+    private val selectionBundleType get() = initialProgressInfo.first
+    private var scopedStepLabels: Map<Pair<Int, String>, String>? = null
+    private val patchStepLabels get() = scopedStepLabels ?: initialProgressInfo.second
 
     private var pendingExternalInstall: InstallerManager.InstallPlan.External? = null
     private var pendingExternalMountSuspension: RootMountSuspension? = null
@@ -430,15 +446,18 @@ class PatcherViewModel(
     private var pendingInstallFailureMessage: String? = null
     var keystoreMissingDialog by mutableStateOf(false)
         private set
-    var rootDowngradeConfirmationPending by mutableStateOf(false)
+    var rootDowngradeTarget by mutableStateOf<RootDowngradeTarget?>(null)
         private set
     private var rootDowngradePlayStoreSourcePending = false
     var rootMountPhase by mutableStateOf<RootMountPhase?>(null)
         private set
-    var supportsRootMount by mutableStateOf(true)
+    var supportsRootMount by savedStateHandle.saveable { mutableStateOf(true) }
         private set
-    private var supportsRootMountModeOverride by mutableStateOf(false)
-    private var completedPatchHadFailures = false
+    private var supportsRootMountModeOverride by savedStateHandle.saveable { mutableStateOf(false) }
+    private var completedPatchHadFailures by savedStateHandle.saveableVar { false }
+    // A successful worker (possibly with failed patches) owns the result screen, not preflight.
+    private var workerCompleted by savedStateHandle.saveableVar { false }
+    private var stoppedWorkerState: WorkInfo.State? by savedStateHandle.saveableVar()
     private var installedApp: InstalledApp? = null
     private var currentSourceEntryKey: String?
         get() = savedStateHandle.get<String>("current_source_entry_key") ?: input.sourceEntryKey
@@ -455,6 +474,7 @@ class PatcherViewModel(
             ?: installedAppRepository.get(packageName)
 
     private val selectedApp = input.selectedApp
+    private val approvedLocalInput = ApprovedLocalInputs.acquire(selectedApp)
     val packageName = selectedApp.packageName
     val version = selectedApp.version
     val versionCode = selectedApp.versionCode
@@ -489,11 +509,11 @@ class PatcherViewModel(
             prefs.removeGmsCoreForPrimaryMount.get()
         if (!availabilityEnabled && !removeGmsCore) return true
 
-        val bundles = patchBundleRepository.scopedBundleInfoFlow(
-            packageName,
-            sourceVersionName,
-            sourceVersionCode, input.selectedApp
+        val scoped = patchBundleRepository.scopedBundleInfoFlow(
+            packageName, sourceVersionName, sourceVersionCode, input.selectedApp,
+            resolvedFormFactor = downloadedFormFactor,
         ).first().associateBy { it.uid }
+        val bundles = eligiblePreflightBundles(scoped)
         if (appliedSelection.isNotEmpty() && bundles.isEmpty()) return false
         val allowIncompatible = prefs.disablePatchVersionCompatCheck.get() ||
             bundles.any { (uid, bundle) ->
@@ -718,7 +738,6 @@ class PatcherViewModel(
         mutableStateOf<String?>(null)
     }
         private set
-    private var ongoingPmSession: Boolean by savedStateHandle.saveableVar { false }
     var packageInstallerStatus: Int? by savedStateHandle.saveable(
         key = "packageInstallerStatus",
         stateSaver = autoSaver()
@@ -727,7 +746,8 @@ class PatcherViewModel(
     }
         private set
 
-    private var installInProgress by mutableStateOf(ongoingPmSession)
+    // Session callbacks and install jobs belong to this ViewModel, not its saved-state snapshot.
+    private var installInProgress by mutableStateOf(false)
     private var installPreparationJob by mutableStateOf<Job?>(null)
     val isInstalling: Boolean get() = installInProgress || installPreparationJob != null
     private var autoInstallTriggered: Boolean by savedStateHandle.saveableVar { false }
@@ -737,8 +757,9 @@ class PatcherViewModel(
     var signatureWorkflowRunning by mutableStateOf(false)
         private set
     val signatureInjectionEnabled get() = input.injectSignatureMetadata
-    var signatureWorkflowCompleted by mutableStateOf(false)
+    var signatureWorkflowCompleted by savedStateHandle.saveable { mutableStateOf(false) }
         private set
+    private var signatureWorkflowFailure: String? by savedStateHandle.saveableVar()
     var installStatus by mutableStateOf<InstallCompletionStatus?>(null)
         private set
     var signatureMismatchPackage by mutableStateOf<String?>(null)
@@ -749,7 +770,6 @@ class PatcherViewModel(
         private set
 
     private fun updateInstallingState(value: Boolean) {
-        ongoingPmSession = value
         installInProgress = value
         if (!value) {
             externalInstallTimeoutJob?.cancel()
@@ -794,7 +814,11 @@ class PatcherViewModel(
 
     var exportMetadata by mutableStateOf<PatchedAppExportData?>(null)
         private set
+    private val deferredRunOptions by lazy {
+        input.pendingMorpheOptionJson?.let { json.decodeFromString<PatchProfilePayload>(it) }
+    }
     private val restoredRunConfiguration = restoreRunConfiguration()
+    private var deferredRenameSelection = restoredRunConfiguration?.deferredRenameSelection ?: false
     private var appliedSelection: PatchSelection = restoredRunConfiguration
         ?.selection()
         ?: input.selectedPatches.mapValues { (_, patches) -> patches.toSet() }
@@ -807,7 +831,8 @@ class PatcherViewModel(
             // copy must not become the next run's input or trigger another metadata load.
             is SelectedApp.Local -> if (current.file.isFile) current else inputFile
                 ?.takeIf { it.isFile }
-                ?.let { current.copy(file = it) }
+                // Setup deletes temporary inputs on exit. Never transfer ownership of a pooled fallback.
+                ?.let { current.copy(file = it, temporary = current.temporary && it == privateWorkerCopy) }
                 ?: current
             else -> current
         }
@@ -815,8 +840,12 @@ class PatcherViewModel(
     fun currentSelectionSnapshot(): PatchSelection =
         appliedSelection.mapValues { (_, patches) -> patches.toSet() }
 
-    fun currentOptionsSnapshot(): Options =
-        appliedOptions.mapValues { (_, bundleOptions) ->
+    // Review reopens the original picker. A worker's selection omits other builds and
+    // deselected patches, which the picker would interpret as explicit option resets.
+    fun reviewOptionsSnapshot(): Options = input.options.copyRows()
+
+    private fun Options.copyRows(): Options =
+        mapValues { (_, bundleOptions) ->
             bundleOptions.mapValues { (_, patchOptions) -> patchOptions.toMap() }.toMap()
         }.toMap()
 
@@ -876,7 +905,8 @@ class PatcherViewModel(
             json.encodeToString(
                 PatcherRunConfigurationSnapshot(
                     selectedPatches = selection.mapValues { (_, patches) -> patches.sorted() },
-                    options = storedOptions
+                    options = storedOptions,
+                    deferredRenameSelection = deferredRenameSelection,
                 )
             )
         }.onSuccess { serialized ->
@@ -909,25 +939,28 @@ class PatcherViewModel(
     }
 
     fun proceedAfterMissingPatchWarning() {
-        if (missingPatchWarning == null) return
+        appliedOptions = missingPatchWarning?.optionsForContinue ?: return
         missingPatchWarning = null
         beginPrePatchFlow()
     }
 
     fun removeMissingPatchesAndStart() {
-        if (missingPatchWarning == null) return
+        val warning = missingPatchWarning ?: return
         launchPrePatchPreparation { chooseSplitApks ->
-            val scopedBundles = gatherScopedBundles()
+            val scopedBundles = eligiblePreflightBundles(gatherScopedBundles())
             val sanitizedSelection = applyCurrentPatchRules(
-                filterSelectionToAvailablePatches(appliedSelection, scopedBundles),
+                appliedSelection.resolveForPreflight(scopedBundles).available,
                 scopedBundles
             )
             if (sanitizedSelection.values.none { patches -> patches.isNotEmpty() }) {
                 app.toast(app.getString(R.string.no_patches_selected))
                 return@launchPrePatchPreparation
             }
-            val sanitizedOptions = sanitizeOptions(appliedOptions, scopedBundles)
-            appliedSelection = sanitizedSelection
+            val otherOptions = appliedOptions.filterKeys { scopedBundles[it]?.bundleType != PatchBundleType.MORPHE }
+            val sanitizedOptions = deferredRunOptions.resolveWorkerOptions(
+                appliedOptions, sanitizedSelection, scopedBundles, sanitizeOptions(otherOptions, scopedBundles)
+            )
+            setPreflightSelection(sanitizedSelection, scopedBundles, warning.usedDefaults)
             appliedOptions = sanitizedOptions
             refreshPatcherInformationMetadata(scopedBundles)
             missingPatchWarning = null
@@ -1063,7 +1096,27 @@ class PatcherViewModel(
         prePatchPreparationJob = job.takeUnless { it.isCompleted }
     }
 
+    enum class EngineConflict { BUNDLE_TYPES, REVANCED_VERSIONS }
+
+    var engineConflict by mutableStateOf<EngineConflict?>(null)
+        private set
+
     private suspend fun prepareSplitSelectionOrStartWorker(chooseSplitApks: Boolean) {
+        // Downloaded defaults and missing-patch decisions can change the engines checked at setup.
+        engineConflict = when {
+            patchBundleRepository.selectionHasMixedBundleTypes(appliedSelection) -> EngineConflict.BUNDLE_TYPES
+            patchBundleRepository.selectionHasMixedRevancedPatcherVersions(appliedSelection) -> EngineConflict.REVANCED_VERSIONS
+            else -> null
+        }
+        if (engineConflict != null) return
+
+        // A scoped reset can select a different default patch than the setup screen validated.
+        if (downloadedFormFactor != null) {
+            val missing = appliedSelection.missingDownloadOptions(gatherScopedBundles(), appliedOptions)
+            check(missing.isEmpty()) {
+                app.getString(R.string.patcher_download_required_options, missing.joinToString(", "))
+            }
+        }
         if (!chooseSplitApks) {
             startWorker()
             return
@@ -1082,7 +1135,7 @@ class PatcherViewModel(
             return
         }
 
-        val resolvedInput = localInput?.let { selected ->
+        val resolvedInput = preparedInput ?: localInput?.let { selected ->
             DownloadResult(selected.file, needsSplit = true)
         } ?: resolveInputBeforePatching()
         prePatchDownloadProgress = null
@@ -1979,7 +2032,7 @@ class PatcherViewModel(
                     if (activeInstallType == InstallType.MOUNT) R.string.mounting_ellipsis
                     else R.string.installing_patched_app
                 installProgressToast?.cancel()
-                installProgressToast = app.toastHandle(app.getString(messageRes))
+                installProgressToast = app.showInstallProgressToast(app.getString(messageRes))
                 delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
             }
         }
@@ -2006,7 +2059,7 @@ class PatcherViewModel(
         uninstallProgressToastJob = viewModelScope.launch {
             while (isActive) {
                 uninstallProgressToast?.cancel()
-                uninstallProgressToast = app.toastHandle(app.getString(R.string.uninstalling_ellipsis))
+                uninstallProgressToast = app.showInstallProgressToast(app.getString(R.string.uninstalling_ellipsis))
                 delay(INSTALL_PROGRESS_TOAST_INTERVAL_MS)
             }
         }
@@ -2040,13 +2093,37 @@ class PatcherViewModel(
     }
 
     private var inputFile: File? by savedStateHandle.saveableVar()
+    // Split preparation can point inputFile at a shared archive. Only the worker copy is ours.
+    private var privateWorkerCopy: File? by savedStateHandle.saveableVar()
+    // The worker may delete a temporary download before the user saves or installs the result.
+    private var downloadedFormFactor: String? by savedStateHandle.saveableVar()
+    private var downloadedVersion: String? by savedStateHandle.saveableVar()
+    private var downloadedVersionCode: Long? by savedStateHandle.saveableVar()
     private var requiresSplitPreparation by savedStateHandle.saveableVar {
         false
     }
     private val outputFile = tempDir.resolve("output.apk")
     private val signatureMetadataSource = tempDir.resolve("signature-source.zip")
+    private val patchWarningFile = tempDir.resolve("patch-warnings.json")
 
-    private val logs by savedStateHandle.saveable<MutableList<Pair<LogLevel, String>>> { mutableListOf() }
+    suspend fun readPatchWarnings(): PatchRunWarnings = withContext(Dispatchers.IO) {
+        if (!patchWarningFile.isFile) return@withContext PatchRunWarnings()
+        runCatching { json.decodeFromString<PatchRunWarnings>(patchWarningFile.readText()) }
+            .getOrDefault(PatchRunWarnings())
+    }
+
+    fun patchReportLog(): List<String> {
+        val snapshot = logs.toList()
+        return object : AbstractList<String>() {
+            override val size get() = snapshot.size
+            override fun get(index: Int): String {
+                val (level, message) = snapshot[index]
+                return "[${level.name}]: $message"
+            }
+        }
+    }
+
+    private val logs by savedStateHandle.saveable(saver = patcherLogSaver) { mutableListOf() }
 
     private fun restoredPatcherSessionInfo(): PatcherSessionInfo {
         savedStateHandle.get<String>(PATCHER_SESSION_INFO_KEY)
@@ -2132,17 +2209,26 @@ class PatcherViewModel(
     }
 
     data class MissingPatchWarningState(
-        val patchNames: List<String>
-    )
-var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
-    private set
+        val patchNames: List<String>,
+        internal val optionsForContinue: Options?,
+        internal val usedDefaults: Boolean,
+    ) {
+        val canProceed: Boolean get() = optionsForContinue != null
+    }
+    var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
+        private set
 
     private suspend fun gatherScopedBundles(): Map<Int, PatchBundleInfo.Scoped> {
         patchBundleRepository.awaitReady()
+        val selected = input.selectedApp
+        val version = downloadedVersion ?: selected.version
+        val code = downloadedVersionCode ?: selected.versionCode
+        val actualInput = inputFile?.takeIf { selected is SelectedApp.Download || selected is SelectedApp.Search }
+            ?.let { SelectedApp.Local(packageName, version.orEmpty(), it, temporary = false, versionCode = code) }
+            ?: selected
         return patchBundleRepository.scopedBundleInfoFlow(
-            packageName,
-            input.selectedApp.version,
-            input.selectedApp.versionCode, input.selectedApp
+            packageName, version, code, actualInput,
+            resolvedFormFactor = downloadedFormFactor,
         ).first().associateBy { it.uid }
     }
 
@@ -2150,6 +2236,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         scopedBundles: Map<Int, PatchBundleInfo.Scoped>
     ) {
         val activeSelection = appliedSelection.filterValues { patches -> patches.isNotEmpty() }
+        scopedStepLabels = activeSelection.morpheStepLabels(scopedBundles)
         selectedPatchBundleLabels = activeSelection.keys.mapNotNull { uid ->
             scopedBundles[uid]?.let { bundle ->
                 bundle.version
@@ -2282,7 +2369,8 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 requiresSplitPreparation,
                 skipApkSigning,
                 input.injectSignatureMetadata,
-                preserveSplitApks = isReseamSelection()
+                preserveSplitApks = isReseamSelection(),
+                patchLabels = patchStepLabels
             ).toMutableStateList()
         }
     val stepSubSteps = mutableStateMapOf<StepId, SnapshotStateList<StepDetail>>()
@@ -2292,7 +2380,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             steps = steps,
             stepSubSteps = stepSubSteps,
             isMorpheSelection = ::isMorpheSelection,
-            morpheBytecodeMode = { patcherSessionInfo.morpheBytecodeMode ?: selectionMorpheBytecodeMode },
             dispatch = { action -> viewModelScope.launch { action() } },
             onFailure = ::handleVisualFailure,
             onRetry = { resetFailureLogState(); runtimeReportedMemoryLimitMb = null },
@@ -2373,40 +2460,143 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             }
         }
         val existingId = patcherWorkerId?.uuid
-        if (existingId != null) {
+        if (existingId != null || workerCompleted || stoppedWorkerState != null) {
             viewModelScope.launch {
                 refreshPatcherInformationMetadata(gatherScopedBundles())
             }
+        }
+        if (existingId != null) {
             replayWorkerProgressSnapshots = true
             startPatchingTaskMonitor()
             observeWorker(existingId)
+        } else if (stoppedWorkerState != null) {
+            // Saved steps already hold the failure. Do not turn recreation into an implicit Retry.
+            forceKeepLocalInput = stoppedWorkerState == WorkInfo.State.FAILED
+            _patcherSucceeded.value = if (forceKeepLocalInput) false else null
+        } else if (workerCompleted) {
+            restoreCompletedWorker()
         } else {
             launchPrePatchPreparation(::runPreflightCheck)
         }
+    }
+
+    private fun restoreCompletedWorker() {
+        // Publishing success redraws the warning report, but is not a new auto-install event.
+        autoInstallTriggered = true
+        informationAppVersion = patchedSourceVersionName ?: version
+        informationAppVersionCode = patchedSourceVersionCode ?: versionCode
+        if (input.injectSignatureMetadata) {
+            // If the process died during injection, the output's replacement is unconfirmed.
+            // Never repeat the injection or expose the pre-injection APK for installation.
+            mutableSignatureWorkflowProgress.value = SignatureMetadataWorkflowProgress(
+                completed = signatureWorkflowCompleted,
+                error = if (signatureWorkflowCompleted) null else signatureWorkflowFailure
+                    ?: app.getString(R.string.tools_signature_metadata_injector_cancelled)
+            )
+        }
+        if (!checkCompletedOutput()) return
+        // The saved steps retain individual patch failures; restore the terminal progress too.
+        progressState.reconcileProgressStateAfterSuccess()
+        _patcherSucceeded.value = !input.injectSignatureMetadata || signatureWorkflowCompleted
+        if (_patcherSucceeded.value == true) refreshExportMetadata()
+    }
+
+    private fun checkCompletedOutput(): Boolean {
+        if (outputFile.isFile && outputFile.length() > 0L) return true
+        val index = steps.indexOfFirst { it.id == StepId.WriteAPK }
+        if (index >= 0) {
+            steps[index] = steps[index].withState(
+                state = State.FAILED,
+                message = app.getString(R.string.patcher_signature_workflow_output_missing),
+                progress = null
+            )
+        }
+        supportsRootMount = false
+        supportsRootMountModeOverride = false
+        _patcherSucceeded.value = false
+        return false
+    }
+
+    private suspend fun eligiblePreflightBundles(
+        bundles: Map<Int, PatchBundleInfo.Scoped>,
+    ): Map<Int, PatchBundleInfo.Scoped> {
+        val allowUniversal = prefs.disableUniversalPatchCheck.get()
+        val checkDownloadedVersion = downloadedFormFactor != null && !prefs.disablePatchVersionCompatCheck.get()
+        return bundles.mapValues { (_, bundle) ->
+            bundle.forPreflight(allowUniversal, input.downloadScope, checkDownloadedVersion)
+        }
+    }
+
+    private fun setPreflightSelection(
+        selection: PatchSelection, bundles: Map<Int, PatchBundleInfo.Scoped>, usedDefaults: Boolean,
+    ) {
+        appliedSelection = selection
+        deferredRenameSelection = selection.shouldDeferRenameSelection(input.deferredRenameSelection, usedDefaults, bundles)
     }
 
     private suspend fun runPreflightCheck(chooseSplitApks: Boolean) {
         requiresSplitPreparation = withContext(Dispatchers.IO) {
             initialSplitRequirement(input.selectedApp)
         }
-        val scopedBundles = gatherScopedBundles()
-        val currentSelection = appliedSelection
-        val sanitizedSelection = filterSelectionToAvailablePatches(currentSelection, scopedBundles)
-        val missing = mutableListOf<String>()
-        currentSelection.forEach { (uid, patches) ->
-            val kept = sanitizedSelection[uid] ?: emptySet()
-            patches.filterNot { it in kept }.forEach { missing += it }
+        // The download screen has no APK manifest. Resolve it once, before building worker
+        // steps/configurations, when a selected source distinguishes builds of this package.
+        val downloading = input.selectedApp is SelectedApp.Download || input.selectedApp is SelectedApp.Search
+        val needsBuildDetection = if (downloading) {
+            patchBundleRepository.awaitReady()
+            patchBundleRepository.enabledBundlesInfoFlow.first().any { (uid, bundle) ->
+                input.selectedPatches[uid].orEmpty().isNotEmpty() && bundle.splitsBuildsOf(packageName)
+            }
+        } else false
+        if (needsBuildDetection && preparedInput == null) {
+            isPreparingSplitSelection = true
+            val actual = resolveInputBeforePatching()
+            preparedInput = actual
+            preparedInputIncludesDownload = true
+            inputFile = actual.file
+            updateSplitStepRequirement(actual.file, actual.needsSplit, actual.merged)
         }
-        if (missing.isNotEmpty()) {
-            // Keep missing patches for "Continue anyway", while still enforcing installer rules.
-            appliedSelection = applyCurrentPatchRules(currentSelection, scopedBundles)
-            refreshPatcherInformationMetadata(scopedBundles)
+        // A retry may have downloaded a different build of the same package.
+        downloadedFormFactor = null
+        val downloadedInfo = preparedInput?.packageInfo?.takeIf { downloading }
+        downloadedVersion = downloadedInfo?.versionName
+        downloadedVersionCode = downloadedInfo?.let(pm::getVersionCode)
+        val scopedBundles = gatherScopedBundles()
+        if (downloading) downloadedFormFactor = scopedBundles.values.firstNotNullOfOrNull { it.formFactor }
+        val eligible = eligiblePreflightBundles(scopedBundles)
+        // Resolve each retry from the picker request, not the last APK's selection or write intent.
+        val resolved = if (downloading) {
+            input.downloadScope?.resolveForRun(input.selectedPatches, scopedBundles) {
+                val installer = installerTypeFor(usingMountInstall)
+                val availability = prefs.patchAvailabilityEnabled.get()
+                eligible.values.toPatchSelection(prefs.disablePatchVersionCompatCheck.get()) { _, patch ->
+                    patch.defaultSelected(installer, availability)
+                }
+            }
+        } else null
+        val usedDefaults = resolved?.usedDefaults == true
+        val currentSelection = if (downloading) {
+            val active = resolved?.selection ?: input.selectedPatches
+            active.mapValues { (uid, keys) -> scopedBundles[uid]?.narrowDownloadedVariants(keys) ?: keys }
+        } else appliedSelection
+        val preflight = currentSelection.resolveForPreflight(eligible)
+        val selection = applyCurrentPatchRules(
+            if (preflight.missing.isEmpty()) preflight.available else preflight.requested,
+            eligible
+        )
+        setPreflightSelection(selection, eligible, usedDefaults)
+        // Availability may add required patches that also own deferred options.
+        val requestedOptions = if (downloading) input.options else appliedOptions
+        val workerOptions = deferredRunOptions.resolveWorkerOptions(requestedOptions, appliedSelection, eligible)
+        refreshPatcherInformationMetadata(scopedBundles)
+        if (preflight.missing.isNotEmpty()) {
+            // Remove rechecks fresh metadata, not the previous download's filtered worker options.
+            appliedOptions = requestedOptions
             missingPatchWarning = MissingPatchWarningState(
-                patchNames = missing.distinct().sorted()
+                preflight.missing.sorted(), workerOptions.takeIf { preflight.canProceed }, usedDefaults
             )
         } else {
-            appliedSelection = applyCurrentPatchRules(sanitizedSelection, scopedBundles)
-            refreshPatcherInformationMetadata(scopedBundles)
+            check(appliedSelection.values.any { it.isNotEmpty() }) { app.getString(R.string.no_patches_selected) }
+            appliedOptions = workerOptions
             prepareSplitSelectionOrStartWorker(chooseSplitApks)
         }
     }
@@ -2449,6 +2639,10 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     }
 
     private suspend fun startWorkerNow() {
+        workerCompleted = false
+        stoppedWorkerState = null
+        completedPatchHadFailures = false
+        signatureWorkflowFailure = null
         signatureWorkflowJob?.cancel()
         signatureWorkflowJob = null
         signatureWorkflowRunning = false
@@ -2469,7 +2663,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         patcherMemoryUsageSampleTimeMs = Long.MIN_VALUE
         patcherMemoryUsageSamples.clear()
         val runSelection = currentSelectionSnapshot()
-        val runOptions = currentOptionsSnapshot()
+        val runOptions = appliedOptions.copyRows()
         persistRunConfiguration(runSelection, runOptions)
         val selectedBundleType = patchBundleRepository.selectionBundleType(runSelection)
         val runSteps = generateSteps(
@@ -2479,7 +2673,8 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             requiresSplitPreparation,
             skipApkSigning,
             input.injectSignatureMetadata,
-            preserveSplitApks = selectedBundleType == PatchBundleType.RESEAM
+            preserveSplitApks = selectedBundleType == PatchBundleType.RESEAM,
+            patchLabels = patchStepLabels
         )
         steps.clear()
         steps.addAll(runSteps)
@@ -2495,11 +2690,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         } else {
             patcherEngineDisplayName(selectedBundleType, usesRevancedPatcher22)
         }
-        val configuredMorpheBytecodeMode = if (selectedBundleType == PatchBundleType.MORPHE) {
-            prefs.morpheBytecodeMode.get().runtimeValue
-        } else {
-            null
-        }
         val batteryOptimization = batteryOptimizationState()
         val environment = environmentState()
         updatePatcherSessionInfo(
@@ -2513,7 +2703,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 skipUnusedSplits = prefs.skipUnneededSplitApks.get(),
                 bundleType = selectedBundleType?.name,
                 patcherEngine = selectedPatcherEngine,
-                morpheBytecodeMode = configuredMorpheBytecodeMode,
                 memoryOverride = "disabled",
                 batteryOptimization = batteryOptimization,
                 environment = environment
@@ -2588,30 +2777,16 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     private fun hasTemporaryLocalInput() =
         input.selectedApp is SelectedApp.Local && input.selectedApp.temporary
 
-    private fun originalTemporaryLocalInputFile(): File? =
-        (input.selectedApp as? SelectedApp.Local)?.takeIf { it.temporary }?.file
-
-    private fun redundantTemporaryLocalInputSourceFile(): File? {
-        val original = originalTemporaryLocalInputFile() ?: return null
-        val preserved = inputFile
-        return original.takeUnless { preserved?.absolutePath == original.absolutePath }
-    }
-
-    private fun clearTemporaryLocalInputState() {
-        inputFile = null
-    }
-
-    private fun deleteTemporaryLocalInput(file: File?) {
-        file?.takeIf { it.exists() }?.delete()
-    }
-
-    private fun cleanupTemporaryLocalInput() {
+    private fun cleanupTemporaryLocalInput(returnedInput: File?) {
         if (!hasTemporaryLocalInput()) return
-        val preservedFileToDelete = inputFile
-        val originalFileToDelete = redundantTemporaryLocalInputSourceFile()
-        clearTemporaryLocalInputState()
-        deleteTemporaryLocalInput(preservedFileToDelete)
-        deleteTemporaryLocalInput(originalFileToDelete)
+        val original = (input.selectedApp as SelectedApp.Local).file
+        val ownedCopy = privateWorkerCopy
+        privateWorkerCopy = null
+        inputFile = null
+        if (ownedCopy != null && ownedCopy != returnedInput) ownedCopy.delete()
+        if (approvedLocalInput != null) {
+            ApprovedLocalInputs.release(approvedLocalInput)
+        } else if (returnedInput == null) original.delete()
     }
 
     private suspend fun awaitWorkToFinish(workId: UUID) = suspendCancellableCoroutine<Unit> { continuation ->
@@ -2670,10 +2845,9 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
 
             val rememberSignatureWorkflow = input.rememberSignatureWorkflow &&
                 (signatureWorkflowCompleted || hasOriginalSignatureMetadata())
-            val selectionPayload = patchBundleRepository.snapshotSelection(
-                sanitizedSelectionFinal,
-                sanitizedOptionsFinal
-            )?.copy(
+            val selectionPayload = (outputFile.readPatchedSelection()
+                ?: patchBundleRepository.snapshotSelection(sanitizedSelectionFinal, sanitizedOptionsFinal)
+                    ?.forOutputWithoutRevisionRecord(outputFile))?.copy(
                 signatureWorkflow = PatchProfilePayload.SignatureWorkflow(
                     enabled = signatureWorkflowCompleted,
                     remembered = rememberSignatureWorkflow,
@@ -2687,12 +2861,19 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 patchSelection = sanitizedSelectionFinal,
                 useMount = usingMountInstall
             )
+            val existingFinalPackageEntry = installedAppRepository.get(finalPackageName)
+            val retainedEntry = if (installType == InstallType.SAVED) {
+                installedAppRepository.retainedCopyAfterUninstall(existingFinalPackageEntry)
+            } else {
+                null
+            }
             val savedEntriesForPackage = installedAppRepository.getByInstallType(InstallType.SAVED)
                 .filter { savedApp ->
                     isSavedAppEntryForPackage(savedApp.currentPackageName, finalPackageName)
-                }
+                } + listOfNotNull(retainedEntry)
             val sourceSavedEntry = installedApp?.takeIf { sourceEntry ->
-                sourceEntry.installType == InstallType.SAVED &&
+                (sourceEntry.installType == InstallType.SAVED ||
+                    sourceEntry.currentPackageName == retainedEntry?.currentPackageName) &&
                     (
                         isSavedAppEntryForPackage(
                             sourceEntry.currentPackageName,
@@ -2702,25 +2883,39 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                             sourceEntry.originalPackageName == finalPackageName
                     )
             }
-            val replacementSourceSavedEntry = sourceSavedEntry
-                ?.takeUnless { disableSavedAppOverwrite }
             val savedEntryIdentities = mutableMapOf<String, String>()
             savedEntriesForPackage.forEach { savedApp ->
                 savedEntryIdentities[savedApp.currentPackageName] = savedEntryIdentity(savedApp)
             }
             val matchingSavedEntries = savedEntriesForPackage.filter { savedApp ->
-                savedEntryIdentities[savedApp.currentPackageName] == newVariantIdentity
+                savedEntryIdentities[savedApp.currentPackageName] == newVariantIdentity &&
+                    installedAppRepository.savedApkMatchesPackage(savedApp, finalPackageName)
             }
-            val matchingSavedEntry = if (disableSavedAppOverwrite) {
-                null
-            } else {
-                replacementSourceSavedEntry ?: matchingSavedEntries.firstOrNull()
+            val sameRunSavedEntry = sourceSavedEntry?.takeIf {
+                savedPatchedApp && it.currentPackageName == currentSourceEntryKey
+            }
+            val matchingSavedEntry = when {
+                sameRunSavedEntry != null -> sameRunSavedEntry
+                disableSavedAppOverwrite -> null
+                else -> {
+                    val configuration = buildSavedAppVariantIdentity(
+                        finalVersion, selectionPayload, sanitizedSelectionFinal, usingMountInstall,
+                        includeVersions = false
+                    )
+                    sourceSavedEntry?.takeIf { currentSourceEntryKey != null }
+                        ?: matchingSavedEntries.maxByOrNull { it.createdAt }
+                        ?: savedEntriesForPackage
+                            .sortedByDescending { it.createdAt }
+                            .firstOrNull {
+                                savedEntryIdentity(it, includeVersions = false) == configuration &&
+                                    installedAppRepository.savedApkMatchesPackage(it, finalPackageName)
+                            }
+                }
             }
             val persistedInstallType = installType
             val shouldArchiveExistingVisibleEntry = persistedInstallType != InstallType.SAVED
-            val existingFinalPackageEntry = installedAppRepository.get(finalPackageName)
             val existingInstalledEntry = existingFinalPackageEntry?.takeIf {
-                it.installType != InstallType.SAVED
+                it.installType != InstallType.SAVED && retainedEntry == null
             }
             val existingSavedEntryAtBaseKey = existingFinalPackageEntry?.takeIf {
                 it.installType == InstallType.SAVED
@@ -2728,20 +2923,28 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             val effectiveShouldSaveForLater = shouldSaveForLater
             val existingInstalledIdentity = existingInstalledEntry?.let { savedEntryIdentity(it) }
             val existingSavedEntryIdentity = existingSavedEntryAtBaseKey?.let { savedEntryIdentity(it) }
+            val savedInCurrentRunAtBaseKey = savedPatchedApp && currentSourceEntryKey == finalPackageName
             val savedVariantAlreadyInstalled =
                 persistedInstallType == InstallType.SAVED &&
-                    !disableSavedAppOverwrite &&
+                    sameRunSavedEntry == null &&
+                    (!disableSavedAppOverwrite || savedInCurrentRunAtBaseKey) &&
                     existingInstalledEntry != null &&
                     existingInstalledIdentity == newVariantIdentity
+            val archiveExistingSavedEntry = if (disableSavedAppOverwrite) {
+                !savedInCurrentRunAtBaseKey
+            } else {
+                existingSavedEntryIdentity != null && existingSavedEntryIdentity != newVariantIdentity &&
+                    (!effectiveShouldSaveForLater || matchingSavedEntry?.currentPackageName != finalPackageName) &&
+                    existingSavedEntryIdentity !in savedEntryIdentities
+                        .filterKeys { it != finalPackageName }.values
+            }
             val pendingHistoricalEntry: PendingHistoricalSavedEntry? = when {
                 disableSavedAppOverwrite &&
                     effectiveShouldSaveForLater &&
-                    persistedInstallType != InstallType.SAVED &&
                     shouldArchiveExistingVisibleEntry &&
+                    !savedInCurrentRunAtBaseKey &&
                     existingInstalledEntry != null &&
-                    existingInstalledIdentity != null &&
-                    existingInstalledIdentity != newVariantIdentity &&
-                    existingInstalledIdentity !in savedEntryIdentities.values ->
+                    existingInstalledIdentity != null ->
                     installedAppRepository.prepareHistoricalSavedEntry(
                         sourceApp = existingInstalledEntry,
                         targetPackageName = buildSavedAppEntryKey(
@@ -2749,16 +2952,8 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                             existingInstalledIdentity
                         )
                     )
-                disableSavedAppOverwrite &&
-                    effectiveShouldSaveForLater &&
-                    persistedInstallType != InstallType.SAVED &&
-                    shouldArchiveExistingVisibleEntry &&
-                    existingSavedEntryAtBaseKey != null &&
-                    existingSavedEntryIdentity != null &&
-                    existingSavedEntryIdentity != newVariantIdentity &&
-                    existingSavedEntryIdentity !in savedEntryIdentities
-                        .filterKeys { it != existingSavedEntryAtBaseKey.currentPackageName }
-                        .values ->
+                shouldArchiveExistingVisibleEntry && archiveExistingSavedEntry &&
+                    existingSavedEntryAtBaseKey != null && existingSavedEntryIdentity != null ->
                     installedAppRepository.prepareHistoricalSavedEntry(
                         sourceApp = existingSavedEntryAtBaseKey,
                         targetPackageName = buildSavedAppEntryKey(
@@ -2779,7 +2974,9 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                     val canUseBaseKey = savedEntriesForPackage.isEmpty() &&
                         (existingFinalPackageEntry == null || existingFinalPackageEntry.installType == InstallType.SAVED)
                     if (canUseBaseKey) finalPackageName
-                    else buildSavedAppEntryKey(finalPackageName, newVariantIdentity)
+                    else installedAppRepository.availableSavedEntryKey(
+                        buildSavedAppEntryKey(finalPackageName, newVariantIdentity)
+                    )
                 }
             } else {
                 finalPackageName
@@ -2892,7 +3089,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 ?.let(::File)
                 ?.isFile == true
             val preservedSavedEntry = if (!persistedEntryHasRetainedRepatchInput) {
-                sequenceOf(sourceSavedEntry)
+                sequenceOf(matchingSavedEntry, sourceSavedEntry)
                     .plus(matchingSavedEntries.asSequence())
                     .filterNotNull()
                     .distinctBy(InstalledApp::currentPackageName)
@@ -2918,8 +3115,8 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             runPostCommitPersistenceStep(
                 "Failed to clean up saved app references after persistence"
             ) {
-                if (persistedInstallType != InstallType.SAVED) {
-                    sourceSavedEntry?.takeIf {
+                if (persistedInstallType != InstallType.SAVED && savedCopyWritten) {
+                    matchingSavedEntry?.takeIf {
                         it.currentPackageName != persistedPackageName &&
                             it.currentPackageName != preservedSavedEntryKey
                     }?.let { sourceEntry ->
@@ -2928,7 +3125,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                             savedEntryCleanupTarget
                         )
                     }
-                    replacementSourceSavedEntry
+                    matchingSavedEntry
                         ?.takeUnless { it.currentPackageName == preservedSavedEntryKey }
                         ?.let { sourceEntry ->
                             if (sourceEntry.currentPackageName != persistedPackageName) {
@@ -2950,12 +3147,14 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                                 }?.delete()
                             }
                         }
-                    collapseMatchingSavedEntriesForInstalledVariant(
-                        packageName = finalPackageName,
-                        installedPackageName = persistedPackageName,
-                        variantIdentity = newVariantIdentity,
-                        preservedEntryKey = preservedSavedEntryKey
-                    )
+                    if (!disableSavedAppOverwrite) {
+                        collapseMatchingSavedEntriesForInstalledVariant(
+                            packageName = finalPackageName,
+                            installedPackageName = persistedPackageName,
+                            variantIdentity = newVariantIdentity,
+                            preservedEntryKey = preservedSavedEntryKey
+                        )
+                    }
                 }
                 if (
                     effectiveShouldSaveForLater &&
@@ -2971,7 +3170,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                             savedEntryCleanupTarget
                         )
                     }
-                    replacementSourceSavedEntry
+                    matchingSavedEntry
                         ?.takeUnless { it.currentPackageName == preservedSavedEntryKey }
                         ?.let { sourceEntry ->
                             if (
@@ -3006,15 +3205,19 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             ) {
                 val scoped = gatherScopedBundles()
                 val preserve = scoped.mapValues { it.value.otherBuildPatches }
-                if (input.deferredRenameSelection) {
+                val write = sanitizedOptionsFinal.forPostRunSave(
+                    sanitizedSelectionFinal, scoped, if (deferredRenameSelection) input.options else emptyMap()
+                )
+                if (deferredRenameSelection) {
                     val seen = scoped.mapValues { (_, bundle) -> bundle.patches.mapTo(mutableSetOf()) { it.name } }
-                    patchSelectionRepository.updateSelectionWithSeenPatches(finalPackageName, sanitizedSelectionFinal, seen, preserve)
+                    val editedBuilds = scoped.mapNotNull { (uid, bundle) -> bundle.formFactor?.let { uid to it } }.toMap()
+                    patchSelectionRepository.updateSelectionWithSeenPatches(
+                        finalPackageName, sanitizedSelectionFinal, seen, preserve, editedBuilds
+                    )
                 }
-                if (finalPackageName != packageName) {
-                    patchOptionsRepository.saveOptions(finalPackageName, sanitizedOptionsFinal, preserve)
-                }
-                if (finalPackageName == packageName || !input.deferredRenameSelection) {
-                    patchOptionsRepository.saveOptions(packageName, sanitizedOptionsOriginal, preserve)
+                patchOptionsRepository.saveOptions(finalPackageName, write.rows, write.preserve)
+                if (finalPackageName != packageName && !deferredRenameSelection) {
+                    patchOptionsRepository.saveOptions(packageName, sanitizedOptionsOriginal, write.preserve)
                 }
                 appliedSelection = sanitizedSelectionOriginal
                 appliedOptions = sanitizedOptionsOriginal
@@ -3108,6 +3311,17 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     @OptIn(DelicateCoroutinesApi::class)
     override fun onCleared() {
         super.onCleared()
+        // A background worker may outlive the navigation graph without an explicit Back.
+        if (!leavingScreen && approvedLocalInput != null) {
+            CoroutineScope(Dispatchers.Main.immediate).launch {
+                prePatchPreparationJob?.join()
+                workerLaunchJob?.join()
+                signatureWorkflowJob?.join()
+                installPreparationJob?.join()
+                patcherWorkerId?.uuid?.let { awaitWorkToFinish(it) }
+                PatcherWorkspaceGate.withWorkspace { cleanupTemporaryLocalInput(returnedInput = null) }
+            }
+        }
         app.unregisterReceiver(packageChangeReceiver)
         dismissSignatureMismatchPrompt()
         val rootInstallerStillOpen =
@@ -3150,6 +3364,8 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     fun onBack(cleanupLocalInput: Boolean) {
         if (leavingScreen) return
         leavingScreen = true
+        // Back and Review hand this file to setup before asynchronous cleanup finishes.
+        val returnedInput = if (cleanupLocalInput) null else (currentSelectedApp as? SelectedApp.Local)?.file
         val preparation = prePatchPreparationJob
         val startup = workerLaunchJob
         val injection = signatureWorkflowJob
@@ -3167,16 +3383,19 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             installerPreparation?.join()
             val workId = patcherWorkerId?.uuid
             if (workId != null) {
-                workManager.cancelWorkById(workId)
+                if (!workerRepository.cancelUniqueWork(PatcherWorker.UNIQUE_WORK_NAME, expectedId = workId)) {
+                    // A restored screen can know a persisted ID without an in-memory registration.
+                    workManager.cancelWorkById(workId)
+                }
                 awaitWorkToFinish(workId)
+                clearPatchingNotification()
+                stopPatchingTaskMonitor()
             }
-            clearPatchingNotification()
-            stopPatchingTaskMonitor()
             // WorkInfo can be CANCELLED before the worker's finally block finishes.
             // Wait for the actual workspace owner before removing any of its inputs.
             PatcherWorkspaceGate.withWorkspace {
                 cleanupPreparedInput()
-                if (cleanupLocalInput) cleanupTemporaryLocalInput()
+                cleanupTemporaryLocalInput(returnedInput)
                 val repatchSourcePath = patchedRepatchSourcePath
                 patchedRepatchSourcePath = null
                 // Each screen owns its directory; cleanup cannot delete a retry's output.
@@ -3240,7 +3459,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             ensureExportMetadata()
             val exportSucceeded = runCatching {
                 withContext(Dispatchers.IO) {
-                    app.contentResolver.openOutputStream(targetUri)
+                    app.contentResolver.openOutputStream(targetUri, "wt")
                         ?.use { stream -> Files.copy(outputFile.toPath(), stream) }
                         ?: throw IOException("Could not open output stream for export")
                 }
@@ -3255,10 +3474,22 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         }
     }
 
+    // A path export survives rotation with its ViewModel, but cannot survive process death.
+    private enum class PathExport { APK, LOG }
+    private var pathExport by mutableStateOf<PathExport?>(null)
+    val exportInProgress get() = pathExport == PathExport.APK
+    val logExportInProgress get() = pathExport == PathExport.LOG
+
+    private fun launchPathExport(type: PathExport, write: suspend () -> Unit) = viewModelScope.launch {
+        if (pathExport != null) return@launch
+        pathExport = type
+        try { write() } finally { pathExport = null }
+    }
+
     fun exportToPath(
         target: Path,
         onResult: (Boolean) -> Unit = {}
-    ) = viewModelScope.launch {
+    ) = launchPathExport(PathExport.APK) {
         ensureExportMetadata()
         val exportSucceeded = runCatching {
             withContext(Dispatchers.IO) {
@@ -3270,7 +3501,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         if (!exportSucceeded) {
             app.toast(app.getString(R.string.saved_app_export_failed))
             onResult(false)
-            return@launch
+            return@launchPathExport
         }
 
         finalizeExport()
@@ -3301,7 +3532,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
 
         data class LogFallbackSnapshot(
             val bundleType: PatchBundleType?,
-            val morpheBytecodeMode: String?,
             val patcherEngine: String?,
             val stripNativeLibs: Boolean,
             val skipUnusedSplits: Boolean,
@@ -3323,15 +3553,9 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 } else {
                     patcherEngineDisplayName(bundleType, usesRevancedPatcher22)
                 }
-                val morpheBytecodeMode = if (bundleType == PatchBundleType.MORPHE) {
-                    prefs.morpheBytecodeMode.get().runtimeValue
-                } else {
-                    null
-                }
                 val environment = environmentState()
                 LogFallbackSnapshot(
                     bundleType = bundleType,
-                    morpheBytecodeMode = morpheBytecodeMode,
                     patcherEngine = patcherEngine,
                     stripNativeLibs = prefs.stripUnusedNativeLibs.get(),
                     skipUnusedSplits = prefs.skipUnneededSplitApks.get(),
@@ -3343,13 +3567,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         val bundleType = patcherSessionInfo.bundleType
             ?: fallbackSnapshot.bundleType?.name
             ?: "UNKNOWN"
-        val morpheBytecodeMode = if (bundleType == PatchBundleType.MORPHE.name) {
-            patcherSessionInfo.morpheBytecodeMode
-                ?: findLogValue("Morphe bytecode mode:")
-                ?: fallbackSnapshot.morpheBytecodeMode
-        } else {
-            null
-        }
         val patcherEngine = patcherSessionInfo.patcherEngine
             ?: findLogValue("Patcher engine:")
             ?: fallbackSnapshot.patcherEngine
@@ -3487,9 +3704,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             appendLine("Environment: $environment")
             appendLine("Effective memory limit: ${effectiveLimit}MB")
             appendLine("Bundle type: $bundleType")
-            morpheBytecodeMode?.let {
-                appendLine("Morphe bytecode mode: $it")
-            }
             patcherEngine?.let { appendLine("Patcher engine: $it") }
             revancedPatcherVersion?.let {
                 appendLine("ReVanced Patcher version: $it")
@@ -3542,7 +3756,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         context: Context,
         target: Path,
         onResult: (Boolean) -> Unit = {}
-    ) = viewModelScope.launch {
+    ) = launchPathExport(PathExport.LOG) {
         val exportSucceeded = runCatching {
             withContext(Dispatchers.IO) {
                 target.parent?.let { Files.createDirectories(it) }
@@ -3560,7 +3774,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         if (!exportSucceeded) {
             app.toast(app.getString(R.string.patcher_log_export_failed))
             onResult(false)
-            return@launch
+            return@launchPathExport
         }
 
         app.toast(app.getString(R.string.patcher_log_export_success))
@@ -3744,12 +3958,14 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
 
     private suspend fun performInstall(
         installType: InstallType,
-        downgradeFallbackConfirmed: Boolean = false,
+        downgradeConsent: RootDowngradeTarget? = null,
         installAsPlayStore: Boolean = false
     ) {
         val operationJob = currentCoroutineContext()[Job]
         activeInstallJob = operationJob
         try {
+            rootDowngradeTarget = null
+            rootDowngradePlayStoreSourcePending = false
             rootMountRecoveryMessage = null
             if (installType == InstallType.MOUNT) {
                 rootMountDiagnosticsContext = null
@@ -3871,7 +4087,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
 
                 InstallType.MOUNT -> performRootMount(
                     currentPackageInfo,
-                    downgradeFallbackConfirmed,
+                    downgradeConsent,
                     installAsPlayStore
                 )
                 InstallType.PLAY_STORE,
@@ -3904,7 +4120,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
 
     private suspend fun performRootMount(
         packageInfo: PackageInfo,
-        downgradeFallbackConfirmed: Boolean,
+        downgradeConsent: RootDowngradeTarget?,
         installAsPlayStore: Boolean
     ) {
         check(packageInfo.packageName == packageName) {
@@ -4005,7 +4221,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                     expectedVersionCode = pm.getVersionCode(packageInfo),
                     expectedStockVersionCode = targetVersionCode,
                     label = with(pm) { packageInfo.label() },
-                    downgradeFallbackConfirmed = downgradeFallbackConfirmed
+                    downgradeConsent = downgradeConsent
                 )
             }
         } catch (failure: Throwable) {
@@ -4023,7 +4239,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         }
         when (result) {
             is RootMountResult.Success -> {
-                rootDowngradeConfirmationPending = false
+                rootDowngradeTarget = null
                 rootDowngradePlayStoreSourcePending = false
                 val sourceAttributionError = if (installAsPlayStore) {
                     reinstallMountedStockAsPlayStore(
@@ -4069,7 +4285,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             }
 
             is RootMountResult.RequiresDowngradeConfirmation -> {
-                rootDowngradeConfirmationPending = true
+                rootDowngradeTarget = result.target
                 rootDowngradePlayStoreSourcePending = installAsPlayStore
                 installStatus = null
                 updateInstallingState(false)
@@ -4108,21 +4324,23 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         }
     }
 
-    fun confirmRootDowngrade() {
+    fun confirmRootDowngrade(prompt: RootDowngradeTarget) {
+        if (rootDowngradeTarget !== prompt) return
         val installAsPlayStore = rootDowngradePlayStoreSourcePending
-        rootDowngradeConfirmationPending = false
+        rootDowngradeTarget = null
         rootDowngradePlayStoreSourcePending = false
         viewModelScope.launch {
             performInstall(
                 InstallType.MOUNT,
-                downgradeFallbackConfirmed = true,
+                downgradeConsent = prompt,
                 installAsPlayStore = installAsPlayStore
             )
         }
     }
 
-    fun dismissRootDowngradeConfirmation() {
-        rootDowngradeConfirmationPending = false
+    fun dismissRootDowngradeConfirmation(prompt: RootDowngradeTarget) {
+        if (rootDowngradeTarget !== prompt) return
+        rootDowngradeTarget = null
         rootDowngradePlayStoreSourcePending = false
         installStatus = null
         activeInstallType = null
@@ -4613,6 +4831,10 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     }
 
     fun cancelInstall() {
+        rootDowngradeTarget?.let { prompt ->
+            dismissRootDowngradeConfirmation(prompt)
+            return
+        }
         if (!isInstalling) return
         installPreparationJob?.let {
             it.cancel(CancellationException("Installation cancelled"))
@@ -4775,10 +4997,9 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         } catch (error: Exception) {
             Log.e(TAG, "Signature metadata workflow failed", error)
             appendSignatureWorkflowLog("Signature metadata injection failed: ${error.simpleMessage()}")
-            mutableSignatureWorkflowProgress.update {
-                it.copy(error = error.simpleMessage()
-                    ?: app.getString(R.string.tools_signature_metadata_injector_failed))
-            }
+            val message = error.simpleMessage() ?: app.getString(R.string.tools_signature_metadata_injector_failed)
+            signatureWorkflowFailure = message.take(FAILURE_LOG_SUMMARY_CHAR_LIMIT)
+            mutableSignatureWorkflowProgress.update { it.copy(error = message) }
             return false
         } finally {
             signatureMetadataSource.delete()
@@ -5410,7 +5631,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     ): PatcherWorker.Args {
         val selectedForRun = when (val selected = input.selectedApp) {
             is SelectedApp.Local -> {
-                val reuseFile = inputFile ?: selected.file
+                val reuseFile = inputFile?.takeIf { it.isFile } ?: selected.file
                 val temporary = if (forceKeepLocalInput) false else selected.temporary
                 selected.copy(file = reuseFile, temporary = temporary)
             }
@@ -5430,25 +5651,40 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             skipApkSigning,
             logger,
             preparedInput = resolvedPreparedInput,
+            onPatchWarnings = { warnings ->
+                // The worker finishes before the UI reads this file. Keep reports out of both
+                // WorkManager Data and the Android saved-state Bundle, which have size limits.
+                runCatching { patchWarningFile.writeText(json.encodeToString(warnings)) }
+                    .onFailure {
+                        patchWarningFile.delete()
+                        Log.w(TAG, "Could not save patch warning details", it)
+                    }
+            },
             splitSelection = resolvedSplitSelection,
             signatureMetadataOutput = signatureMetadataSource.path.takeIf {
                 input.injectSignatureMetadata
             },
             setInputFile = { file, needsSplit, merged ->
-                val storedFile = if (shouldPreserveInput) {
-                    val existing = inputFile
-                    if (existing?.exists() == true) {
-                        existing
-                    } else withContext(Dispatchers.IO) {
-                        val destination = File(fs.tempDir, "input-${System.currentTimeMillis()}.apk")
-                        file.copyTo(destination, overwrite = true)
-                        destination
-                    }
-                } else file
+                var unpublished: File? = null
+                try {
+                    // Reuse only the approved bytes, never a different resolved or merged path.
+                    val storedFile = if (shouldPreserveInput && file != approvedLocalInput) {
+                        inputFile?.takeIf { it.exists() } ?: withContext(Dispatchers.IO) {
+                            val destination = File.createTempFile("input-", ".apk", fs.tempDir)
+                            unpublished = destination
+                            file.copyTo(destination, overwrite = true)
+                        }
+                    } else file
 
-                withContext(Dispatchers.Main) {
-                    inputFile = storedFile
-                    updateSplitStepRequirement(storedFile, needsSplit, merged)
+                    withContext(Dispatchers.Main) {
+                        inputFile = storedFile
+                        unpublished?.let { privateWorkerCopy = it }
+                        unpublished = null
+                        updateSplitStepRequirement(storedFile, needsSplit, merged)
+                    }
+                } finally {
+                    // Cancellation can discard the IO result before Main receives it.
+                    unpublished?.delete()
                 }
             },
             handleStartActivityRequest = ::handleDownloaderActivityRequest,
@@ -5659,13 +5895,16 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 // A null initial query is not evidence that submitted work stopped.
                 else -> progressActive || _isPatchingActive.value == true || patcherWorkerId?.uuid == id
             }
+            if (workInfo?.state?.isFinished == true) {
+                // WorkManager can stop a request before the worker claims its prepared input.
+                workerRepository.clearActiveUniqueWork(PatcherWorker.UNIQUE_WORK_NAME, id)
+                // Pruning must not clear a terminal result or re-run its side effects.
+                _patcherSucceeded.removeSource(source)
+                currentWorkSource = null
+            }
             when (workInfo?.state) {
                 WorkInfo.State.SUCCEEDED -> {
-                    if (signatureWorkflowRunning ||
-                        (signatureWorkflowCompleted && _patcherSucceeded.value == true)
-                    ) return@addSource
                     replayWorkerProgressSnapshots = false
-                    workerRepository.clearActiveProgressSnapshot(id)
                     stopPatchingTaskMonitor()
                     clearPendingActivityInteractions()
                     clearPatchingNotification()
@@ -5685,6 +5924,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                     patchedRepatchSourcePath = workInfo.outputData
                         .getString(PatcherWorker.REPATCH_SOURCE_PATH_KEY)
                         ?.takeIf(String::isNotBlank)
+                    workerCompleted = true
                     patcherWorkerId = null
                     if (requiresSplitPreparation) {
                         updateSplitStepRequirement(
@@ -5698,8 +5938,9 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                         ?.toSet()
                         .orEmpty()
                     completedPatchHadFailures = failedPatchIndexes.isNotEmpty()
-                    reconcileFailedPatchIndexes(failedPatchIndexes)
+                    progressState.reconcileFailedPatchIndexes(failedPatchIndexes)
                     resetFailureLogState()
+                    if (!checkCompletedOutput()) return@addSource
                     progressState.reconcileProgressStateAfterSuccess()
                     refreshExportMetadata()
                     // Code adapted from Morphe, see third-party/NOTICE for more information
@@ -5725,7 +5966,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
 
                 WorkInfo.State.FAILED -> {
                     replayWorkerProgressSnapshots = false
-                    workerRepository.clearActiveProgressSnapshot(id)
+                    stoppedWorkerState = WorkInfo.State.FAILED
                     patcherWorkerId = null
                     stopPatchingTaskMonitor()
                     clearPendingActivityInteractions()
@@ -5739,7 +5980,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 WorkInfo.State.BLOCKED -> _patcherSucceeded.value = null
                 WorkInfo.State.CANCELLED -> {
                     replayWorkerProgressSnapshots = false
-                    workerRepository.clearActiveProgressSnapshot(id)
+                    stoppedWorkerState = WorkInfo.State.CANCELLED
                     patcherWorkerId = null
                     stopPatchingTaskMonitor()
                     clearPendingActivityInteractions()
@@ -5844,39 +6085,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             steps.add(loadPatchesIndex, buildSplitStep(app, preserveSplitApks = isReseamSelection()))
         }
 
-        val stepIndex = event.stepId?.let { stepId ->
-            steps.indexOfFirst { it.id == stepId }
-        } ?: -1
-        if (stepIndex == -1) return
-
-        for (index in 0 until stepIndex) {
-            val step = steps[index]
-            if (step.state == State.WAITING) {
-                steps[index] = step.withState(state = State.COMPLETED, progress = null)
-            }
-        }
-        reconcileFailedPatchIndexes(failedPatchIndexes)
-    }
-
-    private fun reconcileFailedPatchIndexes(failedPatchIndexes: Set<Int>) {
-        steps.forEachIndexed { index, step ->
-            val patchStep = step.id as? StepId.ExecutePatch ?: return@forEachIndexed
-            when {
-                patchStep.index in failedPatchIndexes && step.state != State.FAILED -> {
-                    steps[index] = step.withState(
-                        state = State.FAILED,
-                        progress = null
-                    )
-                }
-                patchStep.index !in failedPatchIndexes && step.state == State.FAILED -> {
-                    steps[index] = step.withState(
-                        state = State.COMPLETED,
-                        message = null,
-                        progress = null
-                    )
-                }
-            }
-        }
+        progressState.seedProgressFromSnapshot(event, failedPatchIndexes)
     }
 
     private fun handleWorkerFailure(workInfo: WorkInfo) {
@@ -5901,7 +6110,8 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             requiresSplitPreparation,
             skipApkSigning,
             input.injectSignatureMetadata,
-            preserveSplitApks = isReseamSelection()
+            preserveSplitApks = isReseamSelection(),
+            patchLabels = patchStepLabels
         ).toMutableStateList()
         steps.clear()
         progressState.resetDexCompileState()
@@ -5966,17 +6176,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         steps.removeAt(index)
     }
 
-    private fun filterSelectionToAvailablePatches(
-        selection: PatchSelection,
-        bundles: Map<Int, PatchBundleInfo>
-    ): PatchSelection = buildMap {
-        selection.forEach { (uid, patches) ->
-            val valid = bundles[uid]?.patches?.mapTo(hashSetOf()) { it.name }.orEmpty()
-            val kept = patches.filterTo(mutableSetOf()) { it in valid }
-            if (kept.isNotEmpty()) put(uid, kept)
-        }
-    }
-
     private fun sanitizeSelection(
         selection: PatchSelection,
         bundles: Map<Int, PatchBundleInfo>
@@ -5989,8 +6188,10 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 return@forEach
             }
 
-            val valid = bundle.patches.map { it.name }.toSet()
-            val kept = patches.filter { it in valid }.toSet()
+            val kept = when (bundle) {
+                is PatchBundleInfo.Scoped -> bundle.resolveStoredSelection(patches)
+                is PatchBundleInfo.Global -> patches.intersect(bundle.patches.mapTo(mutableSetOf()) { it.name })
+            }
             if (kept.isNotEmpty()) {
                 put(uid, kept)
             } else if (patches.isNotEmpty()) {
@@ -6031,6 +6232,11 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     ): Options = buildMap {
         options.forEach { (uid, patchOptions) ->
             val bundle = bundles[uid] ?: return@forEach
+            if (bundle is PatchBundleInfo.Scoped && bundle.bundleType == PatchBundleType.MORPHE) {
+                val resolved = bundle.resolveStoredOptions(patchOptions)
+                if (resolved.isNotEmpty()) put(uid, resolved)
+                return@forEach
+            }
             val patches = when (bundle) {
                 is PatchBundleInfo.Scoped -> bundle.forSelection().patches
                 is PatchBundleInfo.Global -> bundle.patches
@@ -6049,13 +6255,14 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
         }
     }
 
-    private suspend fun savedEntryIdentity(installedApp: InstalledApp): String {
+    private suspend fun savedEntryIdentity(installedApp: InstalledApp, includeVersions: Boolean = true): String {
         val patchSelection = installedAppRepository.getAppliedPatches(installedApp.currentPackageName)
         return buildSavedAppVariantIdentity(
             appVersion = installedApp.version,
             selectionPayload = installedApp.selectionPayload,
             patchSelection = patchSelection,
-            useMount = installedApp.useMount
+            useMount = installedApp.useMount,
+            includeVersions = includeVersions
         )
     }
 
@@ -6073,7 +6280,9 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                     isSavedAppEntryForPackage(savedEntry.currentPackageName, packageName)
             }
             .forEach { savedEntry ->
-                if (savedEntryIdentity(savedEntry) != variantIdentity) return@forEach
+                if (savedEntryIdentity(savedEntry) != variantIdentity ||
+                    !installedAppRepository.savedApkMatchesPackage(savedEntry, packageName)
+                ) return@forEach
                 installedAppRepository.migrateAutoPatchTarget(
                     savedEntry.currentPackageName,
                     cleanupTargetPackageName
@@ -6106,7 +6315,6 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
     internal companion object {
         const val TAG = "ReVanced Patcher"
         const val SKIPPED_SUBSTEP_PREFIX = "[skipped]"
-        private const val WRITE_APK_DEX_GROUP_TITLE = "Compiling DEX files"
         private const val DOWNLOADER_DIALOG_SETTLE_MS = 32L
         private const val DOWNLOADER_ACTIVITY_RESULT_GRACE_MS = 750L
         private const val SYSTEM_INSTALL_TIMEOUT_MS = 60_000L
@@ -6139,7 +6347,8 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
             splitStepActive: Boolean,
             skipApkSigning: Boolean,
             injectSignatureMetadata: Boolean = false,
-            preserveSplitApks: Boolean = false
+            preserveSplitApks: Boolean = false,
+            patchLabels: Map<Pair<Int, String>, String> = emptyMap()
         ): List<Step> = buildList {
             if (selectedApp is SelectedApp.Download || selectedApp is SelectedApp.Search) {
                 add(
@@ -6180,15 +6389,7 @@ var missingPatchWarning by mutableStateOf<MissingPatchWarningState?>(null)
                 )
             )
 
-            selectedPatches.values.asSequence().flatten().sorted().forEachIndexed { index, name ->
-                add(
-                    Step(
-                        StepId.ExecutePatch(index),
-                        if (preserveSplitApks) app.universal.patch.manager.patcher.patch.ReseamBundleFormat.patchDisplayName(name) else name,
-                        StepCategory.PATCHING
-                    )
-                )
-            }
+            addAll(selectedPatches.patchExecutionSteps(patchLabels, preserveSplitApks))
 
             add(
                 Step(

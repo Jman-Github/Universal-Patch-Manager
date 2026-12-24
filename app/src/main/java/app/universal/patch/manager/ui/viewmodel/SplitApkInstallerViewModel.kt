@@ -18,6 +18,11 @@ import androidx.lifecycle.viewModelScope
 import app.universal.patch.manager.domain.storage.CacheCleanupGuard
 import app.universal.patch.manager.domain.installer.InstallerManager
 import app.universal.patch.manager.domain.installer.RootInstaller
+import app.universal.patch.manager.domain.installer.SessionInstaller
+import app.universal.patch.manager.domain.installer.INSTALL_STATUS_TIMEOUT_MS
+import app.universal.patch.manager.domain.installer.completeFromSessionFinished
+import app.universal.patch.manager.domain.installer.copyInstallPayloadTo
+import app.universal.patch.manager.domain.installer.launchInstallConfirmation
 import app.universal.patch.manager.domain.installer.ShizukuInstaller
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
 import app.universal.patch.manager.util.InstalledPackageSnapshot
@@ -28,13 +33,14 @@ import app.universal.patch.manager.R
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.util.Date
 import java.util.Locale
-import java.util.zip.ZipFile
+import java.util.UUID
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -48,12 +54,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 class SplitApkInstallerViewModel(
     private val app: Application,
     private val rootInstaller: RootInstaller,
     private val shizukuInstaller: ShizukuInstaller,
+    private val sessionInstaller: SessionInstaller,
     private val pm: PM
 ) : ViewModel() {
     private val stateFlow = MutableStateFlow(SplitApkInstallerState())
@@ -62,6 +69,7 @@ class SplitApkInstallerViewModel(
     private val cancelCleanupActions = mutableListOf<() -> Unit>()
     private var availabilityRefreshJob: Job? = null
     private var installJob: Job? = null
+    private var cancelCleanupJob: Job? = null
 
     init {
         refreshAvailability()
@@ -102,7 +110,7 @@ class SplitApkInstallerViewModel(
     }
 
     fun installFromPath(path: String, mode: SplitInstallMode) {
-        startInstall(mode, inputDisplayName = File(path).name, deleteInputAfterUse = false) {
+        startInstall(mode, inputDisplayName = File(path).name) {
             File(path)
         }
     }
@@ -112,18 +120,22 @@ class SplitApkInstallerViewModel(
         inputDisplayName: String?,
         mode: SplitInstallMode
     ) {
-        startInstall(mode, inputDisplayName = inputDisplayName, deleteInputAfterUse = true) {
-            copyUriToTempFile(uri, inputDisplayName)
+        startInstall(mode, inputDisplayName, moveStagedCopy = true) { workspace ->
+            withContext(Dispatchers.IO) {
+                stageSplitInstallInput(workspace, inputDisplayName, coroutineContext::ensureActive) {
+                    app.contentResolver.openInputStream(uri)
+                }
+            }
         }
     }
 
     private fun startInstall(
         mode: SplitInstallMode,
         inputDisplayName: String?,
-        deleteInputAfterUse: Boolean,
-        resolveInput: suspend () -> File
+        moveStagedCopy: Boolean = false,
+        resolveInput: suspend (File) -> File
     ) {
-        if (installJob?.isActive == true || stateFlow.value.inProgress) return
+        if (installJob?.isCompleted == false || stateFlow.value.inProgress) return
 
         clearCancelCleanupActions()
         val job = viewModelScope.launch {
@@ -145,24 +157,16 @@ class SplitApkInstallerViewModel(
             }
             appendLog(preparingMessage)
 
-            val workspace = File(app.cacheDir, "split-installer-${System.currentTimeMillis()}").apply { mkdirs() }
+            val workspace = File(app.cacheDir, "split-installer-${UUID.randomUUID()}")
             appendLog("Workspace: ${workspace.absolutePath}")
-            registerCancelCleanupAction { runCatching { workspace.deleteRecursively() } }
-            var inputFile: File? = null
             var completedSuccessfully = false
 
             try {
-                inputFile = resolveInput()
+                if (!workspace.mkdir()) throw IOException("Could not create split install workspace")
+                val inputFile = resolveInput(workspace)
                 appendLog("Resolved input file: ${inputFile.absolutePath} (${inputFile.length()} bytes)")
-                if (deleteInputAfterUse) {
-                    registerCancelCleanupAction { runCatching { inputFile?.delete() } }
-                }
-                val apkFiles = withContext(Dispatchers.IO) {
-                    prepareSplitApkFiles(inputFile, workspace)
-                }
+                val apkFiles = prepareSplitApkFiles(inputFile, workspace, moveStagedCopy)
                 val expectedPackageName = resolveExpectedPackageName(apkFiles)
-                val openablePackageName = expectedPackageName
-                    ?: inferPackageNameFromInputName(inputDisplayName)
                 appendLog(
                     if (expectedPackageName.isNullOrBlank()) {
                         "Could not resolve package name from split APK entries"
@@ -170,9 +174,6 @@ class SplitApkInstallerViewModel(
                         "Resolved package name: $expectedPackageName"
                     }
                 )
-                if (expectedPackageName == null && openablePackageName != null) {
-                    appendLog("Using inferred package name from input: $openablePackageName")
-                }
 
                 when (mode) {
                     SplitInstallMode.NORMAL -> {
@@ -189,10 +190,14 @@ class SplitApkInstallerViewModel(
                     }
                 }
 
+                // A document name is only a hint. Do not offer to open an unrelated installed app.
+                val openablePackageName = expectedPackageName ?: withContext(Dispatchers.IO) {
+                    verifiedSplitPackageFromName(inputDisplayName) { candidate ->
+                        pm.installedPackageSnapshot(candidate)?.matches(apkFiles) == true
+                    }
+                }
                 stateFlow.update {
                     it.copy(
-                        inProgress = false,
-                        activeMode = null,
                         installedPackageName = openablePackageName,
                         statusMessage = null,
                         errorMessage = null,
@@ -206,8 +211,6 @@ class SplitApkInstallerViewModel(
                 val cancelledMessage = app.getString(R.string.split_installer_cancelled)
                 stateFlow.update {
                     it.copy(
-                        inProgress = false,
-                        activeMode = null,
                         installedPackageName = null,
                         statusMessage = null,
                         successMessage = null,
@@ -220,8 +223,6 @@ class SplitApkInstallerViewModel(
                     ?: app.getString(R.string.split_installer_failed)
                 stateFlow.update {
                     it.copy(
-                        inProgress = false,
-                        activeMode = null,
                         installedPackageName = null,
                         statusMessage = null,
                         successMessage = null,
@@ -232,20 +233,20 @@ class SplitApkInstallerViewModel(
                 appendLog(error.stackTraceToString())
                 app.toast(app.getString(R.string.split_installer_error_toast))
             } finally {
-                if (!completedSuccessfully) {
-                    withContext(NonCancellable + Dispatchers.IO) {
+                finishSplitInstall(cleanup = {
+                    if (!completedSuccessfully) {
+                        cancelCleanupJob?.join()
                         runCancelCleanupActions()
+                    } else {
+                        clearCancelCleanupActions()
                     }
-                } else {
-                    clearCancelCleanupActions()
-                }
-                if (deleteInputAfterUse) {
-                    inputFile?.let { runCatching { it.delete() } }
-                }
-                runCatching { workspace.deleteRecursively() }
-                refreshAvailability()
-                runCatching { cacheUseToken.close() }
-                stateFlow.update { it.copy(logComplete = true) }
+                    runCatching { workspace.deleteRecursively() }
+                }, release = {
+                    cancelCleanupJob = null
+                    runCatching { cacheUseToken.close() }
+                    stateFlow.update { it.copy(inProgress = false, activeMode = null, logComplete = true) }
+                    refreshAvailability()
+                })
             }
         }
         installJob = job
@@ -258,18 +259,11 @@ class SplitApkInstallerViewModel(
 
     fun cancelInstall() {
         val activeJob = installJob ?: return
-        if (!activeJob.isActive) return
+        val current = stateFlow.value
+        if (!activeJob.isActive || cancelCleanupJob != null || current.errorMessage != null || current.successMessage != null) return
         appendLog("Cancellation requested by user")
-        stateFlow.update {
-            it.copy(
-                inProgress = false,
-                activeMode = null,
-                statusMessage = null
-            )
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            runCancelCleanupActions()
-        }
+        // A retry must not inherit a cleanup task that can abandon its session or delete its input.
+        cancelCleanupJob = viewModelScope.launch(Dispatchers.IO) { runCancelCleanupActions() }
         activeJob.cancel(CancellationException("Split install cancelled by user"))
     }
 
@@ -303,6 +297,7 @@ class SplitApkInstallerViewModel(
             }.onSuccess {
                 return
             }.onFailure { error ->
+                if (error is CancellationException) throw error
                 shizukuFailure = error
                 appendLog(
                     "Shizuku install failed; attempting root fallback: " +
@@ -354,155 +349,85 @@ class SplitApkInstallerViewModel(
 
         val sessionId = packageInstaller.createSession(params)
         registerCancelCleanupAction { runCatching { packageInstaller.abandonSession(sessionId) } }
-        val session = packageInstaller.openSession(sessionId)
+        val resultDeferred = CompletableDeferred<InstallOutcome>()
+        var lastLoggedProgressBucket = -1
+        val confirmation = sessionInstaller.watchConfirmation(sessionId, expectedPackage) { progress ->
+            val percent = (progress.coerceIn(0f, 1f) * 100).toInt()
+            if (!resultDeferred.isCompleted && percent / 10 > lastLoggedProgressBucket) {
+                lastLoggedProgressBucket = percent / 10
+                appendLog("Package Installer session progress: $percent%")
+            }
+        }
         appendLog("Created Package Installer session $sessionId")
         var completed = false
-        var callbackRegistered = false
-        var callback: PackageInstaller.SessionCallback? = null
-
         try {
-            for ((index, file) in apkFiles.withIndex()) {
-                coroutineContext.ensureActive()
-                file.inputStream().use { input ->
-                    session.openWrite("$index.apk", 0, file.length()).use { output ->
-                        input.copyTo(output)
-                        session.fsync(output)
-                    }
-                }
-            }
-
-            val resultDeferred = CompletableDeferred<InstallOutcome>()
-            var pendingUserConfirmation = false
-            var installProcessingLogged = false
-            var lastLoggedProgressBucket = -1
-            val completionCallback = object : PackageInstaller.SessionCallback() {
-                override fun onCreated(sessionId: Int) = Unit
-                override fun onBadgingChanged(sessionId: Int) = Unit
-                override fun onActiveChanged(changedSessionId: Int, active: Boolean) {
-                    if (changedSessionId != sessionId) return
-                    if (active && pendingUserConfirmation && !installProcessingLogged) {
-                        installProcessingLogged = true
-                        val status = app.getString(R.string.split_installer_installing_normal)
-                        stateFlow.update { it.copy(statusMessage = status) }
-                        appendLog("User confirmation accepted; Package Installer is now processing installation")
-                    }
-                }
-                override fun onProgressChanged(changedSessionId: Int, progress: Float) {
-                    if (changedSessionId != sessionId) return
-                    val clampedProgress = progress.coerceIn(0f, 1f)
-                    val progressBucket = (clampedProgress * 100).toInt() / 10
-                    if (progressBucket <= lastLoggedProgressBucket) return
-                    lastLoggedProgressBucket = progressBucket
-                    appendLog("Package Installer session progress: ${(clampedProgress * 100).toInt()}%")
-                    if (pendingUserConfirmation && clampedProgress > 0f && !installProcessingLogged) {
-                        installProcessingLogged = true
-                        val status = app.getString(R.string.split_installer_installing_normal)
-                        stateFlow.update { it.copy(statusMessage = status) }
-                        appendLog("Installation has started after confirmation")
+            packageInstaller.openSession(sessionId).use { session ->
+                for ((index, file) in apkFiles.withIndex()) {
+                    coroutineContext.ensureActive()
+                    file.inputStream().use { input ->
+                        session.openWrite("$index.apk", 0, file.length()).use { output ->
+                            input.copyInstallPayloadTo(output)
+                            session.fsync(output)
+                        }
                     }
                 }
 
-                override fun onFinished(finishedSessionId: Int, success: Boolean) {
-                    if (finishedSessionId != sessionId || resultDeferred.isCompleted) return
-                    appendLog("Package Installer session $finishedSessionId finished (success=$success)")
-                    resultDeferred.complete(
-                        InstallOutcome(
-                            status = if (success) {
-                                PackageInstaller.STATUS_SUCCESS
+                confirmation.start { success ->
+                    appendLog("Package Installer session $sessionId finished without a status broadcast (success=$success)")
+                    resultDeferred.completeFromSessionFinished(success, InstallOutcome(PackageInstaller.STATUS_SUCCESS, null),
+                        InstallOutcome(PackageInstaller.STATUS_FAILURE, null), this)
+                }
+                // IntentSenderCompat runs on a Binder thread. Serialize status, prompt clicks and
+                // session callbacks on main so a late pending intent cannot revive a finished attempt.
+                val main = Handler(Looper.getMainLooper())
+                val intentSender = IntentSenderCompat.create { resultIntent ->
+                    main.post {
+                        if (resultDeferred.isCompleted) return@post
+                        val status = resultIntent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                            val prompt = resultIntent.readConfirmationIntent()
+                            if (prompt == null) {
+                                confirmation.close()
+                                resultDeferred.complete(InstallOutcome(PackageInstaller.STATUS_FAILURE,
+                                    app.getString(R.string.split_installer_failed)))
                             } else {
-                                PackageInstaller.STATUS_FAILURE
-                            },
-                            message = if (success) null else app.getString(R.string.split_installer_failed)
-                        )
-                    )
-                }
-            }
-            callback = completionCallback
-            packageInstaller.registerSessionCallback(
-                completionCallback,
-                Handler(Looper.getMainLooper())
-            )
-            callbackRegistered = true
-            val intentSender = IntentSenderCompat.create { resultIntent ->
-                val status = resultIntent.getIntExtra(
-                    PackageInstaller.EXTRA_STATUS,
-                    PackageInstaller.STATUS_FAILURE
-                )
-                if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-                    val confirmationIntent = resultIntent.readConfirmationIntent()
-                    if (confirmationIntent != null) {
-                        pendingUserConfirmation = true
-                        appendLog("Waiting for user confirmation in Package Installer")
-                        confirmationIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        viewModelScope.launch(Dispatchers.Main.immediate) {
-                            runCatching { app.startActivity(confirmationIntent) }
-                                .onFailure { launchError ->
-                                    appendLog(
-                                        "Failed to launch Package Installer confirmation UI: " +
-                                            (launchError.message ?: launchError::class.java.simpleName)
-                                    )
-                                    if (!resultDeferred.isCompleted) {
-                                        resultDeferred.complete(
-                                            InstallOutcome(
-                                                status = PackageInstaller.STATUS_FAILURE,
-                                                message = launchError.message
-                                                    ?: app.getString(R.string.split_installer_failed)
-                                            )
-                                        )
+                                confirmation.show(
+                                    open = { prompt.launchInstallConfirmation(app) },
+                                    onCancel = { resultDeferred.cancel(CancellationException("Split install cancelled by user")) },
+                                    onError = { error -> resultDeferred.complete(InstallOutcome(PackageInstaller.STATUS_FAILURE,
+                                        error.message ?: app.getString(R.string.split_installer_failed))) },
+                                    onShown = {
+                                        val message = app.getString(R.string.split_installer_pending_user_action)
+                                        stateFlow.update { it.copy(statusMessage = message) }
+                                        appendLog(message)
                                     }
-                                }
+                                )
+                            }
+                        } else {
+                            confirmation.close()
+                            val message = resultIntent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+                            appendLog("Package Installer result status=$status" + (message?.let { ", message=$it" } ?: ""))
+                            resultDeferred.complete(InstallOutcome(status, message))
                         }
-                        val waitingMessage = app.getString(R.string.split_installer_pending_user_action)
-                        stateFlow.update {
-                            it.copy(statusMessage = waitingMessage)
-                        }
-                        appendLog(waitingMessage)
-                    } else if (!resultDeferred.isCompleted) {
-                        appendLog("Package Installer returned pending user action without confirmation intent")
-                        resultDeferred.complete(
-                            InstallOutcome(
-                                status = PackageInstaller.STATUS_FAILURE,
-                                message = app.getString(R.string.split_installer_failed)
-                            )
-                        )
                     }
-                    return@create
                 }
 
-                if (!resultDeferred.isCompleted) {
-                    val statusMessage = resultIntent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
-                    appendLog(
-                        buildString {
-                            append("Package Installer result status=$status")
-                            if (!statusMessage.isNullOrBlank()) {
-                                append(", message=")
-                                append(statusMessage)
-                            }
-                        }
-                    )
-                    resultDeferred.complete(
-                        InstallOutcome(
-                            status = status,
-                            message = statusMessage
-                        )
-                    )
-                }
+                appendLog("Committing Package Installer session $sessionId")
+                coroutineContext.ensureActive()
+                session.commit(intentSender)
             }
 
-            appendLog("Committing Package Installer session $sessionId")
-            session.commit(intentSender)
-
-            val outcome = withTimeout(INSTALL_TIMEOUT_MS) {
-                resultDeferred.await()
+            val outcome = withTimeoutOrNull(INSTALL_STATUS_TIMEOUT_MS) { resultDeferred.await() } ?: run {
+                resultDeferred.cancel()
+                confirmation.close()
+                InstallOutcome(PackageInstaller.STATUS_FAILURE_TIMEOUT, app.getString(R.string.installer_hint_timeout))
             }
 
             val installedDespiteFailure =
                 outcome.status != PackageInstaller.STATUS_SUCCESS &&
                     expectedPackage != null &&
                     confirmInstallCompleted(apkFiles, expectedPackage, beforeInstall)
-            if (outcome.status != PackageInstaller.STATUS_SUCCESS && !installedDespiteFailure) {
-                throw IOException(outcome.message ?: app.getString(R.string.split_installer_failed))
-            }
+            outcome.requireInstalled(installedDespiteFailure) { app.getString(R.string.split_installer_failed) }
             if (installedDespiteFailure) {
                 // Code adapted from Morphe, see third-party/NOTICE for more information
                 // https://github.com/MorpheApp/morphe-manager/pull/598
@@ -513,12 +438,8 @@ class SplitApkInstallerViewModel(
             }
             completed = true
         } finally {
-            if (callbackRegistered) {
-                callback?.let { registeredCallback ->
-                    runCatching { packageInstaller.unregisterSessionCallback(registeredCallback) }
-                }
-            }
-            runCatching { session.close() }
+            resultDeferred.cancel()
+            confirmation.close()
             if (!completed) {
                 runCatching { packageInstaller.abandonSession(sessionId) }
             }
@@ -546,13 +467,11 @@ class SplitApkInstallerViewModel(
 
     private suspend fun prepareSplitApkFiles(
         source: File,
-        workspace: File
+        workspace: File,
+        moveStagedCopy: Boolean
     ): List<File> = withContext(Dispatchers.IO) {
         if (!source.exists()) {
             throw FileNotFoundException(app.getString(R.string.merge_split_apk_input_missing))
-        }
-        if (!SplitApkPreparer.isSplitArchive(source)) {
-            throw IOException(app.getString(R.string.merge_split_apk_input_invalid))
         }
         appendLog("Preparing split archive: ${source.absolutePath}")
 
@@ -561,67 +480,21 @@ class SplitApkInstallerViewModel(
         }
         appendLog(app.getString(R.string.split_installer_extracting))
 
-        val extractedDir = workspace.resolve("apks").apply { mkdirs() }
-        val extractedApks = extractSplitEntries(source, extractedDir)
-        if (extractedApks.isEmpty()) {
-            throw IOException(app.getString(R.string.split_installer_no_apk_entries))
-        }
-        appendLog("Extracted ${extractedApks.size} APK entries from archive")
-
-        extractedApks.sortedWith(
-            compareBy<ExtractedSplitApk> { !it.originalName.equals("base.apk", ignoreCase = true) }
-                .thenBy { it.originalName.lowercase(Locale.ROOT) }
-        ).map { split ->
-            appendLog("Prepared split entry: ${split.originalName} -> ${split.file.name} (${split.file.length()} bytes)")
-            split.file
-        }
-    }
-
-    private fun extractSplitEntries(source: File, outputDir: File): List<ExtractedSplitApk> {
-        val results = mutableListOf<ExtractedSplitApk>()
-        val selectedEntryNames = SplitApkPreparer.splitApkEntryNames(source)
-        ZipFile(source).use { zip ->
-            val entries = zip.entries()
-            var index = 0
-            while (entries.hasMoreElements()) {
-                val entry = entries.nextElement()
-                if (entry.isDirectory || entry.name !in selectedEntryNames) continue
-
-                val rawName = entry.name.substringAfterLast('/').ifBlank { "split-$index.apk" }
-                val fileName = sanitizeFileName(rawName).ifBlank { "split-$index.apk" }
-                val destination = outputDir.resolve("${index.toString().padStart(3, '0')}-$fileName")
-                zip.getInputStream(entry).use { input ->
-                    destination.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                results += ExtractedSplitApk(
-                    originalName = rawName,
-                    file = destination
-                )
-                index += 1
-            }
-        }
-        return results
-    }
-
-    private fun sanitizeFileName(name: String): String =
-        name.replace(Regex("[^A-Za-z0-9._-]"), "_")
-
-    private suspend fun copyUriToTempFile(uri: Uri, displayName: String?): File = withContext(Dispatchers.IO) {
-        val fileName = displayName
-            ?.substringAfterLast('/')
-            ?.substringAfterLast('\\')
-            ?.takeIf { it.isNotBlank() }
-            ?: "split-installer-input.apks"
-        val sanitizedName = sanitizeFileName(fileName)
-        val destination = File(app.cacheDir, "split-installer-input-$sanitizedName")
-        app.contentResolver.openInputStream(uri)?.use { input ->
-            destination.outputStream().use { output ->
-                input.copyTo(output)
-            }
-        } ?: throw FileNotFoundException("Unable to open selected file")
-        destination
+        val invalidSource = app.getString(R.string.merge_split_apk_input_invalid)
+        val input = SplitApkPreparer.prepareLocalInput(
+            source = source,
+            workspace = workspace,
+            checkCancelled = coroutineContext::ensureActive,
+            moveStagedCopy = moveStagedCopy,
+            readPackage = pm::getPatchInputInfo
+        )
+        if (input == null || input.standalonePackage != null) throw IOException(invalidSource)
+        val files = SplitApkPreparer.extractForInstall(
+            input.file, workspace.resolve("apks"),
+            invalidSourceMessage = invalidSource,
+        )
+        appendLog("Extracted ${files.size} APK entries from archive")
+        files.onEach { appendLog("Prepared split entry: ${it.name} (${it.length()} bytes)") }
     }
 
     @Suppress("DEPRECATION")
@@ -636,20 +509,6 @@ class SplitApkInstallerViewModel(
         apkFiles.asSequence()
             .mapNotNull { file -> readPackageArchiveInfo(file.absolutePath)?.packageName }
             .firstOrNull()
-
-    private fun inferPackageNameFromInputName(inputName: String?): String? {
-        val raw = inputName?.trim().orEmpty()
-        if (raw.isBlank()) return null
-        val withoutPath = raw.substringAfterLast('/').substringAfterLast('\\')
-        val candidate = withoutPath
-            .substringBefore('_')
-            .substringBefore(".apkm", missingDelimiterValue = withoutPath)
-            .substringBefore(".xapk", missingDelimiterValue = withoutPath)
-            .substringBefore(".apks", missingDelimiterValue = withoutPath)
-            .substringBefore(".zip", missingDelimiterValue = withoutPath)
-            .trim()
-        return candidate.takeIf { PACKAGE_NAME_PATTERN.matches(it) }
-    }
 
     private fun registerCancelCleanupAction(action: () -> Unit) {
         synchronized(cleanupLock) {
@@ -791,9 +650,59 @@ class SplitApkInstallerViewModel(
     }
 
     companion object {
-        private const val INSTALL_TIMEOUT_MS = 10 * 60 * 1000L
         private const val MIN_MANUAL_REFRESH_SHIMMER_MS = 3_000L
-        private val PACKAGE_NAME_PATTERN = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")
+    }
+}
+
+/** Only picker inputs are copied. Their bytes belong to this attempt, even if the provider fails mid-read. */
+internal fun stageSplitInstallInput(
+    workspace: File, displayName: String?, checkCancelled: () -> Unit, open: () -> InputStream?,
+): File {
+    // The provider label is for display, not a filesystem component. Keep known container
+    // formats; for unlabeled input the .apk probe checks the outer manifest before unwrapping.
+    val extension = displayName?.substringAfterLast('.', "")?.lowercase(Locale.ROOT)
+    val suffix = when (extension) { "apks", "apkm", "xapk", "zip" -> extension; else -> "apk" }
+    val destination = workspace.resolve("input.$suffix")
+    val input = open() ?: throw FileNotFoundException("Unable to open selected file")
+    input.use {
+        destination.outputStream().use { output ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                checkCancelled()
+                val count = it.read(buffer)
+                if (count < 0) break
+                output.write(buffer, 0, count)
+            }
+        }
+    }
+    return destination
+}
+
+private val PACKAGE_NAME_PATTERN = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")
+
+internal fun verifiedSplitPackageFromName(name: String?, matchesInstalled: (String) -> Boolean): String? {
+    val leaf = name?.trim()?.substringAfterLast('/')?.substringAfterLast('\\') ?: return null
+    val stem = if (leaf.substringAfterLast('.').lowercase(Locale.ROOT) in setOf("apk", "apks", "apkm", "xapk", "zip"))
+        leaf.substringBeforeLast('.') else leaf
+    return sequenceOf(stem, stem.substringBeforeLast('_'), stem.substringBefore('_')).distinct()
+        .filter(PACKAGE_NAME_PATTERN::matches)
+        .firstOrNull { candidate ->
+            try {
+                matchesInstalled(candidate)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false // An optional Open action must not turn a completed install into a failure.
+            }
+        }
+}
+
+// Mask cancellation before switching dispatcher so returning to the UI can release the retry gate.
+internal suspend fun finishSplitInstall(cleanup: suspend () -> Unit, release: () -> Unit) = withContext(NonCancellable) {
+    try {
+        withContext(Dispatchers.IO) { cleanup() }
+    } finally {
+        release()
     }
 }
 
@@ -821,12 +730,15 @@ enum class SplitInstallMode {
 internal data class InstallOutcome(
     val status: Int,
     val message: String?
-)
-
-private data class ExtractedSplitApk(
-    val originalName: String,
-    val file: File
-)
+) {
+    fun requireInstalled(verified: Boolean, defaultMessage: () -> String) {
+        if (status == PackageInstaller.STATUS_SUCCESS || verified) return
+        if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
+            throw CancellationException("Split install aborted by Package Installer")
+        }
+        throw IOException(message ?: defaultMessage())
+    }
+}
 
 internal fun Intent.readConfirmationIntent(): Intent? {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

@@ -93,12 +93,13 @@ class SplitApkInspectorTest {
     fun `retained split archive exposes its base apk`() = runBlocking {
         val workspace = createTempDirectory("split-inspector").toFile()
         val archive = workspace.resolve("original.apks")
+        val base = makeApk()
         ZipOutputStream(archive.outputStream()).use { zip ->
             zip.putNextEntry(ZipEntry("base.apk"))
-            zip.write("base-content".toByteArray())
+            zip.write(base)
             zip.closeEntry()
             zip.putNextEntry(ZipEntry("split_config.en.apk"))
-            zip.write("config-content".toByteArray())
+            zip.write(makeApk("config.en"))
             zip.closeEntry()
         }
 
@@ -106,7 +107,7 @@ class SplitApkInspectorTest {
             SplitApkInspector.extractRepresentativeApk(archive, workspace)
         )
         try {
-            assertEquals("base-content", extracted.file.readText())
+            assertContentEquals(base, extracted.file.readBytes())
         } finally {
             extracted.cleanup()
         }

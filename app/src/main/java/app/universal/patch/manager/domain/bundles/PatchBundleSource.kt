@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.util.jar.JarFile
 
 /**
  * A [PatchBundle] source.
@@ -24,7 +25,7 @@ sealed class PatchBundleSource(
     val enabled: Boolean
 ) {
     internal val bundleDirectory: File get() = directory
-    protected val patchesFile = directory.resolve("patches.jar")
+    protected val patchesFile = directory.resolve(ARCHIVE_FILE_NAME)
     internal val patchesJarFile: File get() = patchesFile
 
     val state = runCatching {
@@ -45,7 +46,9 @@ sealed class PatchBundleSource(
     val displayTitle get() = displayName?.takeUnless { it.isBlank() } ?: name
 
     suspend fun ActionContext.deleteLocalFile() = withContext(Dispatchers.IO) {
-        patchesFile.delete()
+        synchronized(publishLock) {
+            patchesFile.delete().also { if (it) installedGitLabReleaseFile.delete() }
+        }
     }
 
     abstract fun copy(
@@ -69,7 +72,11 @@ sealed class PatchBundleSource(
         return File.createTempFile(STAGING_PREFIX, ".tmp", directory)
     }
 
-    private val signingPin get() = directory.resolve(SIGNING_PIN_FILE)
+    protected fun <T> withPublicationLock(block: () -> T): T = synchronized(publishLock, block)
+
+    protected val signingPin get() = directory.resolve(SIGNING_PIN_FILE)
+    protected val installedRepositoryKey get() = directory.resolve("installed-repository.sha256")
+    internal val installedGitLabReleaseFile get() = directory.resolve("installed-gitlab-release")
 
     /**
      * Lets the next bundle published here choose the signer it is pinned to, for a source the
@@ -80,7 +87,25 @@ sealed class PatchBundleSource(
         signingPin.writeText("")
     }
 
-    protected fun publishBundle(candidate: File) {
+    protected fun requireBundleDex(file: File, description: String) {
+        JarFile(file).use { jar ->
+            val entries = jar.entries()
+            var hasDexEntry = false
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (entry.isDirectory || !entry.name.endsWith(".dex", ignoreCase = true)) continue
+                hasDexEntry = true
+                if (entry.size <= 0L) {
+                    throw IOException("$description contains empty dex entries")
+                }
+            }
+            if (!hasDexEntry) {
+                throw IOException("$description is missing dex entries")
+            }
+        }
+    }
+
+    protected fun publishBundle(candidate: File, gitLabRelease: String? = null) {
         java.util.zip.ZipFile(candidate).use { archive ->
             if (!archive.entries().hasMoreElements()) throw IOException("Empty patch bundle archive")
         }
@@ -104,18 +129,31 @@ sealed class PatchBundleSource(
                 throw SecurityException("Patch bundle signer changed for $displayTitle (expected $expectedKey)")
             }
             if (!candidate.setReadOnly()) throw IOException("Could not protect the patch bundle")
+            // A new archive must never inherit a format exception from a previous endpoint edit.
+            java.nio.file.Files.deleteIfExists(installedRepositoryKey.toPath())
+            // Even a same-tag replacement may no longer have a verified release page.
+            java.nio.file.Files.deleteIfExists(installedGitLabReleaseFile.toPath())
             java.nio.file.Files.move(candidate.toPath(), patchesFile.toPath(),
                 java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-            if (signer != null && signer != pinned) {
-                val temporary = File.createTempFile("signer-", ".tmp", directory)
+            if (signer != null && signer != pinned) writeSidecar(pin, signer)
+            if (gitLabRelease != null) {
                 try {
-                    temporary.writeText(signer)
-                    java.nio.file.Files.move(temporary.toPath(), pin.toPath(),
-                        java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                } finally {
-                    temporary.delete()
+                    writeSidecar(installedGitLabReleaseFile, gitLabRelease)
+                } catch (_: IOException) {
+                    // An optional browser link must not turn a published bundle into a failed update.
                 }
             }
+        }
+    }
+
+    private fun writeSidecar(file: File, value: String) {
+        val temporary = File.createTempFile(STAGING_PREFIX, ".tmp", directory)
+        try {
+            temporary.writeText(value)
+            java.nio.file.Files.move(temporary.toPath(), file.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            temporary.delete()
         }
     }
 
@@ -126,6 +164,7 @@ sealed class PatchBundleSource(
     }
 
     companion object Extensions {
+        internal const val ARCHIVE_FILE_NAME = "patches.jar"
         private val publishLock = Any()
         private const val SIGNING_PIN_FILE = "morphe-signing.key"
         private const val STAGING_PREFIX = "bundle-"

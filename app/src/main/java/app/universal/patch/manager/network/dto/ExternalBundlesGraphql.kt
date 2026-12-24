@@ -24,11 +24,20 @@ data class GraphqlError(
 
 @Serializable
 data class BundlesQueryData(
-    val bundle: List<BundleNode> = emptyList(),
+    val bundle: List<BundleNode>,
     @SerialName("refresh_jobs")
     val refreshJobs: List<RefreshJobNode> = emptyList(),
     @SerialName("catalog_generation") val catalogGeneration: String? = null,
 )
+
+@Serializable
+internal data class SourceBundlesQueryData(
+    val source: List<SourceReleases>,
+    @SerialName("catalog_generation") val catalogGeneration: String,
+)
+
+@Serializable
+internal data class SourceReleases(val bundles: List<BundleNode>)
 
 @Serializable
 data class BundleNode(
@@ -139,10 +148,19 @@ data class PatchBundlesQueryData(val patches: List<PatchBundleNode> = emptyList(
 data class PatchBundleNode(val bundle: BundleNode)
 
 @Serializable
-data class AppsQueryData(val packages: List<PackageNode> = emptyList())
+data class AppsQueryData(
+    val packages: List<PackageNode>,
+    @SerialName("catalog_generation") val catalogGeneration: String,
+)
 
 @Serializable
-data class SourcesQueryData(val source: List<SourceNode> = emptyList())
+data class AppMetadataQueryData(val packages: List<PackageNode>)
+
+@Serializable
+data class SourcesQueryData(
+    val source: List<SourceNode>,
+    @SerialName("catalog_generation") val catalogGeneration: String,
+)
 
 @Serializable
 data class PatchesQueryData(val patch: List<PatchNode> = emptyList())

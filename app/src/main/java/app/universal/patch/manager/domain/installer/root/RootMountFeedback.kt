@@ -11,6 +11,7 @@ import android.util.Log
 import android.widget.Toast
 import app.universal.patch.manager.R
 import app.universal.patch.manager.util.AppForeground
+import app.universal.patch.manager.util.createManagerToast
 
 object RootMountFeedback {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -160,7 +161,7 @@ object RootMountFeedback {
             label
         )
         activeToasts.remove(packageName)?.cancel()
-        val toast = Toast.makeText(app, message, Toast.LENGTH_LONG)
+        val toast = app.createManagerToast(message, Toast.LENGTH_LONG)
         activeToasts[packageName] = toast
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             toast.addCallback(object : Toast.Callback() {

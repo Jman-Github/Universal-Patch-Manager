@@ -16,7 +16,6 @@ import app.universal.patch.manager.ui.component.design.IconButton
 import app.universal.patch.manager.ui.component.design.TextButton
 import app.universal.patch.manager.ui.component.CollectionDialog
 import app.universal.patch.manager.ui.component.minimalActionButtons
-import app.universal.patch.manager.util.managerStorageContext
 
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
@@ -45,6 +44,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -52,6 +52,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -68,6 +70,8 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
@@ -100,12 +104,14 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.universal.patch.manager.ui.component.AppIcon
+import app.universal.patch.manager.ui.component.DashboardGrid
 import app.universal.patch.manager.ui.component.InterceptBackHandler
 import app.universal.patch.manager.ui.component.LazyColumnWithScrollbar
 import app.universal.patch.manager.ui.component.DASHBOARD_SCROLLBAR_THUMB_LENGTH
@@ -119,13 +125,16 @@ import app.universal.patch.manager.ui.component.patcher.InstallerPickerDialog
 import app.universal.patch.manager.ui.component.RememberedGetContent
 import app.universal.patch.manager.ui.component.toPickerDirectoryUri
 import app.universal.patch.manager.data.platform.Filesystem
+import app.universal.patch.manager.domain.manager.DashboardListLayout
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.installer.InstallerManager
+import app.universal.patch.manager.domain.installer.copyInstallPayloadTo
 import app.universal.patch.manager.domain.repository.DownloadedAppRepository
 import app.universal.patch.manager.domain.repository.resolvePatchProfileAppVersion
 import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
 import app.universal.patch.manager.ui.viewmodel.BundleSourceType
+import app.universal.patch.manager.ui.viewmodel.ProfileBundleRow
 import app.universal.patch.manager.ui.viewmodel.BundleOptionDisplay
 import app.universal.patch.manager.ui.viewmodel.PatchProfileLaunchData
 import app.universal.patch.manager.ui.viewmodel.PatchProfileListItem
@@ -140,7 +149,11 @@ import app.universal.patch.manager.util.relativeTime
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.isAllowedApkFile
 import app.universal.patch.manager.R
+import app.universal.patch.manager.ui.component.ApkArchitectureDialog
+import app.universal.patch.manager.ui.viewmodel.ApkArchitectureCheck
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
@@ -166,6 +179,10 @@ fun PatchProfilesScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val prefs = koinInject<PreferencesManager>()
+    val tabLayout by prefs.profilesTabLayout.flow.collectAsStateWithLifecycle(
+        initialValue = prefs.profilesTabLayout.default
+    )
+    val inGrid = tabLayout == DashboardListLayout.GRID
     val installerManager = koinInject<InstallerManager>()
     val useCustomFilePicker by prefs.useCustomFilePicker.flow.collectAsStateWithLifecycle(
         initialValue = prefs.useCustomFilePicker.default
@@ -206,12 +223,16 @@ fun PatchProfilesScreen(
     var downloadedApkPickerProfile by remember { mutableStateOf<PatchProfileListItem?>(null) }
     var pendingDocumentApkPickerProfile by remember { mutableStateOf<PatchProfileListItem?>(null) }
     var apkPickerBusy by remember { mutableStateOf(false) }
-    data class ChangeUidTarget(val profileId: Int, val bundleUid: Int, val bundleName: String?)
+    val architectureCheck = remember { ApkArchitectureCheck(context.cacheDir) }
+
+    suspend fun selectProfileApk(profileId: Int, file: File): PatchProfilesViewModel.ApkSelectionResult? =
+        viewModel.updateProfileApk(profileId, file, architectureCheck::confirm)
+
+    data class ChangeUidTarget(val profileId: Int, val row: ProfileBundleRow)
     var changeUidTarget by remember { mutableStateOf<ChangeUidTarget?>(null) }
     data class RemoteBundleTarget(
         val profileId: Int,
-        val bundleUid: Int,
-        val bundleName: String?,
+        val row: ProfileBundleRow,
         val requiredPatchesLowercase: Set<String>
     )
     var remoteBundleTarget by remember { mutableStateOf<RemoteBundleTarget?>(null) }
@@ -219,7 +240,7 @@ fun PatchProfilesScreen(
     var remoteBundleSaving by remember { mutableStateOf(false) }
     data class RemoteBundleOverrideTarget(
         val profileId: Int,
-        val bundleUid: Int,
+        val row: ProfileBundleRow,
         val targetUid: Int,
         val displayName: String
     )
@@ -304,24 +325,35 @@ fun PatchProfilesScreen(
         }
         apkPickerBusy = true
         scope.launch {
-            val tempFile = withContext(Dispatchers.IO) {
-                val displayName = resolveApkUriDisplayName(context, uri)
-                val extension = resolveSupportedApkExtension(
-                    displayName = displayName,
-                    mimeType = context.contentResolver.getType(uri)
-                ) ?: "apk"
-                val file = File.createTempFile("patch-profile-apk", ".${extension}", context.managerStorageContext.cacheDir)
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    file.outputStream().use { output -> input.copyTo(output) }
-                }
-                file
-            }
+            // Own the copy before the IO dispatcher hands it back to the screen.
+            var pending: File? = null
             try {
-                val result = viewModel.updateProfileApk(profile.id, tempFile)
+                val tempFile = try {
+                    withContext(Dispatchers.IO) {
+                        val extension = resolveSupportedApkExtension(
+                            displayName = resolveApkUriDisplayName(context, uri),
+                            mimeType = context.contentResolver.getType(uri)
+                        ) ?: "apk"
+                        val file = File.createTempFile(
+                            "patch-profile-apk", ".$extension", filesystem.tempDir
+                        )
+                        pending = file
+                        requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
+                            file.outputStream().use { output -> input.copyInstallPayloadTo(output) }
+                        }
+                        file
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    handleApkSelectionResult(profile.name, PatchProfilesViewModel.ApkSelectionResult.FAILED)
+                    return@launch
+                }
+                val result = selectProfileApk(profile.id, tempFile) ?: return@launch
                 handleApkSelectionResult(profile.name, result)
             } finally {
-                withContext(Dispatchers.IO) { tempFile.delete() }
                 apkPickerBusy = false
+                withContext(NonCancellable + Dispatchers.IO) { pending?.delete() }
             }
         }
     }
@@ -336,7 +368,7 @@ fun PatchProfilesScreen(
                 apkPickerBusy = true
                 scope.launch {
                     try {
-                        val result = viewModel.updateProfileApk(profile.id, File(path.toString()))
+                        val result = selectProfileApk(profile.id, File(path.toString())) ?: return@launch
                         handleApkSelectionResult(profile.name, result)
                     } finally {
                         apkPickerBusy = false
@@ -398,10 +430,17 @@ fun PatchProfilesScreen(
                                     apkPickerBusy = true
                                     scope.launch {
                                         try {
-                                            val sourceFile = withContext(Dispatchers.IO) {
-                                                downloadedAppRepository.getApkFileForApp(downloadedApp)
+                                            val sourceFile = try {
+                                                withContext(Dispatchers.IO) {
+                                                    downloadedAppRepository.getApkFileForApp(downloadedApp)
+                                                }
+                                            } catch (cancelled: CancellationException) {
+                                                throw cancelled
+                                            } catch (_: Exception) {
+                                                handleApkSelectionResult(profile.name, PatchProfilesViewModel.ApkSelectionResult.FAILED)
+                                                return@launch
                                             }
-                                            val result = viewModel.updateProfileApk(profile.id, sourceFile)
+                                            val result = selectProfileApk(profile.id, sourceFile) ?: return@launch
                                             handleApkSelectionResult(profile.name, result)
                                             if (result == PatchProfilesViewModel.ApkSelectionResult.SUCCESS) {
                                                 downloadedApkPickerProfile = null
@@ -468,10 +507,10 @@ fun PatchProfilesScreen(
 
     changeUidTarget?.let { target ->
         TextInputDialog(
-            initial = target.bundleUid.toString(),
+            initial = target.row.uid.toString(),
             title = stringResource(
                 R.string.patch_profile_bundle_change_uid_title,
-                target.bundleName ?: target.bundleUid.toString()
+                target.row.label
             ),
             onDismissRequest = { changeUidTarget = null },
             onConfirm = { newValue ->
@@ -482,7 +521,7 @@ fun PatchProfilesScreen(
                     return@TextInputDialog
                 }
                 scope.launch {
-                    val result = viewModel.changeLocalBundleUid(target.profileId, target.bundleUid, newUid)
+                    val result = viewModel.changeLocalBundleUid(target.profileId, target.row, newUid)
                     when (result) {
                         PatchProfilesViewModel.ChangeUidResult.SUCCESS -> context.toast(
                             context.getString(R.string.patch_profile_bundle_change_uid_success, newUid)
@@ -531,13 +570,8 @@ fun PatchProfilesScreen(
         return
     }
 
-    LazyColumnWithScrollbar(
-        thumbLength = DASHBOARD_SCROLLBAR_THUMB_LENGTH,
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        items(filteredProfiles, key = { it.id }) { profile ->
+    val profileItem: @Composable (PatchProfileListItem) -> Unit =
+        { profile ->
             val patchCount = profile.bundleDetails.sumOf { it.patchCount }
             val patchCountText = pluralStringResource(R.plurals.patch_count, patchCount, patchCount)
             val bundleCountText = pluralStringResource(
@@ -565,8 +599,37 @@ fun PatchProfilesScreen(
                 stringResource(R.string.patch_profile_created_at, it)
             }
             val expanded = expandedProfiles[profile.id] == true
+            val summary = tabLayout != DashboardListLayout.CARDS && !expanded
             val isSelected = profile.id in viewModel.selectedProfiles
-            val cardShape = MaterialTheme.shapes.large.withClassicCorner(16.dp)
+            val cardShape = if (summary && !inGrid) {
+                MaterialTheme.shapes.medium.withClassicCorner(14.dp)
+            } else {
+                MaterialTheme.shapes.large.withClassicCorner(16.dp)
+            }
+            val profileIcon: @Composable (Dp) -> Unit = { size ->
+                if (apkPath != null) {
+                    PatchProfileApkIcon(apkPath, pm, filesystem, Modifier.size(size))
+                } else {
+                    Box(modifier = Modifier.size(size), contentAlignment = Alignment.Center) {
+                        AppIcon(
+                            packageInfo = null,
+                            packageName = profile.packageName,
+                            contentDescription = null,
+                            modifier = Modifier.size(size - 4.dp)
+                        )
+                    }
+                }
+            }
+            val onAction: (PatchProfileActionKey) -> Unit = { action ->
+                when (action) {
+                    PatchProfileActionKey.RENAME -> {
+                        renameProfileId = profile.id
+                        renameProfileName = profile.name
+                    }
+                    PatchProfileActionKey.VIEW_PATCHES -> expandedProfiles[profile.id] = !expanded
+                    PatchProfileActionKey.SETTINGS -> settingsDialogProfile = profile
+                }
+            }
             val cardColor = if (isSelected) {
                 MaterialTheme.colorScheme.surfaceColorAtElevation(6.dp)
             } else {
@@ -576,7 +639,10 @@ fun PatchProfilesScreen(
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .padding(
+                        horizontal = if (inGrid) 0.dp else 16.dp,
+                        vertical = if (inGrid) 0.dp else if (summary) 3.dp else 8.dp
+                    )
                     .clip(cardShape)
                     .combinedClickable(
                         enabled = loadingProfileId == null,
@@ -628,6 +694,24 @@ fun PatchProfilesScreen(
                 tonalElevation = if (isSelected) 4.dp else 2.dp,
                 color = cardColor
             ) {
+                if (summary) {
+                    ProfileSummary(
+                        inGrid = inGrid,
+                        name = profile.name,
+                        detail = if (hasMissingApk) {
+                            stringResource(R.string.patch_profile_apk_missing)
+                        } else versionLabel,
+                        icon = profileIcon,
+                        loading = loadingProfileId == profile.id,
+                        selected = isSelected,
+                        onSelect = if (selectionActive) {
+                            { viewModel.setSelection(profile.id, it) }
+                        } else null,
+                        actions = if (selectionActive) emptyList() else visibleProfileActionKeys,
+                        onAction = onAction
+                    )
+                    return@Surface
+                }
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -645,25 +729,7 @@ fun PatchProfilesScreen(
                                     onCheckedChange = { viewModel.setSelection(profile.id, it) }
                                 )
                             }
-                            if (apkPath != null) {
-                                PatchProfileApkIcon(
-                                    apkPath = apkPath,
-                                    pm = pm,
-                                    filesystem = filesystem,
-                                    modifier = Modifier.size(44.dp)
-                                )
-                            } else {
-                                // The package's app icon, in the same 44dp slot as the APK icon so
-                                // profile names line up whether or not an APK is saved.
-                                Box(modifier = Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-                                    AppIcon(
-                                        packageInfo = null,
-                                        packageName = profile.packageName,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(40.dp)
-                                    )
-                                }
-                            }
+                            profileIcon(44.dp)
                             Column(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -719,30 +785,13 @@ fun PatchProfilesScreen(
                                         .consumeHorizontalScroll(actionScrollState)
                                 ) {
                                     visibleProfileActionKeys.forEach { actionKey ->
-                                        when (actionKey) {
-                                            PatchProfileActionKey.RENAME -> ProfileActionPill(
-                                                text = stringResource(R.string.patch_profile_rename),
-                                                icon = Icons.Outlined.Edit
-                                            ) {
-                                                renameProfileId = profile.id
-                                                renameProfileName = profile.name
-                                            }
-                                            PatchProfileActionKey.VIEW_PATCHES -> ProfileActionPill(
-                                                text = stringResource(
-                                                    if (expanded) R.string.patch_profile_show_less
-                                                    else R.string.patch_profile_show_more
-                                                ),
-                                                icon = Icons.Outlined.Extension
-                                            ) {
-                                                expandedProfiles[profile.id] = !expanded
-                                            }
-                                            PatchProfileActionKey.SETTINGS -> ProfileActionPill(
-                                                text = stringResource(R.string.settings),
-                                                icon = Icons.Outlined.Settings
-                                            ) {
-                                                settingsDialogProfile = profile
-                                            }
-                                        }
+                                        val label = if (actionKey == PatchProfileActionKey.VIEW_PATCHES && expanded) {
+                                            R.string.patch_profile_show_less
+                                        } else actionKey.labelRes
+                                        ProfileActionPill(
+                                            text = stringResource(label),
+                                            icon = actionKey.actionIcon()
+                                        ) { onAction(actionKey) }
                                     }
                                 }
                             }
@@ -757,7 +806,8 @@ fun PatchProfilesScreen(
                         if (bundleDetails.isNotEmpty()) {
                             val selectedBundleIndex = (selectedBundleTabs[profile.id] ?: 0)
                                 .coerceIn(0, bundleDetails.lastIndex)
-                            val detail = bundleDetails[selectedBundleIndex]
+                            val selectedDetail = bundleDetails[selectedBundleIndex]
+                            val detail = selectedDetail.row
                             val selectedBundleBaseName = detail.displayName
                                 ?: stringResource(R.string.patches_name_fallback)
                             val selectedBundleDisplayName = if (detail.isAvailable) {
@@ -789,10 +839,10 @@ fun PatchProfilesScreen(
                                         divider = {}
                                     ) {
                                         bundleDetails.forEachIndexed { index, bundleDetail ->
-                                            val tabTitle = bundleDetail.displayName
+                                            val tabTitle = bundleDetail.row.displayName
                                                 ?: context.getString(R.string.patches_name_fallback)
                                             val tabTypeLabel = context.getString(
-                                                when (bundleDetail.type) {
+                                                when (bundleDetail.row.type) {
 
                                                     BundleSourceType.Remote -> R.string.bundle_type_remote
                                                     else -> R.string.bundle_type_local
@@ -850,8 +900,7 @@ fun PatchProfilesScreen(
                                             ) {
                                                 remoteBundleTarget = RemoteBundleTarget(
                                                     profileId = profile.id,
-                                                    bundleUid = detail.uid,
-                                                    bundleName = detail.displayName ?: detail.uid.toString(),
+                                                    row = detail,
                                                     requiredPatchesLowercase = detail.patches
                                                         .mapTo(mutableSetOf()) { it.trim().lowercase() }
                                                 )
@@ -877,9 +926,7 @@ fun PatchProfilesScreen(
                                                     ) {
                                                         changeUidTarget = ChangeUidTarget(
                                                             profileId = profile.id,
-                                                            bundleUid = detail.uid,
-                                                            bundleName = detail.displayName
-                                                                ?: detail.uid.toString()
+                                                            row = detail
                                                         )
                                                     }
                                                 }
@@ -921,9 +968,10 @@ fun PatchProfilesScreen(
                                             verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
                                             detail.patches.forEachIndexed { index, patchName ->
-                                                val optionList = detail.options[patchName]
-                                                    ?: detail.options[patchName.trim()]
-                                                    ?: detail.options.entries.firstOrNull {
+                                                val patchLabel = selectedDetail.patchLabels[patchName] ?: patchName
+                                                val optionList = selectedDetail.options[patchName]
+                                                    ?: selectedDetail.options[patchName.trim()]
+                                                    ?: selectedDetail.options.entries.firstOrNull {
                                                         it.key.equals(patchName, ignoreCase = true)
                                                     }?.value
                                                     ?: emptyList()
@@ -934,7 +982,7 @@ fun PatchProfilesScreen(
                                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                                 ) {
                                                     Text(
-                                                        text = patchName,
+                                                        text = patchLabel,
                                                         style = MaterialTheme.typography.bodySmall,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         modifier = Modifier.weight(1f)
@@ -943,7 +991,7 @@ fun PatchProfilesScreen(
                                                         IconButton(
                                                             onClick = {
                                                                 optionDialogData = OptionDialogData(
-                                                                    patchName = patchName,
+                                                                    patchName = patchLabel,
                                                                     entries = optionList
                                                                 )
                                                             },
@@ -979,6 +1027,26 @@ fun PatchProfilesScreen(
                     }
                 }
             }
+        }
+
+    if (inGrid) {
+        DashboardGrid(modifier = modifier) {
+            items(
+                filteredProfiles,
+                key = { it.id },
+                span = { profile ->
+                    GridItemSpan(if (expandedProfiles[profile.id] == true) maxLineSpan else 1)
+                }
+            ) { profile -> profileItem(profile) }
+        }
+    } else {
+        LazyColumnWithScrollbar(
+            thumbLength = DASHBOARD_SCROLLBAR_THUMB_LENGTH,
+            modifier = modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            items(filteredProfiles, key = { it.id }) { profile -> profileItem(profile) }
         }
     }
 
@@ -1035,7 +1103,7 @@ fun PatchProfilesScreen(
                         if (!isCompatible) {
                             remoteBundleIncompatibleTarget = RemoteBundleOverrideTarget(
                                 profileId = target.profileId,
-                                bundleUid = target.bundleUid,
+                                row = target.row,
                                 targetUid = selected.uid,
                                 displayName = selected.displayName
                             )
@@ -1047,7 +1115,7 @@ fun PatchProfilesScreen(
                                 when (
                                     viewModel.replaceRemoteBundle(
                                         target.profileId,
-                                        target.bundleUid,
+                                        target.row,
                                         selected.uid,
                                         target.requiredPatchesLowercase,
                                         false
@@ -1062,7 +1130,7 @@ fun PatchProfilesScreen(
                                     PatchProfilesViewModel.ReplaceRemoteBundleResult.INCOMPATIBLE -> {
                                         remoteBundleIncompatibleTarget = RemoteBundleOverrideTarget(
                                             profileId = target.profileId,
-                                            bundleUid = target.bundleUid,
+                                            row = target.row,
                                             targetUid = selected.uid,
                                             displayName = selected.displayName
                                         )
@@ -1098,7 +1166,7 @@ fun PatchProfilesScreen(
                 Text(
                     stringResource(
                         R.string.patch_profile_bundle_select_remote_title,
-                        target.bundleName ?: target.bundleUid.toString()
+                        target.row.label
                     )
                 )
             },
@@ -1255,7 +1323,7 @@ fun PatchProfilesScreen(
                     apkPickerBusy = true
                     scope.launch {
                         try {
-                            when (viewModel.updateProfileApk(settingsProfile.id, null)) {
+                            when (viewModel.clearProfileApk(settingsProfile.id)) {
                                 PatchProfilesViewModel.ApkSelectionResult.CLEARED -> context.toast(
                                     context.getString(R.string.patch_profile_apk_cleared_toast, settingsProfile.name)
                                 )
@@ -1572,7 +1640,7 @@ fun PatchProfilesScreen(
                                     when (
                                         viewModel.replaceRemoteBundle(
                                             target.profileId,
-                                            target.bundleUid,
+                                            target.row,
                                             target.targetUid,
                                             emptySet(),
                                             true
@@ -1650,7 +1718,9 @@ fun PatchProfilesScreen(
         )
     }
 
-    if (apkPickerBusy) {
+    val architectureWarning by architectureCheck.warning.collectAsStateWithLifecycle()
+    architectureWarning?.let { ApkArchitectureDialog(it) }
+    if (apkPickerBusy && architectureWarning == null) {
         Dialog(
             onDismissRequest = {},
             properties = DialogProperties(
@@ -1677,6 +1747,120 @@ fun PatchProfilesScreen(
                     color = MaterialTheme.colorScheme.primary,
                     trackColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.35f),
                     strokeWidth = 4.dp
+                )
+            }
+        }
+    }
+}
+
+private fun PatchProfileActionKey.actionIcon() = when (this) {
+    PatchProfileActionKey.RENAME -> Icons.Outlined.Edit
+    PatchProfileActionKey.VIEW_PATCHES -> Icons.Outlined.Extension
+    PatchProfileActionKey.SETTINGS -> Icons.Outlined.Settings
+}
+
+@Composable
+private fun ProfileSummary(
+    inGrid: Boolean,
+    name: String,
+    detail: String,
+    icon: @Composable (Dp) -> Unit,
+    loading: Boolean,
+    selected: Boolean,
+    onSelect: ((Boolean) -> Unit)?,
+    actions: List<PatchProfileActionKey>,
+    onAction: (PatchProfileActionKey) -> Unit
+) {
+    val appIcon: @Composable (Dp) -> Unit = { size ->
+        if (loading) {
+            Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            }
+        } else {
+            icon(size)
+        }
+    }
+    val labels: @Composable (Modifier) -> Unit = { modifier ->
+        Column(
+            modifier = modifier,
+            horizontalAlignment = if (inGrid) Alignment.CenterHorizontally else Alignment.Start,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = name,
+                style = MaterialTheme.typography.titleSmall,
+                textAlign = if (inGrid) TextAlign.Center else TextAlign.Start,
+                minLines = if (inGrid) 2 else 1,
+                maxLines = if (inGrid) 2 else 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+
+    if (inGrid) {
+        Box {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                appIcon(40.dp)
+                labels(Modifier)
+            }
+            if (onSelect != null) {
+                Box(Modifier.align(Alignment.TopStart).offset(x = (-6).dp, y = (-6).dp)) {
+                    HapticCheckbox(checked = selected, onCheckedChange = onSelect)
+                }
+            }
+            ProfileSummaryActions(actions, onAction, Modifier.align(Alignment.TopEnd))
+        }
+    } else {
+        Row(
+            modifier = Modifier.padding(
+                start = if (onSelect != null) 4.dp else 12.dp,
+                end = 4.dp,
+                top = 6.dp,
+                bottom = 6.dp
+            ),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (onSelect != null) HapticCheckbox(checked = selected, onCheckedChange = onSelect)
+            appIcon(32.dp)
+            labels(Modifier.weight(1f))
+            ProfileSummaryActions(actions, onAction)
+        }
+    }
+}
+
+@Composable
+private fun ProfileSummaryActions(
+    actions: List<PatchProfileActionKey>,
+    onAction: (PatchProfileActionKey) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (actions.isEmpty()) return
+    var menuOpen by remember { mutableStateOf(false) }
+    Box(modifier) {
+        IconButton(onClick = { menuOpen = true }) {
+            Icon(Icons.Outlined.MoreVert, contentDescription = stringResource(R.string.more_options))
+        }
+        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            actions.forEach { action ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(action.labelRes)) },
+                    leadingIcon = { Icon(action.actionIcon(), contentDescription = null) },
+                    onClick = {
+                        menuOpen = false
+                        onAction(action)
+                    }
                 )
             }
         }
@@ -2116,7 +2300,10 @@ private suspend fun loadPatchProfileApkIconInfo(
                 app = pm.application,
                 pm = pm
             )
-        }.getOrNull()
+        }.getOrElse { error ->
+            if (error is CancellationException) throw error
+            null
+        }
         if (resolved != null) {
             return@withContext PatchProfileApkIconInfo(
                 packageInfo = resolved.packageInfo,

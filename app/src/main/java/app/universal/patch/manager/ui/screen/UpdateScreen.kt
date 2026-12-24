@@ -157,7 +157,7 @@ fun UpdateScreen(
 }
 
 @Composable
-private fun MeteredDownloadConfirmationDialog(
+internal fun MeteredDownloadConfirmationDialog(
     onDismiss: () -> Unit,
     onDownloadAnyways: () -> Unit
 ) {

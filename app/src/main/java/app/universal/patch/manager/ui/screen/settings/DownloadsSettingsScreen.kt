@@ -170,12 +170,7 @@ fun DownloadsSettingsScreen(
     }
     val managedHelperPackages = remember(sourceStates) {
         sourceStates.values.mapNotNull { source ->
-            when (val state = source.state) {
-                is DownloaderPluginSourceState.State.HelperApp -> state.packageName
-                is DownloaderPluginSourceState.State.Untrusted ->
-                    state.packageName.takeIf { state.helperApp }
-                else -> null
-            }
+            (source.state as? DownloaderPluginSourceState.State.HelperApp)?.packageName
         }.toSet()
     }
     val remoteSourceBusyState = viewModel.remoteSourceBusyState
@@ -288,7 +283,7 @@ fun DownloadsSettingsScreen(
             val itemCount = androidx.compose.runtime.snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
             val index = when (target.targetId) {
                 R.string.download_behavior_section, R.string.downloader_auto_save_title,
-                R.string.downloader_auto_save_latest_only_title -> 0
+                R.string.downloader_auto_save_latest_only_title, R.string.batch_download_missing_title -> 0
                 R.string.downloader_plugins -> 2
                 R.string.downloader_catalog_title -> 3
                 else -> 4 + sourceStates.size + pluginStates.size +
@@ -665,6 +660,19 @@ fun DownloadsSettingsScreen(
                                 headline = R.string.downloader_auto_save_latest_only_title,
                                 description = R.string.downloader_auto_save_latest_only_description,
                                 enabled = autoSaveDownloaderApks
+                            )
+                        }
+                        ExpressiveSettingsDivider()
+                        SettingsSearchHighlight(
+                            targetKey = R.string.batch_download_missing_title,
+                            activeKey = highlightTarget,
+                            onHighlightComplete = { highlightTarget = null }
+                        ) { highlightModifier ->
+                            BooleanItem(
+                                modifier = highlightModifier,
+                                preference = prefs.downloadMissingBatchApks,
+                                headline = R.string.batch_download_missing_title,
+                                description = R.string.batch_download_missing_description
                             )
                         }
                     }

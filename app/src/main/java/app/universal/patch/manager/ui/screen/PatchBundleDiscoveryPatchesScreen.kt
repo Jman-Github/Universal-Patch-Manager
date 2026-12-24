@@ -30,7 +30,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import app.universal.patch.manager.ui.component.bundle.CatalogIcon
+import app.universal.patch.manager.ui.component.bundle.CatalogAppIcon
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -426,8 +426,8 @@ private fun PatchBundlePatchItem(
                             val application = appMetadata[packageName]
                             val appName = compatiblePackage.appName?.takeIf { it.isNotBlank() }
                                 ?: application?.appName?.takeIf { it.isNotBlank() } ?: packageName
-                            CatalogIcon(compatiblePackage.iconUrl?.takeIf { it.isNotBlank() }
-                                ?: application?.iconUrl, description = appName,
+                            CatalogAppIcon(packageName, appName,
+                                compatiblePackage.iconUrl?.takeIf { it.isNotBlank() } ?: application?.iconUrl,
                                 modifier = Modifier.size(24.dp))
                             Text(appName, style = MaterialTheme.typography.labelMedium)
                         }

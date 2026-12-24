@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Parcelable
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -31,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -76,6 +78,7 @@ import app.universal.patch.manager.ui.model.navigation.KeystoreCreator
 import app.universal.patch.manager.ui.model.navigation.InstalledApplicationInfo
 import app.universal.patch.manager.ui.model.navigation.MergeSplitApk
 import app.universal.patch.manager.ui.model.navigation.Patcher
+import app.universal.patch.manager.domain.bundles.BundleDiscoveryStateStore
 import app.universal.patch.manager.ui.model.navigation.PatchBundleDiscovery
 import app.universal.patch.manager.ui.model.navigation.PatchBundleDiscoveryPatches
 import app.universal.patch.manager.ui.model.navigation.SelectedApplicationInfo
@@ -124,6 +127,8 @@ import app.universal.patch.manager.ui.theme.Theme
 import app.universal.patch.manager.ui.viewmodel.BatchPatcherViewModel
 import app.universal.patch.manager.ui.viewmodel.DashboardViewModel
 import app.universal.patch.manager.ui.viewmodel.MainViewModel
+import app.universal.patch.manager.ui.viewmodel.PatcherViewModel
+import app.universal.patch.manager.ui.viewmodel.PatchesSelectorViewModel
 import app.universal.patch.manager.ui.viewmodel.SelectedAppInfoViewModel
 import app.universal.patch.manager.ui.viewmodel.ThemePreset
 import app.universal.patch.manager.util.EventEffect
@@ -133,11 +138,14 @@ import app.universal.patch.manager.util.PatchBundleFileIntent
 import app.universal.patch.manager.util.managerAppIcons
 import app.universal.patch.manager.R
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.androidx.compose.koinViewModel
 import org.koin.androidx.compose.navigation.koinNavViewModel
+import app.universal.patch.manager.ui.component.PendingInstallDialog
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
 import org.koin.androidx.viewmodel.ext.android.getViewModel as getActivityViewModel
@@ -278,6 +286,7 @@ class MainActivity : AppCompatActivity() {
                             vm = vm,
                             disableScreenSlideTransitions = !customBackgroundImageUri.isNullOrBlank()
                         )
+                        PendingInstallDialog()
                     }
                 }
             }
@@ -416,6 +425,84 @@ private fun ReVancedManager(
         navController.navigate(AppSelector(batchQueue = true)) {
             popUpTo<AppSelector> { inclusive = false }
             launchSingleTop = true
+        }
+    }
+
+    val patchSubmissions = remember { mutableStateMapOf<NavBackStackEntry, Unit>() }
+    fun submitPatch(
+        entry: NavBackStackEntry,
+        viewModel: SelectedAppInfoViewModel,
+        batchQueue: Boolean,
+        updateConfiguration: () -> Unit = {}
+    ) {
+        entry.lifecycleScope.launch {
+            if (navController.currentBackStackEntry !== entry || entry in patchSubmissions) return@launch
+            patchSubmissions[entry] = Unit
+
+            val submission = coroutineContext.job
+            var preparing = true
+            var leftSetup = false
+            val destinationListener = NavController.OnDestinationChangedListener { controller, _, _ ->
+                if (controller.currentBackStackEntry !== entry) {
+                    leftSetup = true
+                    if (preparing) submission.cancel()
+                }
+            }
+            fun isStillInSetup() = !leftSetup && navController.currentBackStackEntry === entry
+
+            try {
+                navController.addOnDestinationChangedListener(destinationListener)
+                updateConfiguration()
+                val params = viewModel.getPatcherParams()
+                preparing = false
+                if (!isStillInSetup()) return@launch
+                if (params.selectedPatches.values.none { it.isNotEmpty() }) {
+                    context.toast(context.getString(R.string.no_patches_selected))
+                    return@launch
+                }
+
+                if (batchQueue) {
+                    manualBatchQueue.upsert(
+                        input = params.selectedApp,
+                        selection = params.selectedPatches,
+                        downloadScope = params.downloadScope,
+                        options = params.options,
+                        pendingMorpheOptions = params.pendingMorpheOptionJson?.let {
+                            kotlinx.serialization.json.Json.decodeFromString(PatchProfilePayload.serializer(), it)
+                        },
+                        useMount = params.useMount,
+                        signatureWorkflow = PatchProfilePayload.SignatureWorkflow(
+                            enabled = params.injectSignatureMetadata,
+                            remembered = params.rememberSignatureWorkflow
+                        ),
+                        sourceEntryKey = params.sourceEntryKey,
+                    )
+                    if (isStillInSetup()) {
+                        returnToManualBatchSelector()
+                    }
+                } else {
+                    navController.navigateComplex(Patcher, params)
+                }
+            } catch (_: SelectedAppInfoViewModel.ProfileSourceRequired) {
+                // The setup screen owns the chooser. Its graph-scoped VM already holds the option edits.
+                preparing = false
+                if (submission.isActive && isStillInSetup() &&
+                    entry.destination.hasRoute<SelectedApplicationInfo.RequiredOptions>() &&
+                    navController.previousBackStackEntry?.destination?.hasRoute<SelectedApplicationInfo.Main>() == true
+                ) {
+                    navController.popCurrentEntry(entry)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e("MainActivity", "Failed to submit patch", error)
+                if (isStillInSetup()) {
+                    context.toast(context.getString(R.string.patcher_launch_failed))
+                }
+            } finally {
+                navController.removeOnDestinationChangedListener(destinationListener)
+                patchSubmissions.remove(entry)
+            }
         }
     }
 
@@ -659,7 +746,7 @@ private fun ReVancedManager(
                             version = resolvedVersion,
                             file = apkFile,
                             temporary = false,
-                            resolved = true
+                            resolved = false
                         )
                     } else {
                         SelectedApp.Search(
@@ -723,17 +810,22 @@ private fun ReVancedManager(
         composable<BatchPatchesSelector> {
             val data =
                 it.getComplexArg<SelectedApplicationInfo.PatchesSelector.ViewModelParams>()
+            val picker = koinViewModel<PatchesSelectorViewModel> { parametersOf(data) }
             PatchesSelectorScreen(
-                onBackClick = navController::popBackStack,
-                onSave = { patches, options, _ ->
+                onBackClick = { navController.popCurrentEntry(it) },
+                onSave = save@{ patches, options, _, _, _ ->
+                    if (navController.currentBackStackEntry !== it) return@save
                     batchPatcherVm.updateConfiguration(
                         key = batchPatcherVm.editingItemKey ?: data.app.packageName,
-                        patches = patches,
-                        options = options
+                        selection = patches ?: picker.getDisplayedSelection(),
+                        followsDefaults = patches == null,
+                        allowUniversal = picker.allowUniversalPatches,
+                        options = options,
+                        edit = picker.scopedSelectionEdit(patches),
                     )
-                    navController.popBackStack()
+                    navController.popCurrentEntry(it)
                 },
-                viewModel = koinViewModel { parametersOf(data) }
+                viewModel = picker
             )
         }
 
@@ -741,20 +833,7 @@ private fun ReVancedManager(
             val data = it.toRoute<InstalledApplicationInfo>()
 
             InstalledAppInfoScreen(
-                onPatchClick = {
-                    packageName,
-                    sourceEntryKey,
-                    selection,
-                    selectionPayload,
-                    persistConfiguration ->
-                    vm.selectApp(
-                        packageName = packageName,
-                        patches = selection,
-                        selectionPayload = selectionPayload,
-                        persistConfiguration = persistConfiguration,
-                        sourceEntryKey = sourceEntryKey
-                    )
-                },
+                mainVm = vm,
                 onBackClick = navController::popBackStack,
                 viewModel = koinViewModel { parametersOf(data.packageName) },
                 initialAction = data.action
@@ -764,7 +843,12 @@ private fun ReVancedManager(
         composable<AppSelector> {
             val args = it.toRoute<AppSelector>()
             val manualEntries by manualBatchQueue.entries.collectAsStateWithLifecycle()
+            val discoveryStore = koinInject<BundleDiscoveryStateStore>()
             AppSelectorScreen(
+                onSearchDiscovery = { query ->
+                    discoveryStore.update { it.searchAppsFromPicker(query) }
+                    navController.navigate(PatchBundleDiscovery)
+                },
                 onSelect = { packageName ->
                     vm.selectApp(packageName, batchQueue = args.batchQueue)
                 },
@@ -809,8 +893,7 @@ private fun ReVancedManager(
 
         composable<Patcher> {
             val params = it.getComplexArg<Patcher.ViewModelParams>()
-            val previousEntry = remember(it) { requireNotNull(navController.previousBackStackEntry) }
-            val selectedAppInfoEntry = navController.navGraphEntry(previousEntry)
+            val selectedAppInfoEntry = navController.selectedAppGraphEntry(it) ?: return@composable
             val selectedAppInfoArgs =
                 selectedAppInfoEntry.getComplexArg<SelectedApplicationInfo.ViewModelParams>()
             val selectedAppInfoVm = koinNavViewModel<SelectedAppInfoViewModel>(
@@ -818,48 +901,65 @@ private fun ReVancedManager(
             ) {
                 parametersOf(selectedAppInfoArgs)
             }
+            val patcherVm = koinViewModel<PatcherViewModel> { parametersOf(params) }
+            fun leavePatcher(cleanupLocalInput: Boolean, navigate: () -> Unit) {
+                if (navController.currentBackStackEntry !== it) return
+                patcherVm.suppressInstallProgressToasts()
+                patcherVm.onBack(cleanupLocalInput)
+                navigate()
+            }
             PatcherScreen(
                 onBackClick = { app ->
-                    selectedAppInfoVm.updateSelectedApp(app)
-                    navController.popBackStack()
+                    leavePatcher(cleanupLocalInput = false) {
+                        selectedAppInfoVm.updateSelectedApp(app)
+                        navController.popBackStack()
+                    }
                 },
                 onBackToDashboard = {
-                    navController.navigate(Dashboard) {
-                        popUpTo<Dashboard> { inclusive = true }
-                        launchSingleTop = true
+                    leavePatcher(cleanupLocalInput = true) {
+                        navController.navigate(Dashboard) {
+                            popUpTo<Dashboard> { inclusive = true }
+                            launchSingleTop = true
+                        }
                     }
                 },
                 onReviewSelection = { app, selection, options, missing ->
-                    val appWithVersion = when (app) {
-                        is SelectedApp.Search -> if (app.version == null) {
-                            app.copy(version = params.selectedApp.version, versionCode = null)
-                        } else {
-                            app
+                    leavePatcher(cleanupLocalInput = false) {
+                        patcherVm.dismissMissingPatchWarning()
+                        selectedAppInfoVm.updateSelectedApp(app)
+                        val appWithVersion = when (app) {
+                            is SelectedApp.Search -> if (app.version == null) {
+                                app.copy(version = params.selectedApp.version, versionCode = null)
+                            } else {
+                                app
+                            }
+                            is SelectedApp.Download -> if (app.version.isNullOrBlank()) {
+                                app.copy(version = params.selectedApp.version, versionCode = null)
+                            } else {
+                                app
+                            }
+                            else -> app
                         }
-                        is SelectedApp.Download -> if (app.version.isNullOrBlank()) {
-                            app.copy(version = params.selectedApp.version, versionCode = null)
-                        } else {
-                            app
+                        navController.navigateComplex(
+                            SelectedApplicationInfo.PatchesSelector,
+                            SelectedApplicationInfo.PatchesSelector.ViewModelParams(
+                                app = appWithVersion,
+                                currentSelection = selection,
+                                options = options,
+                                missingPatchNames = missing,
+                                preferredAppVersion = app.version,
+                                preferredBundleVersion = null,
+                                preferredBundleUid = selection.keys.firstOrNull(),
+                                preferredBundleOverride = null,
+                                preferredBundleTargetsAllVersions = false,
+                                useMount = params.useMount,
+                            )
+                        ) {
+                            popUpTo<SelectedApplicationInfo.Main> { inclusive = false }
                         }
-                        else -> app
                     }
-                    navController.navigateComplex(
-                        SelectedApplicationInfo.PatchesSelector,
-                        SelectedApplicationInfo.PatchesSelector.ViewModelParams(
-                            app = appWithVersion,
-                            currentSelection = selection,
-                            options = options,
-                            missingPatchNames = missing,
-                            preferredAppVersion = app.version,
-                            preferredBundleVersion = null,
-                            preferredBundleUid = selection.keys.firstOrNull(),
-                            preferredBundleOverride = null,
-                            preferredBundleTargetsAllVersions = false,
-                            useMount = params.useMount,
-                        )
-                    )
                 },
-                viewModel = koinViewModel { parametersOf(params) }
+                viewModel = patcherVm
             )
         }
 
@@ -975,7 +1075,7 @@ private fun ReVancedManager(
 
         navigation<SelectedApplicationInfo>(startDestination = SelectedApplicationInfo.Main) {
             composable<SelectedApplicationInfo.Main> {
-                val parentBackStackEntry = navController.navGraphEntry(it)
+                val parentBackStackEntry = navController.selectedAppGraphEntry(it) ?: return@composable
                 val data =
                     parentBackStackEntry.getComplexArg<SelectedApplicationInfo.ViewModelParams>()
                 val viewModel =
@@ -984,29 +1084,11 @@ private fun ReVancedManager(
                     }
 
                 SelectedAppInfoScreen(
-                    onBackClick = navController::popBackStack,
-                    onPatchClick = {
-                        it.lifecycleScope.launch {
-                            val patcherParams = viewModel.getPatcherParams()
-                            if (data.batchQueue) {
-                                manualBatchQueue.upsert(
-                                    input = patcherParams.selectedApp,
-                                    selection = patcherParams.selectedPatches,
-                                    options = patcherParams.options,
-                                    useMount = patcherParams.useMount,
-                                    signatureWorkflow = PatchProfilePayload.SignatureWorkflow(
-                                        enabled = patcherParams.injectSignatureMetadata,
-                                        remembered = patcherParams.rememberSignatureWorkflow
-                                    ),
-                                    sourceEntryKey = patcherParams.sourceEntryKey,
-                                )
-                                returnToManualBatchSelector()
-                            } else {
-                                navController.navigateComplex(Patcher, patcherParams)
-                            }
-                        }
-                    },
-                    onPatchSelectorClick = { app, patches, options ->
+                    onBackClick = { navController.popCurrentEntry(it) },
+                    onPatchClick = { submitPatch(it, viewModel, data.batchQueue) },
+                    submittingPatch = it in patchSubmissions,
+                    onPatchSelectorClick = select@{ app, patches, options ->
+                        if (navController.currentBackStackEntry !== it) return@select
                         val versionHint = viewModel.selectedAppInfo?.versionName?.takeUnless { it.isNullOrBlank() }
                             ?: app.version?.takeUnless { it.isNullOrBlank() }
                             ?: viewModel.preferredBundleVersion?.takeUnless { it.isNullOrBlank() }
@@ -1038,7 +1120,8 @@ private fun ReVancedManager(
                             )
                         )
                     },
-                    onRequiredOptions = { app, patches, options ->
+                    onRequiredOptions = required@{ app, patches, options ->
+                        if (navController.currentBackStackEntry !== it) return@required
                         val versionHint = viewModel.selectedAppInfo?.versionName?.takeUnless { it.isNullOrBlank() }
                             ?: app.version?.takeUnless { it.isNullOrBlank() }
                             ?: viewModel.preferredBundleVersion?.takeUnless { it.isNullOrBlank() }
@@ -1078,7 +1161,7 @@ private fun ReVancedManager(
             composable<SelectedApplicationInfo.PatchesSelector> {
                 val data =
                     it.getComplexArg<SelectedApplicationInfo.PatchesSelector.ViewModelParams>()
-                val parentEntry = navController.navGraphEntry(it)
+                val parentEntry = navController.selectedAppGraphEntry(it) ?: return@composable
                 val parentArgs =
                     parentEntry.getComplexArg<SelectedApplicationInfo.ViewModelParams>()
                 val selectedAppInfoVm = koinNavViewModel<SelectedAppInfoViewModel>(
@@ -1087,15 +1170,22 @@ private fun ReVancedManager(
                     parametersOf(parentArgs)
                 }
 
+                val recommendedBundleUid by selectedAppInfoVm.selectedBundleUidFlow.collectAsStateWithLifecycle()
                 PatchesSelectorScreen(
-                    onBackClick = navController::popBackStack,
-                    onSave = { patches, options, pendingInputs ->
+                    onBackClick = { navController.popCurrentEntry(it) },
+                    recommendedBundleUid = recommendedBundleUid,
+                    onSave = save@{ patches, options, pendingInputs, resetBundles, resetOptions ->
+                        // An exiting selector can still receive taps during its animation.
+                        if (navController.currentBackStackEntry !== it) return@save
                         selectedAppInfoVm.updateConfiguration(
                             patches,
                             options,
-                            pendingInputs = pendingInputs
+                            pendingInputs = pendingInputs,
+                            resetSelectionBundles = resetBundles,
+                            resetOptionPatches = resetOptions,
+                            initialSelection = data.currentSelection
                         )
-                        navController.popBackStack()
+                        navController.popCurrentEntry(it)
                     },
                     viewModel = koinViewModel { parametersOf(data) }
                 )
@@ -1104,7 +1194,7 @@ private fun ReVancedManager(
             composable<SelectedApplicationInfo.RequiredOptions> {
                 val data =
                     it.getComplexArg<SelectedApplicationInfo.PatchesSelector.ViewModelParams>()
-                val parentEntry = navController.navGraphEntry(it)
+                val parentEntry = navController.selectedAppGraphEntry(it) ?: return@composable
                 val parentArgs =
                     parentEntry.getComplexArg<SelectedApplicationInfo.ViewModelParams>()
                 val selectedAppInfoVm = koinNavViewModel<SelectedAppInfoViewModel>(
@@ -1114,31 +1204,15 @@ private fun ReVancedManager(
                 }
 
                 RequiredOptionsScreen(
-                    onBackClick = navController::popBackStack,
+                    onBackClick = { navController.popCurrentEntry(it) },
                     onContinue = { patches, options, pendingInputs ->
-                        selectedAppInfoVm.updateConfiguration(
-                            patches,
-                            options,
-                            pendingInputs = pendingInputs
-                        )
-                        it.lifecycleScope.launch {
-                            val patcherParams = selectedAppInfoVm.getPatcherParams()
-                            if (parentArgs.batchQueue) {
-                                manualBatchQueue.upsert(
-                                    input = patcherParams.selectedApp,
-                                    selection = patcherParams.selectedPatches,
-                                    options = patcherParams.options,
-                                    useMount = patcherParams.useMount,
-                                    signatureWorkflow = PatchProfilePayload.SignatureWorkflow(
-                                        enabled = patcherParams.injectSignatureMetadata,
-                                        remembered = patcherParams.rememberSignatureWorkflow
-                                    ),
-                                    sourceEntryKey = patcherParams.sourceEntryKey,
-                                )
-                                returnToManualBatchSelector()
-                            } else {
-                                navController.navigateComplex(Patcher, patcherParams)
-                            }
+                        submitPatch(it, selectedAppInfoVm, parentArgs.batchQueue) {
+                            selectedAppInfoVm.updateConfiguration(
+                                patches,
+                                options,
+                                pendingInputs = pendingInputs,
+                                initialSelection = data.currentSelection
+                            )
                         }
                     },
                     vm = koinViewModel { parametersOf(data) }
@@ -1230,9 +1304,20 @@ private fun ReVancedManager(
     }
 }
 
+private fun NavController.popCurrentEntry(entry: NavBackStackEntry) {
+    if (currentBackStackEntry === entry) popBackStack()
+}
+
 @Composable
-private fun NavController.navGraphEntry(entry: NavBackStackEntry) =
-    remember(entry) { getBackStackEntry(entry.destination.parent!!.id) }
+private fun NavController.selectedAppGraphEntry(entry: NavBackStackEntry) =
+    remember(entry) {
+        try {
+            getBackStackEntry(SelectedApplicationInfo)
+        } catch (_: IllegalArgumentException) {
+            // Compose can render an exiting destination after its graph has been popped.
+            null
+        }
+    }
 
 // Androidx Navigation does not support storing complex types in route objects, so we have to store them inside the saved state handle of the back stack entry instead.
 private fun <T : Parcelable, R : ComplexParameter<T>> NavController.navigateComplex(

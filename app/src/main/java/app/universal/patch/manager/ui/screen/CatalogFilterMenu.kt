@@ -24,13 +24,14 @@ internal fun CatalogFilterMenu(
     error: String? = null,
     onRetry: () -> Unit = {},
     onOpen: () -> Unit = {},
-    onSelect: (String) -> Unit
+    onSelect: (String) -> Unit,
+    chipLabel: String = label
 ) {
     var expanded by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     FilterChip(selected = selected.isNotBlank(), enabled = enabled,
         onClick = { query = ""; expanded = true; onOpen() },
-        label = { Text(options.firstOrNull { it.first == selected }?.second ?: label,
+        label = { Text(options.firstOrNull { it.first == selected }?.second ?: chipLabel,
             maxLines = 1) })
     if (expanded) {
         ScrollableBottomSheet(onDismissRequest = { expanded = false }) {

@@ -331,3 +331,9 @@ val MIGRATION_21_22 = object : Migration(21, 22) {
         db.execSQL("ALTER TABLE installed_app ADD COLUMN version_code INTEGER")
     }
 }
+
+val MIGRATION_22_23 = object : Migration(22, 23) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE patch_selections ADD COLUMN edited_builds TEXT NOT NULL DEFAULT '[]'")
+    }
+}

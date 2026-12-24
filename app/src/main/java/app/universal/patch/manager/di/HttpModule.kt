@@ -11,6 +11,8 @@ import io.ktor.client.plugins.UserAgent
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.serialization.json.Json
+import app.universal.patch.manager.network.service.GitLabBundleRedirects
+import org.koin.core.qualifier.named
 import okhttp3.Cache
 import okhttp3.Dns
 import okhttp3.Protocol
@@ -21,7 +23,9 @@ import java.net.Inet4Address
 import java.net.InetAddress
 
 val httpModule = module {
-    fun provideHttpClient(context: Context, json: Json) = HttpClient(OkHttp) {
+    fun provideHttpClient(context: Context, json: Json, privateBundles: Boolean = false) = HttpClient(OkHttp) {
+        followRedirects = !privateBundles
+        if (privateBundles) install(GitLabBundleRedirects)
         val fallbackUserAgent = "ReVanced-Manager/${BuildConfig.VERSION_CODE}"
         val systemUserAgent = System.getProperty("http.agent")
         if (systemUserAgent.isNullOrBlank()) {
@@ -46,9 +50,11 @@ val httpModule = module {
                 // Force HTTP/1.1 to avoid intermittent HTTP/2 PROTOCOL_ERROR stream resets when
                 // downloading patch bundles from GitHub-backed endpoints.
                 protocols(listOf(Protocol.HTTP_1_1))
-                cache(Cache(context.managerStorageContext.cacheDir.resolve("cache").also { it.mkdirs() }, 1024 * 1024 * 100))
-                followRedirects(true)
-                followSslRedirects(true)
+                if (!privateBundles) {
+                    cache(Cache(context.managerStorageContext.cacheDir.resolve("cache").also { it.mkdirs() }, 1024 * 1024 * 100))
+                }
+                followRedirects(!privateBundles)
+                followSslRedirects(!privateBundles)
             }
         }
         install(ContentNegotiation) {
@@ -73,5 +79,6 @@ val httpModule = module {
     single {
         provideHttpClient(androidContext(), get())
     }
+    single(named("gitlab-bundle-client")) { provideHttpClient(androidContext(), get(), privateBundles = true) }
     singleOf(::provideJson)
 }

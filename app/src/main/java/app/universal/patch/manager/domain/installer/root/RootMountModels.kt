@@ -13,9 +13,8 @@ data class RootMountRequest(
     val expectedVersionCode: Long? = null,
     val expectedStockVersionCode: Long? = null,
     val label: String = packageName,
-    val downgradeFallbackConfirmed: Boolean = false,
     val removeModuleAfterUnmount: Boolean = false,
-    val downgradeFallbackStock: RootPackageState? = null
+    val downgradeConsent: RootDowngradeTarget? = null
 ) {
     init {
         require(PACKAGE_NAME.matches(packageName)) { "Invalid package name" }
@@ -75,6 +74,17 @@ fun RootMountResult.Failure.describeOutcome(): String =
         recoveryState.describeRecovery()
     }
 
+// Temporary archive paths change on retry. Bind consent to the verified content instead.
+data class RootDowngradeTarget(
+    val installed: RootPackageState,
+    val stock: RootArtifactState,
+    val patchedSha256: String,
+    val fallbackStock: RootPackageState? = null
+) {
+    val installedVersion: String get() = "${installed.versionName} (${installed.versionCode})"
+    val stockVersion: String get() = "${stock.versionName} (${stock.versionCode})"
+}
+
 sealed interface RootMountResult {
     data class Success(
         val transactionId: String,
@@ -90,7 +100,10 @@ sealed interface RootMountResult {
         val diagnosticId: String,
         val reason: String? = null
     ) : RootMountResult
-    data class RequiresDowngradeConfirmation(val reason: String) : RootMountResult
+    data class RequiresDowngradeConfirmation(
+        val reason: String,
+        val target: RootDowngradeTarget
+    ) : RootMountResult
     data class RequiresRepatch(val reason: String, val diagnosticId: String? = null) : RootMountResult
     data class Busy(
         val phase: RootMountPhase?,

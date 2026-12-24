@@ -36,7 +36,6 @@ class MorpheJvmRuntime(private val context: Context, private val originalSplitAr
             "patcherLogMode" to mode.name, "stripNativeLibs" to stripNativeLibs,
             "skipUnneededSplits" to skipUnneededSplits, "continueOnPatchError" to prefs.continueOnPatchError.get(),
             "originalSplitArchive" to originalSplitArchive,
-            "bytecodeMode" to prefs.morpheBytecodeMode.get().runtimeValue,
             "configurations" to available.map { (uid, bundle) ->
                 mapOf("bundlePath" to bundle.patchesJar, "patches" to selected[uid].orEmpty().toList(),
                     "options" to options[uid].orEmpty())

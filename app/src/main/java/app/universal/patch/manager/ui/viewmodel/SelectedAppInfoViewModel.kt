@@ -1,5 +1,6 @@
 package app.universal.patch.manager.ui.viewmodel
 
+import app.universal.patch.manager.patcher.patch.suggestedMorpheVersions
 import app.universal.patch.manager.util.selectSuggestedPatchVersion
 
 import app.universal.patch.manager.patcher.runtime.PatcherJvm
@@ -32,6 +33,7 @@ import app.universal.patch.manager.data.room.apps.installed.InstalledApp
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
 import app.universal.patch.manager.domain.installer.RootInstaller
 import app.universal.patch.manager.domain.installer.InstallerManager
+import app.universal.patch.manager.domain.installer.copyInstallPayloadTo
 import app.universal.patch.manager.domain.installer.installerTokenMatchesPatchMode
 import app.universal.patch.manager.domain.installer.shouldApplyProfileInstallerPreference
 import app.universal.patch.manager.domain.manager.PreferencesManager
@@ -41,20 +43,31 @@ import app.universal.patch.manager.domain.repository.InstalledAppRepository
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.domain.repository.PatchOptionsRepository
 import app.universal.patch.manager.domain.repository.PatchOptionInputManager
+import app.universal.patch.manager.domain.batch.BatchConfiguration
+import app.universal.patch.manager.domain.bundles.PatchBundleSource
 import app.universal.patch.manager.domain.repository.PatchProfile
+import app.universal.patch.manager.domain.repository.PatchProfileConfiguration
 import app.universal.patch.manager.domain.repository.PatchProfileRepository
 import app.universal.patch.manager.domain.repository.PatchSelectionRepository
 import app.universal.patch.manager.domain.repository.resolvePatchProfileAppVersion
 import app.universal.patch.manager.domain.repository.PatchOptionsRepository.ResetEvent as OptionsResetEvent
 import app.universal.patch.manager.domain.repository.PatchSelectionRepository.ResetEvent as SelectionResetEvent
+import app.universal.patch.manager.domain.repository.launchAvailability
 import app.universal.patch.manager.domain.repository.remapLocalBundles
+import app.universal.patch.manager.domain.repository.toSignatureMap
+import app.universal.patch.manager.domain.repository.applyRestoredOptionsTo
+import app.universal.patch.manager.domain.repository.restoreVisibleOptions
 import app.universal.patch.manager.domain.repository.toConfiguration
+import app.universal.patch.manager.domain.storage.CacheCleanupGuard
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo.Extensions.selectsPackageRename
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo.Extensions.toPatchSelection
 import app.universal.patch.manager.patcher.patch.PatchBundleType
 import app.universal.patch.manager.patcher.patch.PatchInfo
+import app.universal.patch.manager.patcher.patch.PatchInstallerType
 import app.universal.patch.manager.patcher.patch.applyAvailability
+import app.universal.patch.manager.patcher.patch.forEditedBuilds
+import app.universal.patch.manager.patcher.patch.needsMatchingMorpheBuild
 import app.universal.patch.manager.patcher.patch.installerTypeFor
 import app.universal.patch.manager.patcher.patch.removeGmsCoreSupport
 import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
@@ -68,6 +81,7 @@ import app.universal.patch.manager.plugin.downloader.GetScope
 import app.universal.patch.manager.plugin.downloader.PluginHostApi
 import app.universal.patch.manager.plugin.downloader.Package as DownloaderPackage
 import app.universal.patch.manager.plugin.downloader.UserInteractionException
+import app.universal.patch.manager.ui.model.DownloadPatchScope
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.ui.model.SupportedVersionInfo
 import app.universal.patch.manager.ui.model.navigation.Patcher
@@ -76,8 +90,10 @@ import app.universal.patch.manager.util.Options
 import app.universal.patch.manager.util.APK_FILE_EXTENSIONS
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.PatchSelection
+import app.universal.patch.manager.util.mergeWith
 import app.universal.patch.manager.util.resolveSupportedApkExtension
 import app.universal.patch.manager.util.simpleMessage
+import app.universal.patch.manager.util.noPatchesForBuild
 import app.universal.patch.manager.util.toast
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.serialization.SerializationException
@@ -85,20 +101,29 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -106,12 +131,95 @@ import kotlinx.parcelize.Parcelize
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
 import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.Locale
+
+// Setup and overlapping patcher screens can all own the same approved private APK.
+// Submission completion can run off Main, so count owners under one lock.
+internal object ApprovedLocalInputs {
+    private val owners = mutableMapOf<File, Int>()
+
+    @Synchronized
+    fun register(file: File) {
+        owners[file] = (owners[file] ?: 0) + 1
+    }
+
+    @Synchronized
+    fun acquire(app: SelectedApp): File? {
+        if (app !is SelectedApp.Local || !app.temporary) return null
+        val count = owners[app.file] ?: return null
+        owners[app.file] = count + 1
+        return app.file
+    }
+
+    @Synchronized
+    fun release(file: File): Boolean {
+        val count = owners[file] ?: return true
+        if (count > 1) {
+            owners[file] = count - 1
+            return true
+        }
+        owners.remove(file)
+        return file.delete() || !file.exists()
+    }
+}
+
+internal fun selectionRecommendedVersion(
+    scopedBundles: List<PatchBundleInfo.Scoped>, selectedPatchNames: PatchSelection, activePackageName: String,
+): String? {
+    val selectedBundles = scopedBundles.filter { scoped ->
+        selectedPatchNames[scoped.uid]?.isNotEmpty() == true
+    }
+    val bundleType = selectedBundles.firstOrNull()?.bundleType
+    val patches = selectedBundles.flatMap { scoped ->
+        val selected = selectedPatchNames[scoped.uid].orEmpty()
+        scoped.patches.filter { it.name in selected }
+    }
+    return when (bundleType) {
+        PatchBundleType.REVANCED -> {
+            val versionCounts = patches
+                .asSequence()
+                .map { it.toPatcherPatch() }
+                .toSet()
+                .revancedMostCommonCompatibleVersions(countUnusedPatches = true)[activePackageName]
+            selectSuggestedPatchVersion(versionCounts.orEmpty())
+        }
+        PatchBundleType.MORPHE,
+        PatchBundleType.RESEAM,
+        PatchBundleType.AMPLE -> suggestedMorpheVersions(patches, activePackageName)[activePackageName]
+        else -> null
+    }
+}
+
+private suspend fun Job?.awaitRepatchSelection() {
+    if (this == null) return
+    join()
+    if (isCancelled) throw CancellationException("Repatch selection load cancelled")
+}
+
+internal fun recommendationSelections(
+    bundleInfoFlow: Flow<List<PatchBundleInfo.Scoped>>,
+    selectionFlow: Flow<Triple<SelectionState, Boolean, Map<Int, Set<String>>>>,
+    compatibilityFlow: Flow<Boolean>,
+    patchAvailabilityEnabled: Boolean,
+    shouldRemoveGmsCore: (Boolean) -> Boolean,
+    savedConfiguration: () -> Job?,
+) = combine(bundleInfoFlow, selectionFlow, compatibilityFlow) { bundles, selection, allowIncompatible ->
+    val (state, useMount, builds) = selection
+    state.forCurrentBuild(bundles, builds).patches(
+        bundles,
+        allowIncompatible,
+        installerTypeFor(useMount),
+        patchAvailabilityEnabled,
+        shouldRemoveGmsCore(useMount)
+    )
+}.onStart {
+    // Subscribe after restoration, not before: a buffered applied selection can retarget Search.
+    savedConfiguration().awaitRepatchSelection()
+}
 
 @OptIn(SavedStateHandleSaveableApi::class, PluginHostApi::class, ExperimentalCoroutinesApi::class)
 class SelectedAppInfoViewModel(
@@ -137,17 +245,26 @@ class SelectedAppInfoViewModel(
     private val removeGmsCoreForPrimaryMountEnabled =
         prefs.removeGmsCoreForPrimaryMount.getBlocking()
     private var selectionLoadJob: Job? = null
+    private var profileLoadJob: Job? = null
+    private var savedConfigurationLoadJob: Job? = null
     private var optionsLoadJob: Job? = null
+    // Resolving a legacy alias for the current APK is a preview, not a picker edit.
+    private var uneditedOptions: PatchProfilePayload? = null
+    private var pendingMorpheOptions: PatchProfilePayload? = null
     private var configurationUpdateJob: Job? = null
     // Recommendation mode scopes the active selection to one bundle, so retain each bundle's custom choices here.
     private val rememberedBundleSelections = mutableMapOf<Int, Set<String>>()
+    private var optionResetScopes = emptySet<Pair<Int, String?>>()
+    private var editedBuilds by mutableStateOf<Map<Int, Set<String>>>(emptyMap())
     val plugins = pluginsRepository.loadedPluginsFlow
     val apkDownloadHelpers = pluginsRepository.trustedApkDownloadHelpers
     val desiredVersion = input.app.version
     val packageName = input.app.packageName
     private val profileId = input.profileId
     private val sourceEntryKey = input.sourceEntryKey
-    private val requiresSourceSelection = input.requiresSourceSelection
+    private var requiresSourceSelection by savedStateHandle.saveable {
+        mutableStateOf(input.requiresSourceSelection)
+    }
     private val inputSelectionPayload = input.selectionPayloadJson?.let { encoded ->
         runCatching { json.decodeFromString<PatchProfilePayload>(encoded) }
             .onFailure { error ->
@@ -162,11 +279,17 @@ class SelectedAppInfoViewModel(
     private val splitWorkspace = filesystem.tempDir
     private var preparedApkCleanup: (() -> Unit)? = null
     private val temporaryLocalCleanupPaths = linkedSetOf<String>()
+    private var downloadedInputPath: String?
+        get() = savedStateHandle["downloaded_input_path"]
+        set(value) { savedStateHandle["downloaded_input_path"] = value }
+    private var inputSubmission: Job? = null
     private val storageSelectionChannel = Channel<Unit>(Channel.CONFLATED)
     val requestStorageSelection = storageSelectionChannel.receiveAsFlow()
     private val _profileLaunchState = MutableStateFlow<ProfileLaunchState?>(null)
     val profileLaunchState = _profileLaunchState.asStateFlow()
-    private var autoLaunchProfilePatcher = profileId != null
+    private var autoLaunchProfilePatcher by savedStateHandle.saveable {
+        mutableStateOf(profileId != null)
+    }
     private var autoPatchProfile = false
     private val allowUniversalFlow = prefs.disableUniversalPatchCheck.flow
     private var allowUniversalPatches = true
@@ -177,24 +300,24 @@ class SelectedAppInfoViewModel(
     private val bundleInfoFlowInternal =
         MutableStateFlow<List<PatchBundleInfo.Scoped>>(emptyList())
     val bundleInfoFlow = bundleInfoFlowInternal.asStateFlow()
+    internal data class ScopedPatchConfiguration(
+        val app: SelectedApp,
+        val bundles: List<PatchBundleInfo.Scoped>,
+        val allowIncompatible: Boolean
+    )
+
+    private val scopedPatchConfiguration = MutableStateFlow<ScopedPatchConfiguration?>(null)
+    internal val patchConfigurationReady = combine(selectedAppState, scopedPatchConfiguration) { app, scoped ->
+        scoped?.app == app
+    }.onStart { savedConfigurationLoadJob.awaitRepatchSelection() }.distinctUntilChanged()
     private val preferredBundleOverrideFlow =
         savedStateHandle.getStateFlow("preferred_bundle_override", null as String?)
-    val suggestedVersionsByBundle = selectedAppState
-        .flatMapLatest { selected ->
-            combine(
-                bundleRepository.suggestedVersionsByBundle,
-                bundleInfoFlow
-            ) { bundleVersions, bundles ->
-                val relevantBundles = bundles.map { it.uid }.toSet()
-                buildMap {
-                    bundleVersions.forEach { (bundleUid, versions) ->
-                        if (bundleUid in relevantBundles) {
-                            put(bundleUid, versions[selected.packageName])
-                        }
-                    }
-                }
-            }
-        }
+    val suggestedVersionsByBundle = combine(
+        bundleInfoFlow,
+        selectedAppState.map { it.packageName }.distinctUntilChanged()
+    ) { bundles, packageName ->
+        bundleRepository.suggestedVersionsByBundleFor(bundles).mapValues { (_, versions) -> versions[packageName] }
+    }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
     private val preferredBundleUidFlow =
         savedStateHandle.getStateFlow("preferred_bundle_uid", null as Int?)
@@ -203,47 +326,20 @@ class SelectedAppInfoViewModel(
     val selectedBundleUidFlow = preferredBundleUidFlow
     val selectedBundleVersionOverrideFlow = preferredBundleOverrideFlow
     val preferredBundleTargetsAllVersionsFlow = preferredBundleAllVersionsFlow
-    private val selectedPatchNamesByBundleFlow = combine(
+    private val selectedPatchNamesByBundleFlow = recommendationSelections(
         bundleInfoFlow,
-        snapshotFlow { selectionState to usingMountInstall },
-        prefs.disablePatchVersionCompatCheck.flow
-    ) { bundles, selection, allowIncompatible ->
-        val (state, useMount) = selection
-        state.patches(
-            bundles,
-            allowIncompatible,
-            installerTypeFor(useMount),
-            patchAvailabilityEnabled,
-            shouldRemoveGmsCore(useMount)
-        )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+        snapshotFlow { Triple(selectionState, usingMountInstall, editedBuilds) },
+        prefs.disablePatchVersionCompatCheck.flow,
+        patchAvailabilityEnabled,
+        ::shouldRemoveGmsCore,
+        { savedConfigurationLoadJob },
+    ).shareIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), replay = 1)
     val selectionRecommendedVersionFlow = combine(
         bundleInfoFlow,
         selectedPatchNamesByBundleFlow,
         selectedAppState.map { it.packageName }
     ) { scopedBundles, selectedPatchNames, activePackageName ->
-        val selectedBundles = scopedBundles.filter { scoped ->
-            selectedPatchNames[scoped.uid]?.isNotEmpty() == true
-        }
-        val bundleType = selectedBundles.firstOrNull()?.bundleType
-        val patches = selectedBundles.flatMap { scoped ->
-            val selected = selectedPatchNames[scoped.uid].orEmpty()
-            scoped.patches.filter { it.name in selected }
-        }
-        when (bundleType) {
-            PatchBundleType.REVANCED -> {
-                val versionCounts = patches
-                    .asSequence()
-                    .map { it.toPatcherPatch() }
-                    .toSet()
-                    .revancedMostCommonCompatibleVersions(countUnusedPatches = true)[activePackageName]
-                selectSuggestedPatchVersion(versionCounts.orEmpty())
-            }
-            PatchBundleType.MORPHE,
-            PatchBundleType.RESEAM,
-            PatchBundleType.AMPLE -> suggestedVersionForMorphe(patches, activePackageName)
-            else -> null
-        }
+        selectionRecommendedVersion(scopedBundles, selectedPatchNames, activePackageName)
     }.distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     private val recommendedVersionsByBundleFlow = combine(
@@ -253,7 +349,8 @@ class SelectedAppInfoViewModel(
     ) { scopedBundles, selectedPatchNames, activePackageName ->
         scopedBundles.associate { scoped ->
             val selected = selectedPatchNames[scoped.uid]?.takeIf { it.isNotEmpty() }
-            scoped.uid to scoped.recommendedVersionForSelection(activePackageName, selected)
+            val patches = scoped.appSpecificRecommendationPatches(activePackageName, selected)
+            scoped.uid to scoped.recommendedVersionForPatches(activePackageName, patches)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
     val preferredBundleVersionFlow = combine(
@@ -275,9 +372,10 @@ class SelectedAppInfoViewModel(
         sources.mapNotNull { source ->
             val scoped = bundlesByUid[source.uid] ?: return@mapNotNull null
             val selected = selectedPatchNames[scoped.uid]?.takeIf { it.isNotEmpty() }
-            val support = scoped.collectBundleSupport(activePackageName, selected)
-            if (!support.hasSupport) return@mapNotNull null
-            val recommended = scoped.recommendedVersionForSelection(activePackageName, selected)
+            val patches = scoped.appSpecificRecommendationPatches(activePackageName, selected)
+            if (patches.isEmpty()) return@mapNotNull null
+            val support = scoped.collectBundleSupport(activePackageName, patches)
+            val recommended = scoped.recommendedVersionForPatches(activePackageName, patches)
             if (
                 recommended == null &&
                 support.versions.isEmpty() &&
@@ -312,11 +410,14 @@ class SelectedAppInfoViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val hasRoot = rootInstaller.hasRootAccess()
+    // Choosing Standard can leave the value unchanged while the profile preview is pending.
+    private var patchModeInitialized by savedStateHandle.saveable {
+        mutableStateOf(input.useMount != null)
+    }
     var usingMountInstall by savedStateHandle.saveable {
-        val configuredMount = !prefs.chooseInstallerPerInstall.getBlocking() &&
-            installerManager.baseInstallerToken(installerManager.getPrimaryToken()) ==
-                InstallerManager.Token.AutoSaved
-        mutableStateOf(hasRoot && (input.useMount ?: configuredMount))
+        mutableStateOf(initialPickerMount(
+            input.useMount, hasRoot, prefs.chooseInstallerPerInstall.getBlocking(), installerManager.primaryIsMount(),
+        ))
     }
         private set
 
@@ -328,6 +429,7 @@ class SelectedAppInfoViewModel(
     }
 
     fun selectPatchMode(useMount: Boolean) {
+        patchModeInitialized = true
         usingMountInstall = useMount && hasRoot
     }
     var installedAppData: Pair<SelectedApp.Installed, InstalledApp?>? by mutableStateOf(null)
@@ -348,23 +450,67 @@ class SelectedAppInfoViewModel(
     var selectedApp
         get() = _selectedApp
         set(value) {
-            _selectedApp = value
-            selectedAppState.value = value
-            trackTemporaryLocalCleanup(value)
-            invalidateSelectedAppInfo()
+            replaceSelection(value, downloaded = isDownloadedCopy(value))
         }
+
+    private fun isDownloadedCopy(app: SelectedApp) =
+        app is SelectedApp.Local && app.temporary && app.file.absolutePath == downloadedInputPath
+
+    internal fun isDownloadedSource(app: SelectedApp.Local) = !app.temporary || isDownloadedCopy(app)
+
+    private fun replaceSelection(value: SelectedApp, downloaded: Boolean) {
+        val previous = (_selectedApp as? SelectedApp.Local)?.takeIf { it.temporary }
+        val local = value as? SelectedApp.Local
+        val path = local?.file?.absolutePath
+        // Resolving version metadata keeps the same input. A different APK needs a new launch.
+        val profileSource = _selectedApp as? SelectedApp.Local
+        if (autoLaunchProfilePatcher && profileSource != null && !requiresSourceSelection &&
+            (local == null || profileSource.file.absolutePath != path || profileSource.temporary != local.temporary)
+        ) markProfileAutoLaunchConsumed()
+        downloadedInputPath = path.takeIf { downloaded && local?.temporary == true }
+        _selectedApp = value
+        if (value !is SelectedApp.Search) requiresSourceSelection = false
+        selectedAppState.value = value
+        if (previous?.file?.absolutePath != path) {
+            trackApprovedInput(value)
+            previous?.let { releaseApprovedInput(it.file) }
+        }
+        invalidateSelectedAppInfo()
+    }
+
+    private suspend fun inputForSubmission(target: SelectedApp): SelectedApp {
+        if (applyingSource || target != selectedApp) throw CancellationException("APK selection changed")
+        if (target is SelectedApp.Local && target.temporary) {
+            // A pending picker must not replace the input after navigation to the patcher.
+            cancelSourcePick()
+            // The manual batch queue copies it asynchronously in the submitting coroutine.
+            inputSubmission = currentCoroutineContext()[Job]
+        }
+        return target
+    }
+
+    private fun releaseApprovedInput(file: File) {
+        val submission = inputSubmission
+        inputSubmission = null
+        if (!temporaryLocalCleanupPaths.remove(file.absolutePath)) return
+        if (submission != null && !submission.isCompleted) {
+            submission.invokeOnCompletion { ApprovedLocalInputs.release(file) }
+        } else if (!ApprovedLocalInputs.release(file)) {
+            temporaryLocalCleanupPaths += file.absolutePath
+        }
+    }
 
     var options: Options by savedStateHandle.saveable {
         mutableStateOf<Options>(emptyMap())
     }
         private set
     private val pendingOptionInputOwnership = patchOptionInputManager.pendingInputOwnership(
-        initiallyReferenced = patchOptionInputManager.pendingInputsIn(options)
+        initiallyReferenced = patchOptionInputManager.pendingInputsIn(listOf(options, pendingMorpheOptions, uneditedOptions))
     )
 
     private fun replaceOptions(value: Options) {
         options = value
-        val currentPendingInputs = patchOptionInputManager.pendingInputsIn(value)
+        val currentPendingInputs = patchOptionInputManager.pendingInputsIn(listOf(value, pendingMorpheOptions, uneditedOptions))
         pendingOptionInputOwnership.reconcile(currentPendingInputs)
     }
 
@@ -377,26 +523,61 @@ class SelectedAppInfoViewModel(
         removedPatchesNotice = null
     }
 
+    private fun restorePendingOptions(bundles: List<PatchBundleInfo.Scoped>) {
+        val stored = uneditedOptions
+        val pending = stored ?: pendingMorpheOptions ?: return
+        if (stored == null && bundles.none { scoped -> pending.bundles.any { it.bundleUid == scoped.uid &&
+                it.options.keys.any(scoped.storedPatchIndex::containsKey) } }) return
+        val restored = pending.restoreVisibleOptions(bundles.associateBy { it.uid })
+        pendingMorpheOptions = restored.pendingOptions
+        replaceOptions(if (stored != null) restored.options else restored.applyRestoredOptionsTo(options))
+    }
+
     private fun loadOptionsFromRepository() {
         if (optionsLoadJob?.isActive == true) return
         optionsLoadJob = viewModelScope.launch {
-            val target = selectedAppState.value
-            val restoredOptions = withContext(Dispatchers.Default) {
-                val bundlePatches = bundleRepository
-                    .scopedBundleInfoFlow(target.packageName, target.version, target.versionCode, target)
-                    .first()
-                    .associate { scoped ->
-                        scoped.uid to scoped.forSelection().patches.associateBy(PatchInfo::name)
-                    }
-                optionsRepository.getOptions(target.packageName, bundlePatches)
+            bundleRepository.awaitReady()
+            while (true) {
+                val target = selectedAppState.value
+                val (stored, restored) = withContext(Dispatchers.Default) {
+                    val bundles = bundleRepository.scopedBundleInfoFlow(target.packageName, target.version, target.versionCode, target)
+                        .first().associateBy { it.uid }
+                    val rows = optionsRepository.storedOptionPayload(target.packageName)
+                    rows to rows.restoreVisibleOptions(bundles)
+                }
+                // A legacy key decoded for phone cannot be safely relabelled for a newly selected TV APK.
+                if (target != selectedAppState.value) continue
+                uneditedOptions = stored.takeIf { it.bundles.isNotEmpty() }
+                pendingMorpheOptions = restored.pendingOptions
+                replaceOptions(restored.options)
+                scopedPatchConfiguration.value?.takeIf(::isCurrentPatchConfiguration)?.let { restorePendingOptions(it.bundles) }
+                break
             }
-            replaceOptions(restoredOptions)
         }
     }
 
     private var selectionState: SelectionState by mutableStateOf(
-        if (input.patches != null) SelectionState.Customized(input.patches) else SelectionState.Default
+        when {
+            // Defaults are actionable, so only a successfully loaded profile can opt into them.
+            profileId != null -> SelectionState.Customized(emptyMap(), fromRecord = true)
+            input.patches != null -> SelectionState.Customized(input.patches)
+            else -> SelectionState.Default
+        }
     )
+
+    // Options are already saveable. Keep the matching picker state only after a profile edit commits.
+    @Parcelize
+    internal data class ProfilePickerEdits(
+        val selection: SelectionState,
+        val builds: Map<Int, Set<String>>,
+        val resets: Map<Int, List<String?>>,
+        val pendingJson: String?
+    ) : Parcelable
+
+    private var profilePickerEdits by savedStateHandle.saveable {
+        mutableStateOf<ProfilePickerEdits?>(null)
+    }
+
     private val shouldLoadPersistedSelection =
         persistConfiguration &&
             input.profileId == null &&
@@ -408,24 +589,23 @@ class SelectedAppInfoViewModel(
             selectionLoadJob = viewModelScope.launch {
                 if (!prefs.disableSelectionWarning.get()) return@launch
                 bundleRepository.reloadInProgress.first { loading -> !loading }
-                val previous = selectionRepository.getSelection(packageName)
+                val (previous, builds) = selectionRepository.getPickerSelection(packageName)
                 if (previous.values.sumOf { it.size } == 0) return@launch
 
+                editedBuilds = builds
                 selectionState = SelectionState.Customized(previous)
+                val scoped = awaitScopedBundles()
                 removeDeletedPatchesFromSavedSelection()
-                pruneSelectionForAvailability(
-                    bundleInfoFlowInternal.value,
-                    prefs.disablePatchVersionCompatCheck.get()
-                )
+                pruneSelectionForAvailability(scoped.bundles, scoped.allowIncompatible)
             }
             loadOptionsFromRepository()
         }
     }
 
     init {
-        invalidateSelectedAppInfo()
-        profileId?.let(::loadProfileConfiguration)
-        viewModelScope.launch(Dispatchers.Main) {
+        val initialPreview = invalidateSelectedAppInfo()
+        profileId?.let { loadProfileConfiguration(it, initialPreview) }
+        val installedAppLoadJob = viewModelScope.launch(Dispatchers.Main) {
             val packageInfo = async(Dispatchers.IO) { pm.getPackageInfo(packageName) }
             val installedAppDeferred =
                 async(Dispatchers.IO) { installedAppRepository.get(packageName) }
@@ -440,15 +620,22 @@ class SelectedAppInfoViewModel(
                     ) to installedApp
                 }
             if (profileId == null && input.patches != null) {
+                // The scope collector prunes legacy history independently of recommendations.
+                // Apply saved choices afterwards so its first pass cannot erase explicit empty bundles.
+                awaitScopedBundles()
                 val payload = inputSelectionPayload
-                    ?: installedApp?.takeIf { it.installType == InstallType.SAVED }?.selectionPayload
+                    // The installed package can have its own saved entry alongside the selected variant.
+                    ?: installedApp?.takeIf {
+                        it.installType == InstallType.SAVED && (sourceEntryKey == null || it.currentPackageName == sourceEntryKey)
+                    }?.selectionPayload
                 if (payload != null) {
-                    applySavedSelectionPayload(payload)
+                    applySavedSelectionPayload(payload, input.patches).join()
                 } else {
                     loadOptionsFromRepository()
                 }
             }
         }
+        savedConfigurationLoadJob = installedAppLoadJob.takeIf { profileId == null && input.patches != null }
 
         allowUniversalPatches = prefs.disableUniversalPatchCheck.getBlocking()
 
@@ -459,23 +646,28 @@ class SelectedAppInfoViewModel(
             selectedAppState
                 .flatMapLatest { app ->
                     bundleRepository.scopedBundleInfoFlow(app.packageName, app.version, app.versionCode, app)
+                        .map { app to it }
                 }
-                .combine(allowUniversalFlow.distinctUntilChanged()) { bundles, allowUniversal ->
-                    allowUniversal to bundles
+                .combine(allowUniversalFlow.distinctUntilChanged()) { (app, bundles), allowUniversal ->
+                    Triple(app, bundles, allowUniversal)
                 }
-                .combine(prefs.disablePatchVersionCompatCheck.flow) { (allowUniversal, bundles), allowIncompatible ->
-                    Triple(allowUniversal, bundles, allowIncompatible)
+                .combine(prefs.disablePatchVersionCompatCheck.flow) { scoped, allowIncompatible ->
+                    scoped to allowIncompatible
                 }
-                .collect { (allowUniversal, bundles, allowIncompatible) ->
+                .collect { (scoped, allowIncompatible) ->
+                    val (app, bundles, allowUniversal) = scoped
                     allowUniversalPatches = allowUniversal
                     val visibleBundles = if (allowUniversal) {
                         bundles
                     } else {
                         bundles.map(PatchBundleInfo.Scoped::withoutUniversalPatches)
                     }
+                    scopedPatchConfiguration.value = null
                     bundleInfoFlowInternal.value = visibleBundles
+                    validateBundleRecommendation(visibleBundles)
                     removeDeletedPatchesFromSavedSelection()
                     pruneSelectionForAvailability(visibleBundles, allowIncompatible)
+                    scopedPatchConfiguration.value = ScopedPatchConfiguration(app, visibleBundles, allowIncompatible)
                 }
         }
 
@@ -531,8 +723,9 @@ class SelectedAppInfoViewModel(
                 prefs.disableSelectionWarning.flow.distinctUntilChanged().collect { allowCustomSelection ->
                     if (allowCustomSelection) {
                         if (selectionState is SelectionState.Customized) return@collect
-                        val previous = selectionRepository.getSelection(packageName)
+                        val (previous, builds) = selectionRepository.getPickerSelection(packageName)
                         if (previous.values.sumOf { it.size } == 0) return@collect
+                        editedBuilds = builds
                         selectionState = SelectionState.Customized(previous)
                         pruneSelectionForAvailability(
                             bundleInfoFlowInternal.value,
@@ -568,6 +761,7 @@ class SelectedAppInfoViewModel(
     }
 
     private fun clearSelectionState() {
+        editedBuilds = emptyMap()
         rememberedBundleSelections.clear()
         if (selectionState is SelectionState.Customized) {
             selectionState = SelectionState.Default
@@ -575,10 +769,11 @@ class SelectedAppInfoViewModel(
     }
 
     private fun clearSelectionForBundle(bundleUid: Int) {
+        editedBuilds = editedBuilds - bundleUid
         rememberedBundleSelections.remove(bundleUid)
         val current = selectionState
         if (current !is SelectionState.Customized) return
-        if (bundleUid !in current.patchSelection) return
+        if (bundleUid !in current.patchSelection && current.recommendationBundleUid != bundleUid) return
         val updated = current.patchSelection
             .filterKeys { it != bundleUid }
         selectionState = if (updated.isEmpty()) SelectionState.Default else SelectionState.Customized(updated)
@@ -586,37 +781,43 @@ class SelectedAppInfoViewModel(
 
     private fun handleOptionsResetEvent(event: OptionsResetEvent) {
         if (!persistConfiguration) return
+        optionResetScopes = when (event) {
+            OptionsResetEvent.All -> emptySet()
+            is OptionsResetEvent.Package -> if (event.packageName == packageName) emptySet() else optionResetScopes
+            is OptionsResetEvent.Bundle -> optionResetScopes.filterNotTo(mutableSetOf()) { it.first == event.bundleUid }
+        }
+        fun remaining(payload: PatchProfilePayload?) = when (event) {
+            OptionsResetEvent.All -> null
+            is OptionsResetEvent.Package -> payload.takeUnless { event.packageName == packageName }
+            is OptionsResetEvent.Bundle -> payload?.bundles?.filterNot { it.bundleUid == event.bundleUid }
+                ?.takeIf { it.isNotEmpty() }?.let { PatchProfilePayload(it) }
+        }
+        uneditedOptions = remaining(uneditedOptions)
+        pendingMorpheOptions = remaining(pendingMorpheOptions)
+        // A reset can drop the last deferred file without changing any visible option.
         when (event) {
-            OptionsResetEvent.All -> if (options.isNotEmpty()) {
-                replaceOptions(emptyMap())
-            }
-
-            is OptionsResetEvent.Package -> if (event.packageName == packageName && options.isNotEmpty()) {
-                replaceOptions(emptyMap())
-            }
-
-            is OptionsResetEvent.Bundle -> {
-                if (event.bundleUid in options) {
-                    replaceOptions(options.filterKeys { it != event.bundleUid })
-                }
-            }
+            OptionsResetEvent.All -> replaceOptions(emptyMap())
+            is OptionsResetEvent.Package -> if (event.packageName == packageName) replaceOptions(emptyMap())
+            is OptionsResetEvent.Bundle -> replaceOptions(options.filterKeys { it != event.bundleUid })
         }
     }
 
-    private fun loadProfileConfiguration(id: Int) {
-        viewModelScope.launch(Dispatchers.Default) {
+    private fun loadProfileConfiguration(id: Int, initialPreview: Job) {
+        profileLoadJob = viewModelScope.launch(Dispatchers.Default) {
+            // Do not scope or auto-launch a profile on the existence of a reference alone.
+            initialPreview.join()
+            if (initialPreview.isCancelled) return@launch
             bundleRepository.awaitReady()
             val profile = patchProfileRepository.getProfile(id) ?: run {
                 withContext(Dispatchers.Main) {
                     app.toast(app.getString(R.string.patch_profile_launch_error))
                 }
-                autoLaunchProfilePatcher = false
-                autoPatchProfile = false
+                markProfileAutoLaunchConsumed()
                 return@launch
             }
-            autoPatchProfile = profile.autoPatch && !profile.apkPath.isNullOrBlank()
             profile.installerToken?.let { storedToken ->
                 withContext(Dispatchers.Main) {
+                    if (patchModeInitialized) return@withContext
                     selectPatchMode(
                         installerTokenMatchesPatchMode(
                             installerManager.parseToken(storedToken),
@@ -628,9 +829,7 @@ class SelectedAppInfoViewModel(
 
             val sourcesList = bundleRepository.sources.first()
             val bundleInfoSnapshot = bundleRepository.bundleInfoFlow.first()
-            val signatureMap = bundleInfoSnapshot.mapValues { (_, info) ->
-                info.patches.map { it.name.trim().lowercase() }.toSet()
-            }
+            val signatureMap = bundleInfoSnapshot.toSignatureMap()
             val remappedPayload = profile.payload.remapLocalBundles(sourcesList, signatureMap)
             val workingProfile = if (remappedPayload === profile.payload) profile else profile.copy(payload = remappedPayload)
 
@@ -642,58 +841,61 @@ class SelectedAppInfoViewModel(
                         apkPath = profile.apkPath,
                         apkVersion = profile.apkVersion,
                         useSelectedApkVersion = profile.useSelectedApkVersion
-                    )
+                    ),
+                    selectedApp = selectedAppState.value
                 )
                 .first()
                 .associateBy { it.uid }
-            val allowUniversal = prefs.disableUniversalPatchCheck.get()
-            if (!allowUniversal) {
-                val universalPatchNamesByUid = bundleInfoSnapshot.mapValues { (_, info) ->
-                    info.patches
-                        .asSequence()
-                        .filter { it.compatiblePackages == null }
-                        .mapTo(mutableSetOf()) { it.name.trim().lowercase() }
-                }
-                val containsUniversal = workingProfile.payload.bundles.any { bundle ->
-                    val info = scopedBundles[bundle.bundleUid]
-                    val universalNames = universalPatchNamesByUid[bundle.bundleUid].orEmpty()
-                    bundle.patches.any { patchName ->
-                        val normalized = patchName.trim().lowercase()
-                        val matchesScoped = info?.patches?.any {
-                            it.name.equals(patchName, true) && it.compatiblePackages == null
-                        } == true
-                        matchesScoped || universalNames.contains(normalized)
-                    }
-                }
-                if (containsUniversal) {
-                    autoLaunchProfilePatcher = false
-                    withContext(Dispatchers.Main) {
-                        app.toast(
-                            app.getString(
-                                R.string.universal_patches_profile_blocked_description,
-                                app.getString(R.string.universal_patches_safeguard)
-                            )
+            val sources = sourcesList.associateBy { it.uid }
+            if (!prefs.disableUniversalPatchCheck.get() &&
+                workingProfile.payload.launchAvailability(sources, scopedBundles, bundleInfoSnapshot).containsUniversalPatches
+            ) {
+                markProfileAutoLaunchConsumed()
+                withContext(Dispatchers.Main) {
+                    app.toast(
+                        app.getString(
+                            R.string.universal_patches_profile_blocked_description,
+                            app.getString(R.string.universal_patches_safeguard)
                         )
-                    }
-                    return@launch
+                    )
                 }
+                return@launch
             }
 
-            val sources = sourcesList.associateBy { it.uid }
-            val configuration = workingProfile.toConfiguration(scopedBundles, sources)
-            val selection = configuration.selection.takeUnless { it.isEmpty() }
-
-            updateConfiguration(
-                selection,
-                configuration.options,
-                persistState = false,
-                filterOptions = false
-            ).join()
+            // A manual replacement satisfies the chooser, not the profile's automatic patch request.
+            autoPatchProfile = profile.autoPatch && autoLaunchProfilePatcher && !requiresSourceSelection &&
+                (selectedApp as? SelectedApp.Local)?.temporary == false && !profile.apkPath.isNullOrBlank()
+            val configuration = remappedPayload.toConfiguration(scopedBundles, sources, forPicker = true)
+            // Refresh profile metadata and warnings, but don't replay the original options over
+            // Required Options edits when Android restores the task during APK replacement.
+            val edits = profilePickerEdits
+            if (edits == null) {
+                val initialization = updateConfiguration(
+                    configuration.selectionForLaunch,
+                    configuration.options,
+                    persistState = false,
+                    filterOptions = false,
+                    deferredOptions = configuration.pendingOptions,
+                    storedOptions = configuration.storedOptions
+                )
+                initialization.join()
+                if (initialization.isCancelled) return@launch
+            } else withContext(Dispatchers.Main) {
+                selectionState = edits.selection
+                (edits.selection as? SelectionState.Customized)?.patchSelection?.let(::rememberBundleSelections)
+                editedBuilds = edits.builds
+                optionResetScopes = edits.resets.flatMapTo(mutableSetOf()) { (uid, builds) ->
+                    builds.map { uid to it }
+                }
+                pendingMorpheOptions = edits.pendingJson?.let { json.decodeFromString<PatchProfilePayload>(it) }
+                replaceOptions(options)
+                scopedPatchConfiguration.value?.takeIf(::isCurrentPatchConfiguration)?.let { restorePendingOptions(it.bundles) }
+            }
 
             _profileLaunchState.value = ProfileLaunchState(
                 profile = workingProfile,
-                selection = selection,
-                options = configuration.options,
+                selection = (selectionState as? SelectionState.Customized)?.patchSelection,
+                options = options,
                 missingBundles = configuration.missingBundles,
                 changedBundles = configuration.changedBundles
             )
@@ -711,43 +913,39 @@ class SelectedAppInfoViewModel(
         }
     }
 
-    private fun applySavedSelectionPayload(payload: PatchProfilePayload) {
-        val hasPayloadOptions = payload.bundles.any { it.options.isNotEmpty() }
-        viewModelScope.launch(Dispatchers.Default) {
+    private fun applySavedSelectionPayload(payload: PatchProfilePayload, applied: PatchSelection): Job {
+        return viewModelScope.launch(Dispatchers.Default) {
             bundleRepository.awaitReady()
             val sourcesList = bundleRepository.sources.first()
             val bundleInfoSnapshot = bundleRepository.bundleInfoFlow.first()
-            val signatureMap = bundleInfoSnapshot.mapValues { (_, info) ->
-                info.patches.map { it.name.trim().lowercase() }.toSet()
-            }
+            val signatureMap = bundleInfoSnapshot.toSignatureMap()
             val remappedPayload = payload.remapLocalBundles(sourcesList, signatureMap)
-            val scopedBundles = bundleRepository
-                .scopedBundleInfoFlow(packageName, desiredVersion)
-                .first()
-                .associateBy { it.uid }
             val sources = sourcesList.associateBy { it.uid }
-            val config = PatchProfile(
-                uid = 0,
-                name = "",
-                packageName = packageName,
-                appVersion = desiredVersion,
-                apkPath = null,
-                apkSourcePath = null,
-                apkVersion = null,
-                useSelectedApkVersion = false,
-                autoPatch = false,
-                installerToken = null,
-                autoInstall = false,
-                createdAt = 0L,
-                payload = remappedPayload
-            ).toConfiguration(scopedBundles, sources)
-            val selection = config.selection.takeUnless { it.isEmpty() }
-            val resolvedOptions = if (hasPayloadOptions) config.options else emptyMap()
+            val config: PatchProfileConfiguration
+            while (true) {
+                val target = selectedAppState.value
+                val scopedBundles = bundleRepository
+                    .scopedBundleInfoFlow(packageName, target.version, target.versionCode, target)
+                    .first().associateBy { it.uid }
+                val restored = remappedPayload.manualRepatchConfiguration(
+                    packageName, applied, scopedBundles, sources,
+                    prefs.disableUniversalPatchCheck.get(), prefs.disablePatchVersionCompatCheck.get(),
+                ) { optionsRepository.storedOptionPayload(packageName) }
+                if (target != selectedAppState.value) continue
+                config = restored
+                break
+            }
+            val selection = config.selectionForLaunch
+            if (config.missingBundles.isNotEmpty() && selection.isNullOrEmpty()) {
+                withContext(Dispatchers.Main) { app.toast(app.getString(R.string.no_patches_selected)) }
+            }
             updateConfiguration(
                 selection,
-                resolvedOptions,
+                config.options,
                 persistState = false,
-                filterOptions = false
+                filterOptions = false,
+                deferredOptions = config.pendingOptions,
+                storedOptions = config.storedOptions
             ).join()
         }
     }
@@ -757,7 +955,7 @@ class SelectedAppInfoViewModel(
         val currentState = selectionState as? SelectionState.Customized ?: return
         val availablePatches = bundleRepository.allBundlesInfoFlow.first()
             .mapValues { (_, bundle) ->
-                bundle.patches.mapTo(mutableSetOf()) { it.name }
+                bundle.patches.flatMapTo(mutableSetOf()) { it.formerMorpheIds + listOfNotNull(it.name, it.legacyMorpheName) }
             }
         val removedPatchesByBundle = currentState.patchSelection.mapValues { (bundleUid, selectedPatches) ->
             val available = availablePatches[bundleUid].orEmpty()
@@ -775,7 +973,7 @@ class SelectedAppInfoViewModel(
                 ?.let { bundleUid to it }
         }.toMap()
 
-        selectionState = SelectionState.Customized(cleanedSelection)
+        selectionState = currentState.copy(patchSelection = cleanedSelection)
         replaceOptions(
             options.mapNotNull { (bundleUid, patchOptions) ->
                 val removedForBundle = removedPatchesByBundle[bundleUid].orEmpty()
@@ -796,53 +994,14 @@ class SelectedAppInfoViewModel(
 
         val currentState = selectionState
         if (currentState is SelectionState.Customized) {
-            val available = bundles.associate { bundle ->
-                bundle.uid to bundle.patchSequence(allowIncompatible).map { it.name }.toSet()
-            }
-            val filteredSelection = buildMap<Int, Set<String>> {
-                currentState.patchSelection.forEach { (bundleUid, patches) ->
-                    val allowed = available[bundleUid]
-                    if (allowed == null) {
-                        put(bundleUid, patches)
-                        return@forEach
-                    }
-                    val kept = patches.filter { it in allowed }.toSet()
-                    if (kept.isNotEmpty()) put(bundleUid, kept)
-                }
-            }
-            if (filteredSelection != currentState.patchSelection) {
-                val hadSelectedBefore = currentState.patchSelection.values.any { it.isNotEmpty() }
-                selectionState = if (filteredSelection.isEmpty() && hadSelectedBefore) {
-                    SelectionState.Default
-                } else {
-                    SelectionState.Customized(filteredSelection)
-                }
-            }
+            selectionState = currentState.forPickerAvailability(
+                bundles, allowIncompatible, installerTypeFor(usingMountInstall), patchAvailabilityEnabled,
+                shouldRemoveGmsCore(usingMountInstall), preferredBundleUidFlow.value, preferredBundleOverrideFlow.value,
+            )
         }
 
-        val autoRecommendationMode =
-            preferredBundleUidFlow.value == null &&
-                preferredBundleOverrideFlow.value.isNullOrBlank()
-        val currentSelectionState = selectionState
-        if (autoRecommendationMode && currentSelectionState is SelectionState.Customized) {
-            val hasAnySelectablePatch = currentSelectionState
-                .patches(
-                    bundles,
-                    allowIncompatible,
-                    installerTypeFor(usingMountInstall),
-                    patchAvailabilityEnabled,
-                    shouldRemoveGmsCore(usingMountInstall)
-                )
-                .values
-                .any { it.isNotEmpty() }
-            if (!hasAnySelectablePatch && currentSelectionState.patchSelection.keys.all { uid ->
-                    bundles.any { it.uid == uid }
-                }) {
-                selectionState = SelectionState.Default
-            }
-        }
-
-        val filteredOptions = options.filtered(bundles)
+        restorePendingOptions(bundles)
+        val filteredOptions = options.mergePickerEdits(options, bundles)
         if (filteredOptions != options) {
             replaceOptions(filteredOptions)
         }
@@ -872,37 +1031,50 @@ class SelectedAppInfoViewModel(
     var universalFallbackDialogSuggestedVersion by mutableStateOf<String?>(null)
         private set
 
+    internal var applyingSource by mutableStateOf(false)
+        private set
+
+    private fun releaseRejectedStorageInput(local: SelectedApp.Local?) {
+        if (local == null || !local.temporary) return
+        val path = local.file.absolutePath
+        if (path !in temporaryLocalCleanupPaths || path == (selectedApp as? SelectedApp.Local)?.file?.absolutePath ||
+            path == universalFallbackDialogSubject?.file?.absolutePath ||
+            path == nonSuggestedVersionDialogSubject?.file?.absolutePath
+        ) return
+        if (local.file.delete() || !local.file.exists()) temporaryLocalCleanupPaths.remove(path)
+    }
+
     fun dismissNonSuggestedVersionDialog() {
+        val local = nonSuggestedVersionDialogSubject
         nonSuggestedVersionDialogSubject = null
         nonSuggestedVersionDialogSuggestedVersion = null
         nonSuggestedVersionDialogSuggestedVersionCodes = emptySet()
         nonSuggestedVersionDialogRequiresUniversalEnabled = false
+        releaseRejectedStorageInput(local)
     }
 
     fun dismissUniversalFallbackDialog() {
+        val local = universalFallbackDialogSubject
         universalFallbackDialogSubject = null
         universalFallbackDialogSuggestedVersion = null
+        releaseRejectedStorageInput(local)
     }
 
     fun continueWithUniversalFallbackSelection() {
         val local = universalFallbackDialogSubject ?: return
-        dismissUniversalFallbackDialog()
+        if (applyingSource) return
+        // Detach without deleting: the promotion now owns this pending decision.
+        universalFallbackDialogSubject = null
+        universalFallbackDialogSuggestedVersion = null
         dismissNonSuggestedVersionDialog()
-        selectBundleRecommendation(null, null)
-        selectedApp = local
-        dismissSourceSelector()
-    }
-
-    suspend fun awaitOptions(): Options {
-        optionsLoadJob?.join()
-        return options
+        launchSourcePick(applying = true) { approveStorageApk(local) }
     }
 
     var showSourceSelector by mutableStateOf(requiresSourceSelection)
         private set
-    private var pluginAction: Pair<LoadedDownloaderPlugin, Job>? by mutableStateOf(null)
-    private var helperAction: Pair<ApkDownloadHelperContract.Helper, Job>? by mutableStateOf(null)
-    val activePluginAction get() = pluginAction?.first?.id ?: helperAction?.first?.id
+    private var sourcePick: Job? = null
+    var activePluginAction by mutableStateOf<String?>(null)
+        private set
     private var launchedActivity by mutableStateOf<CompletableDeferred<ActivityResult>?>(null)
     private val launchActivityChannel = Channel<Intent>()
     val launchActivityFlow = launchActivityChannel.receiveAsFlow()
@@ -939,23 +1111,51 @@ class SelectedAppInfoViewModel(
     }
 
     fun showSourceSelector() {
-        dismissSourceSelector()
+        if (!cancelSourcePick()) return
+        if (selectedApp is SelectedApp.Local) markProfileAutoLaunchConsumed()
         showSourceSelector = true
     }
 
     fun requestLocalSelection() {
+        if (!cancelSourcePick()) return
         storageSelectionChannel.trySend(Unit)
     }
 
-    private fun cancelPluginAction() {
-        pluginAction?.second?.cancel()
-        helperAction?.second?.cancel()
-        pluginAction = null
-        helperAction = null
+    internal fun cancelSourcePick(): Boolean {
+        if (applyingSource) return false
+        val previous = sourcePick
+        sourcePick = null
+        activePluginAction = null
+        previous?.cancel()
+        return true
+    }
+
+    // All source actions start on Main. Register ownership before an immediate launch can finish.
+    private fun launchSourcePick(
+        id: String? = null,
+        applying: Boolean = false,
+        action: suspend CoroutineScope.() -> Unit
+    ) {
+        if (!cancelSourcePick()) return
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                action()
+            } finally {
+                if (sourcePick === coroutineContext[Job]) {
+                    sourcePick = null
+                    applyingSource = false
+                    activePluginAction = null
+                }
+            }
+        }
+        sourcePick = job
+        applyingSource = applying
+        activePluginAction = id
+        job.start()
     }
 
     fun dismissSourceSelector() {
-        cancelPluginAction()
+        if (!cancelSourcePick()) return
         showSourceSelector = false
     }
 
@@ -967,8 +1167,8 @@ class SelectedAppInfoViewModel(
             return
         }
 
-        viewModelScope.launch {
-            when (val loadResult = withContext(Dispatchers.IO) { loadLocalApk(uri) }) {
+        launchSourcePick {
+            when (val loadResult = loadLocalApk(uri)) {
                 is LocalApkLoadResult.Success -> handleSelectedStorageApk(loadResult.app)
                 LocalApkLoadResult.InvalidType -> {
                     app.toast(app.getString(R.string.selected_file_not_supported_apk))
@@ -995,8 +1195,8 @@ class SelectedAppInfoViewModel(
             return
         }
 
-        viewModelScope.launch {
-            when (val loadResult = withContext(Dispatchers.IO) { loadLocalApk(file) }) {
+        launchSourcePick {
+            when (val loadResult = loadLocalApk(file)) {
                 is LocalApkLoadResult.Success -> handleSelectedStorageApk(loadResult.app)
                 LocalApkLoadResult.InvalidType -> {
                     app.toast(app.getString(R.string.selected_file_not_supported_apk))
@@ -1015,80 +1215,148 @@ class SelectedAppInfoViewModel(
         }
     }
 
-    private suspend fun handleSelectedStorageApk(local: SelectedApp.Local) {
+    internal val architectureCheck = ApkArchitectureCheck(app.cacheDir)
+
+    private suspend fun handleSelectedStorageApk(staged: SelectedApp.Local) {
+        try {
+            if (profileId != null && staged.packageName != packageName) {
+                app.toast(app.getString(R.string.failed_to_load_apk))
+                if (requiresSourceSelection && selectedApp is SelectedApp.Search) showSourceSelector = true
+                return
+            }
+            if (!architectureCheck.confirm(staged.file)) {
+                if (requiresSourceSelection && selectedApp is SelectedApp.Search) showSourceSelector = true
+                return
+            }
+            assessStorageApk(staged)
+        } finally {
+            releaseRejectedStorageInput(staged)
+        }
+    }
+
+    private suspend fun approveStorageApk(staged: SelectedApp.Local) {
+        // Never move a restored selection, a durable file, or an input handed to another owner.
+        if (!staged.temporary || staged.file.parentFile != splitWorkspace ||
+            staged.file.absolutePath !in temporaryLocalCleanupPaths ||
+            staged.file.absolutePath == (selectedApp as? SelectedApp.Local)?.file?.absolutePath
+        ) return
+        var moved: File? = null
+        applyingSource = true
+        try {
+            val approved = staged.file.promoteApprovedInput(storageInputDir, "profile_input-") { moved = it }
+            currentCoroutineContext().ensureActive()
+            clearBundleVersionOverride()
+            selectedApp = staged.copy(file = approved)
+            moved = null
+            showSourceSelector = false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: java.io.IOException) {
+            currentCoroutineContext().ensureActive()
+            app.toast(app.getString(R.string.failed_to_load_apk))
+            if (requiresSourceSelection && selectedApp is SelectedApp.Search) showSourceSelector = true
+        } finally {
+            applyingSource = false
+            moved?.delete()
+            releaseRejectedStorageInput(staged)
+        }
+    }
+
+    private suspend fun assessStorageApk(local: SelectedApp.Local) {
         val assessment = bundleRepository.assessVersionSelection(
             local.packageName,
             local.version,
-            local.versionCode
+            local.versionCode,
+            local
         )
+        currentCoroutineContext().ensureActive()
+        // A new assessment supersedes either warning, including another of the same kind.
+        dismissUniversalFallbackDialog()
+        dismissNonSuggestedVersionDialog()
         if (!assessment.isAllowed) {
-            if (assessment.canContinueWithUniversalFallback) {
+            val missingBuildMessage = app.noPatchesForBuild(assessment.missingBuild)
+            if (missingBuildMessage != null) {
+                app.toast(missingBuildMessage)
+            } else if (assessment.canContinueWithUniversalFallback) {
                 universalFallbackDialogSubject = local
                 universalFallbackDialogSuggestedVersion = assessment.suggestedVersion
-                dismissNonSuggestedVersionDialog()
             } else {
                 nonSuggestedVersionDialogSubject = local
                 nonSuggestedVersionDialogSuggestedVersion = assessment.suggestedVersion
                 nonSuggestedVersionDialogSuggestedVersionCodes = assessment.suggestedVersionCodes
                 nonSuggestedVersionDialogRequiresUniversalEnabled =
                     assessment.requiresUniversalPatchesEnabled
-                dismissUniversalFallbackDialog()
             }
 
-            dismissSourceSelector()
+            showSourceSelector = false
             return
         }
 
-        dismissUniversalFallbackDialog()
-        dismissNonSuggestedVersionDialog()
-        selectBundleRecommendation(null, null)
-        selectedApp = local
-        dismissSourceSelector()
+        approveStorageApk(local)
     }
 
-    private suspend fun loadLocalApk(uri: Uri): LocalApkLoadResult =
-        app.contentResolver.openInputStream(uri)?.use { stream ->
-            storageInputDir.listFiles()
-                ?.filter { it.name.startsWith("profile_input.") }
-                ?.forEach(File::delete)
-            val extension = resolveExtension(uri)
-            if (extension.isBlank()) return@use LocalApkLoadResult.InvalidType
-            val sanitized = extension.lowercase(Locale.ROOT).takeIf { it.matches(Regex("^[a-z0-9]{1,10}$")) }
-                ?: "apk"
-            val storageInputFile = File(storageInputDir, "profile_input.$sanitized").apply { delete() }
-            Files.copy(stream, storageInputFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            resolvePackageInfo(storageInputFile)?.let { packageInfo ->
-                SelectedApp.Local(
-                    packageName = packageInfo.packageName,
-                    version = packageInfo.versionName ?: "",
-                    file = storageInputFile,
-                    temporary = true,
-                    versionCode = pm.getVersionCode(packageInfo)
-                )
-            }?.let(LocalApkLoadResult::Success) ?: LocalApkLoadResult.Failed
-        } ?: LocalApkLoadResult.Failed
+    private suspend fun loadLocalApk(uri: Uri): LocalApkLoadResult = loadLocalApk(
+        extension = { resolveExtension(uri) },
+        open = { app.contentResolver.openInputStream(uri) }
+    )
 
-    private suspend fun loadLocalApk(file: File): LocalApkLoadResult {
-        if (!file.exists()) return LocalApkLoadResult.Failed
-        storageInputDir.listFiles()
-            ?.filter { it.name.startsWith("profile_input.") }
-            ?.forEach(File::delete)
-        val extension = file.extension.lowercase(Locale.ROOT)
-            .takeIf { it in APK_FILE_EXTENSIONS }
-            ?: "apk"
-        val sanitized = extension.lowercase(Locale.ROOT).takeIf { it.matches(Regex("^[a-z0-9]{1,10}$")) }
-            ?: "apk"
-        val storageInputFile = File(storageInputDir, "profile_input.$sanitized").apply { delete() }
-        Files.copy(file.toPath(), storageInputFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        return resolvePackageInfo(storageInputFile)?.let { packageInfo ->
-            SelectedApp.Local(
-                packageName = packageInfo.packageName,
-                version = packageInfo.versionName ?: "",
-                file = storageInputFile,
-                temporary = true,
-                versionCode = pm.getVersionCode(packageInfo)
-            )
-        }?.let(LocalApkLoadResult::Success) ?: LocalApkLoadResult.Failed
+    private suspend fun loadLocalApk(file: File): LocalApkLoadResult = loadLocalApk(
+        extension = { file.extension.lowercase(Locale.ROOT).takeIf { it in APK_FILE_EXTENSIONS } ?: "apk" },
+        open = { file.inputStream() }
+    )
+
+    private suspend fun loadLocalApk(
+        extension: () -> String,
+        open: () -> InputStream?
+    ): LocalApkLoadResult {
+        // A failed replacement must not overwrite the current selection or another pending pick.
+        var pending: File? = null
+        try {
+            val result = withContext(Dispatchers.IO) {
+                val suffix = extension()
+                if (suffix.isBlank()) return@withContext LocalApkLoadResult.InvalidType
+                val staged = File.createTempFile("profile_input-", ".$suffix", splitWorkspace)
+                pending = staged
+                val stream = open() ?: return@withContext LocalApkLoadResult.Failed
+                stream.use { input -> staged.outputStream().use { input.copyInstallPayloadTo(it) } }
+
+                val checkCancelled = coroutineContext::ensureActive
+                val source = staged.materializeStagedInput(splitWorkspace)
+                pending = source
+                val input = SplitApkPreparer.prepareLocalInput(
+                    source = source,
+                    workspace = splitWorkspace,
+                    checkCancelled = checkCancelled,
+                    moveStagedCopy = true,
+                    readPackage = pm::getPatchInputInfo
+                ) ?: return@withContext LocalApkLoadResult.Failed
+                pending = input.file
+                val info = input.standalonePackage ?: SplitArchiveDisplayResolver.resolvePackageInfo(
+                    input.file, splitWorkspace, pm, checkCancelled
+                ) ?: return@withContext LocalApkLoadResult.Failed
+                checkCancelled()
+                LocalApkLoadResult.Success(
+                    SelectedApp.Local(
+                        packageName = info.packageName,
+                        version = info.versionName.orEmpty(),
+                        file = input.file,
+                        temporary = true,
+                        versionCode = pm.getVersionCode(info)
+                    )
+                )
+            }
+            if (result is LocalApkLoadResult.Success) {
+                trackTemporaryLocalCleanup(result.app)
+                pending = null
+            }
+            return result
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return LocalApkLoadResult.Failed
+        } finally {
+            pending?.delete()
+        }
     }
 
     private fun resolveExtension(uri: Uri): String {
@@ -1097,24 +1365,26 @@ class SelectedAppInfoViewModel(
         return resolveSupportedApkExtension(document?.name, mime).orEmpty()
     }
 
-    private suspend fun resolvePackageInfo(file: File): PackageInfo? =
-        resolveLocalPackageInfo(file).packageInfo
-
-    private suspend fun resolveLocalPackageInfo(file: File): PackageInfoResolution {
+    private suspend fun resolveLocalPackageInfo(file: File, preview: Lazy<File>? = null): PackageInfoResolution {
         if (!file.exists()) return PackageInfoResolution(null)
+        fun readPackage() = if (preview == null) pm.getPatchInputInfo(file)
+            else pm.getPreviewInputInfo(file) { preview.value }
         val hasApkExtension = file.extension.equals("apk", ignoreCase = true)
         if (hasApkExtension) {
-            pm.getPatchInputInfo(file)?.let { return PackageInfoResolution(it) }
+            readPackage()?.let { return PackageInfoResolution(it) }
         }
         if (!SplitApkPreparer.isSplitArchive(file)) {
             return PackageInfoResolution(
-                if (hasApkExtension) null else pm.getPatchInputInfo(file)
+                if (hasApkExtension) null else readPackage()
             )
         }
 
         val resolved = runCatching {
             SplitArchiveDisplayResolver.resolve(file, splitWorkspace, app, pm)
-        }.getOrNull()
+        }.getOrElse { error ->
+            if (error is CancellationException) throw error
+            null
+        }
         if (resolved != null) {
             return PackageInfoResolution(
                 packageInfo = resolved.packageInfo,
@@ -1123,7 +1393,7 @@ class SelectedAppInfoViewModel(
             )
         }
 
-        return PackageInfoResolution(pm.getPatchInputInfo(file))
+        return PackageInfoResolution(readPackage())
     }
 
     private data class PackageInfoResolution(
@@ -1139,33 +1409,83 @@ class SelectedAppInfoViewModel(
     }
 
     fun selectDownloadedApp(downloadedApp: DownloadedApp) {
-        cancelPluginAction()
-        viewModelScope.launch {
-            val result = runCatching {
-                val apkFile = downloadedAppRepository.getApkFileForApp(downloadedApp)
-                withContext(Dispatchers.IO) {
-                    downloadedAppRepository.get(
-                        downloadedApp.packageName,
-                        downloadedApp.version,
-                        markUsed = true
-                    )
+        launchSourcePick {
+            var pending: File? = null
+            try {
+                // The download owner can become a pool reference or disappear during approval.
+                // Confirm and retain the same private copy without blocking cleanup on the dialog.
+                val staged = withContext(Dispatchers.IO) {
+                    CacheCleanupGuard.withCacheInUse {
+                        val source = downloadedAppRepository.getApkFileForApp(downloadedApp)
+                        val copy = File.createTempFile("download_input-", ".${source.extension}", splitWorkspace)
+                        pending = copy
+                        source.inputStream().use { input ->
+                            copy.outputStream().use { input.copyInstallPayloadTo(it) }
+                        }
+                        val info = SplitArchiveDisplayResolver.resolvePackageInfo(
+                            copy, splitWorkspace, pm, coroutineContext::ensureActive
+                        )
+                        check(info?.packageName == downloadedApp.packageName && downloadedApp.packageName == packageName) {
+                            "Invalid downloaded APK for $packageName"
+                        }
+                        // Publish the validated build up front so preview cannot change the target during submission.
+                        SelectedApp.Local(
+                            packageName = info.packageName,
+                            version = info.versionName?.takeUnless(String::isNullOrBlank) ?: downloadedApp.version,
+                            file = copy,
+                            temporary = true,
+                            versionCode = pm.getVersionCode(info)
+                        )
+                    }
                 }
-                SelectedApp.Local(
-                    packageName = downloadedApp.packageName,
-                    version = downloadedApp.version,
-                    file = apkFile,
-                    temporary = false
-                )
-            }
-
-            result.onSuccess { local ->
-                selectedApp = local
-                dismissSourceSelector()
-            }.onFailure { throwable ->
-                Log.e(TAG, "Failed to select downloaded app", throwable)
+                if (!architectureCheck.confirm(staged.file)) return@launchSourcePick
+                ensureActive()
+                if (sourcePick !== coroutineContext[Job]) return@launchSourcePick
+                // Room can commit before it resumes us. Keep this picker until publication finishes.
+                applyingSource = true
+                val approved = staged.file.promoteApprovedInput(storageInputDir, "download_input-") { pending = it }
+                check(downloadedAppRepository.markUsedIfCurrent(downloadedApp, approved)) {
+                    "Downloaded APK changed during selection"
+                }
+                ensureActive()
+                replaceSelection(staged.copy(file = approved), downloaded = true)
+                pending = null
+                showSourceSelector = false
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                ensureActive()
+                Log.e(TAG, "Failed to select downloaded app", error)
                 app.toast(app.getString(R.string.failed_to_load_apk))
+            } finally {
+                pending?.delete()
             }
         }
+    }
+
+    private fun validateBundleRecommendation(bundles: List<PatchBundleInfo.Scoped>) {
+        val uid = preferredBundleUidFlow.value ?: return
+        val bundle = bundles.firstOrNull { it.uid == uid }
+        val patches = bundle?.appSpecificRecommendationPatches(packageName).orEmpty()
+        if (bundle == null || patches.isEmpty()) {
+            selectBundleRecommendation(null, null)
+            return
+        }
+
+        val override = preferredBundleOverrideFlow.value
+        val targetsAllVersions = preferredBundleAllVersionsFlow.value
+        if ((override != null || targetsAllVersions) &&
+            !bundle.collectBundleSupport(packageName, patches).allowsRecommendation(override, targetsAllVersions)
+        ) {
+            savedStateHandle["preferred_bundle_override"] = null
+            savedStateHandle["preferred_bundle_all_versions"] = false
+        }
+    }
+
+    private fun clearBundleVersionOverride() {
+        savedStateHandle["preferred_bundle_uid"] = null
+        savedStateHandle["preferred_bundle_override"] = null
+        savedStateHandle["preferred_bundle_all_versions"] = false
     }
 
     fun selectBundleRecommendation(
@@ -1173,19 +1493,18 @@ class SelectedAppInfoViewModel(
         versionOverride: String?,
         targetsAllVersions: Boolean = false
     ) {
-        val customSelectionEmpty =
-            (selectionState as? SelectionState.Customized)
-                ?.patchSelection
-                ?.values
-                ?.all { it.isEmpty() } == true
+        if (bundleUid != null) {
+            val bundle = bundleInfoFlow.value.firstOrNull { it.uid == bundleUid } ?: return
+            val patches = bundle.appSpecificRecommendationPatches(packageName)
+            if (patches.isEmpty()) return
+            if ((versionOverride != null || targetsAllVersions) &&
+                !bundle.collectBundleSupport(packageName, patches).allowsRecommendation(versionOverride, targetsAllVersions)
+            ) return
+        }
 
         if (bundleUid == null) {
-            savedStateHandle["preferred_bundle_uid"] = null
-            savedStateHandle["preferred_bundle_override"] = null
-            savedStateHandle["preferred_bundle_all_versions"] = false
-            if (customSelectionEmpty) {
-                selectionState = SelectionState.Default
-            }
+            clearBundleVersionOverride()
+            selectionState = selectionState.afterRecommendationCleared()
         } else {
             savedStateHandle["preferred_bundle_uid"] = bundleUid
             savedStateHandle["preferred_bundle_override"] = versionOverride
@@ -1236,52 +1555,10 @@ class SelectedAppInfoViewModel(
         val bundles = bundleInfoFlow.first()
         val bundle = bundles.firstOrNull { it.uid == bundleUid } ?: return@launch
         val allowIncompatible = prefs.disablePatchVersionCompatCheck.get()
-        val availablePatches = bundle.patchSequence(allowIncompatible).toList()
-        val availablePatchNames = availablePatches.mapTo(mutableSetOf()) { it.name }
-        val customizedPatches = rememberedBundleSelections[bundleUid]
-            ?.filterTo(mutableSetOf()) { it in availablePatchNames }
-            ?.takeIf { it.isNotEmpty() }
-        val selectedPatches = customizedPatches
-            ?: availablePatches
-                .filter {
-                    it.defaultSelected(
-                        installerTypeFor(usingMountInstall),
-                        patchAvailabilityEnabled
-                    )
-                }
-                .map { it.name }
-                .toSet()
-                .ifEmpty {
-                    bundle.patchSequence(false)
-                        .filter {
-                            it.defaultSelected(
-                                installerTypeFor(usingMountInstall),
-                                patchAvailabilityEnabled
-                            )
-                        }
-                        .map { it.name }
-                        .toSet()
-                }
-                .ifEmpty {
-                    bundle.patchSequence(false)
-                        .map { it.name }
-                        .toSet()
-                }
-
         if (preferredBundleUidFlow.value != bundleUid) return@launch
-
-        if (selectedPatches.isEmpty()) {
-            selectionState = SelectionState.Default
-            return@launch
-        }
-
-        val filteredSelection = mapOf(bundleUid to selectedPatches)
-            .removeGmsCoreSupport(shouldRemoveGmsCore(usingMountInstall))
-        selectionState = if (filteredSelection.isEmpty()) {
-            SelectionState.Default
-        } else {
-            SelectionState.Customized(filteredSelection)
-        }
+        selectionState = bundle.recommendationSelection(
+            rememberedBundleSelections[bundleUid].orEmpty(), allowIncompatible,
+        )
     }
 
     private fun rememberBundleSelections(selection: PatchSelection) {
@@ -1356,6 +1633,7 @@ class SelectedAppInfoViewModel(
             )
         }
 
+        currentCoroutineContext().ensureActive()
         selectedApp = SelectedApp.Installed(
             packageName = packageName,
             version = installedVersion,
@@ -1366,8 +1644,7 @@ class SelectedAppInfoViewModel(
     // Code adapted from Morphe, see third-party/NOTICE for more information
     // https://github.com/MorpheApp/morphe-manager/pull/797
     fun searchUsingApkDownloadHelper(helper: ApkDownloadHelperContract.Helper) {
-        cancelPluginAction()
-        helperAction = helper to viewModelScope.launch {
+        launchSourcePick(helper.id) {
             try {
                 val targetsAllVersions = preferredBundleAllVersionsFlow.value
                 val selectionRecommended = selectionRecommendedVersionFlow.value
@@ -1429,7 +1706,8 @@ class SelectedAppInfoViewModel(
                         resultIntent
                             ?: error("APK download helper returned an empty installed-app result")
                     )
-                    return@launch
+                    showSourceSelector = false
+                    return@launchSourcePick
                 }
 
                 val uri = ApkDownloadHelperContract.resultUri(resultIntent)
@@ -1437,7 +1715,7 @@ class SelectedAppInfoViewModel(
                 check(ApkDownloadHelperContract.grantsReadAccess(resultIntent)) {
                     "APK download helper did not grant read access to the returned file"
                 }
-                when (val loadResult = withContext(Dispatchers.IO) { loadLocalApk(uri) }) {
+                when (val loadResult = loadLocalApk(uri)) {
                     is LocalApkLoadResult.Success -> {
                         if (loadResult.app.packageName != packageName) {
                             loadResult.app.file.delete()
@@ -1457,16 +1735,12 @@ class SelectedAppInfoViewModel(
             } catch (e: Exception) {
                 app.toast(app.getString(R.string.downloader_error, e.simpleMessage()))
                 Log.e(TAG, "APK download helper failed", e)
-            } finally {
-                helperAction = null
-                dismissSourceSelector()
             }
         }
     }
 
     fun searchUsingPlugin(plugin: LoadedDownloaderPlugin) {
-        cancelPluginAction()
-        pluginAction = plugin to viewModelScope.launch {
+        launchSourcePick(plugin.id) {
             try {
                 val scope = object : GetScope {
                     override val hostPackageName = app.packageName
@@ -1505,7 +1779,7 @@ class SelectedAppInfoViewModel(
                 }
                 if (result == null) {
                     app.toast(app.getString(R.string.downloader_app_not_found))
-                    return@launch
+                    return@launchSourcePick
                 }
 
                 val (data, reportedVersion) = result
@@ -1519,6 +1793,7 @@ class SelectedAppInfoViewModel(
                 if (targetVersion != null && resolvedVersion != targetVersion) {
                     Log.d(TAG, "Downloader provided $targetVersion, resolved version=$resolvedVersion")
                 }
+                ensureActive()
                 selectedApp = SelectedApp.Download(
                     packageName,
                     resolvedVersion,
@@ -1532,8 +1807,7 @@ class SelectedAppInfoViewModel(
                 app.toast(app.getString(R.string.downloader_error, e.simpleMessage()))
                 Log.e(TAG, "Downloader.get threw an exception", e)
             } finally {
-                pluginAction = null
-                dismissSourceSelector()
+                if (sourcePick === coroutineContext[Job]) showSourceSelector = false
             }
         }
     }
@@ -1547,55 +1821,83 @@ class SelectedAppInfoViewModel(
     }
 
     private fun invalidateSelectedAppInfo() = viewModelScope.launch {
-        // Defer cleanup of the previous prepared APK until after new metadata is resolved,
-        // so existing UI can keep reading the old label/icon without races.
-        val previousCleanup = preparedApkCleanup
-        preparedApkCleanup = null
-
-        val resolution = when (val app = selectedApp) {
-            is SelectedApp.Local -> withContext(Dispatchers.IO) { resolveLocalPackageInfo(app.file) }
-            is SelectedApp.Installed -> withContext(Dispatchers.IO) {
-                PackageInfoResolution(pm.getPackageInfo(app.packageName))
-            }
-            is SelectedApp.Download, is SelectedApp.Search -> withContext(Dispatchers.IO) {
-                val version = app.version
-                val downloaded = when {
-                    version != null -> downloadedAppRepository.get(app.packageName, version)
-                        ?: downloadedAppRepository.getLatest(app.packageName)
-                    else -> downloadedAppRepository.getLatest(app.packageName)
+        val appToResolve = selectedApp
+        // Each in-flight preview owns its directory, even for two readers of the same path.
+        val preview = lazy { java.nio.file.Files.createTempDirectory(splitWorkspace.toPath(), "preview-").toFile() }
+        val resolution: PackageInfoResolution
+        var published = false
+        try {
+            resolution = when (val app = appToResolve) {
+                is SelectedApp.Local -> withContext(Dispatchers.IO) {
+                    resolveLocalPackageInfo(app.file, if (app.temporary) preview else null)
                 }
-                downloaded?.let {
-                    resolveLocalPackageInfo(downloadedAppRepository.getApkFileForApp(it))
-                } ?: PackageInfoResolution(pm.getPackageInfo(app.packageName))
+                is SelectedApp.Installed -> withContext(Dispatchers.IO) {
+                    PackageInfoResolution(pm.getPackageInfo(app.packageName))
+                }
+                is SelectedApp.Download, is SelectedApp.Search -> withContext(Dispatchers.IO) {
+                    val version = app.version
+                    val downloaded = when {
+                        version != null -> downloadedAppRepository.get(app.packageName, version)
+                            ?: downloadedAppRepository.getLatest(app.packageName)
+                        else -> downloadedAppRepository.getLatest(app.packageName)
+                    }
+                    downloaded?.let {
+                        try {
+                            resolveLocalPackageInfo(downloadedAppRepository.getApkFileForApp(it))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Cannot preview downloaded APK for ${app.packageName}", e)
+                            null
+                        }
+                    } ?: PackageInfoResolution(pm.getPackageInfo(app.packageName))
+                }
+                else -> PackageInfoResolution(null)
             }
-            else -> PackageInfoResolution(null)
-        }
 
-        val unresolvedLocal = selectedApp as? SelectedApp.Local
-        if (
-            unresolvedLocal?.resolved == false &&
-            resolution.packageInfo?.packageName != unresolvedLocal.packageName
-        ) {
-            Log.w(
-                TAG,
-                "Remembered repatch source does not match ${unresolvedLocal.packageName}: " +
-                    (resolution.packageInfo?.packageName ?: "unreadable")
-            )
+            if (selectedApp != appToResolve) {
+                return@launch
+            }
+            val unresolvedLocal = selectedApp as? SelectedApp.Local
+            if (profileId != null && unresolvedLocal != null &&
+                (unresolvedLocal.packageName != packageName || resolution.packageInfo?.packageName != packageName)
+            ) {
+                requestProfileReplacement(unresolvedLocal)
+                return@launch
+            }
+            if (
+                unresolvedLocal?.resolved == false &&
+                resolution.packageInfo?.packageName != unresolvedLocal.packageName
+            ) {
+                Log.w(
+                    TAG,
+                    "Remembered repatch source does not match ${unresolvedLocal.packageName}: " +
+                        (resolution.packageInfo?.packageName ?: "unreadable")
+                )
+                val suggestedVersion = runCatching {
+                    bundleRepository.awaitReady()
+                    bundleRepository.suggestedVersions.first()[unresolvedLocal.packageName]
+                }.getOrNull()
+                if (selectedApp != appToResolve) return@launch
+                app.toast(app.getString(R.string.repatch_source_missing_description))
+                selectedApp = SelectedApp.Search(unresolvedLocal.packageName, suggestedVersion)
+                return@launch
+            }
+
+            val previousCleanup = preparedApkCleanup
+            selectedAppInfo = resolution.packageInfo
+            selectedAppInfoLabelOverride = resolution.labelOverride
+            selectedAppInfoIconOverride = resolution.iconOverride
+            // Keep the displayed base readable until its replacement has actually been published.
+            preparedApkCleanup = if (preview.isInitialized() && resolution.packageInfo != null) {
+                published = true
+                { preview.value.deleteRecursively() }
+            } else null
             previousCleanup?.invoke()
-            val suggestedVersion = runCatching {
-                bundleRepository.awaitReady()
-                bundleRepository.suggestedVersions.first()[unresolvedLocal.packageName]
-            }.getOrNull()
-            app.toast(app.getString(R.string.repatch_source_missing_description))
-            selectedApp = SelectedApp.Search(unresolvedLocal.packageName, suggestedVersion)
-            return@launch
+        } finally {
+            // Also covers cancellation while withContext is returning from IO.
+            if (!published && preview.isInitialized()) preview.value.deleteRecursively()
         }
-
-        selectedAppInfo = resolution.packageInfo
-        selectedAppInfoLabelOverride = resolution.labelOverride
-        selectedAppInfoIconOverride = resolution.iconOverride
-        // Now that UI is updated to new info, we can safely clean up the old prepared APK.
-        previousCleanup?.invoke()
 
         val current = selectedApp
         val resolvedVersion = resolution.packageInfo?.versionName?.takeUnless(String::isNullOrBlank)
@@ -1681,23 +1983,28 @@ class SelectedAppInfoViewModel(
         }
     }
 
-    fun getOptionsFiltered(bundles: List<PatchBundleInfo.Scoped>) = options.filtered(bundles)
-    suspend fun hasSetRequiredOptions(patchSelection: PatchSelection) = bundleInfoFlow
-        .first()
-        .requiredOptionsSet(
-            allowIncompatible = prefs.disablePatchVersionCompatCheck.get(),
+    fun getOptionsFiltered(bundles: List<PatchBundleInfo.Scoped>) =
+        options.visiblePickerOptions(bundles, optionResetScopes)
+    internal fun hasSetRequiredOptions(scoped: ScopedPatchConfiguration, patchSelection: PatchSelection) =
+        scoped.bundles.requiredOptionsSet(
+            allowIncompatible = scoped.allowIncompatible,
             isSelected = { bundle, patch -> patch.name in patchSelection[bundle.uid].orEmpty() },
             optionsForPatch = { bundle, patch -> options[bundle.uid]?.get(patch.name) },
         )
 
     init {
-        trackTemporaryLocalCleanup(_selectedApp)
+        trackApprovedInput(_selectedApp)
+    }
+
+    // Staged warning candidates need cleanup, but only an approved selection can reach a worker.
+    private fun trackApprovedInput(app: SelectedApp) {
+        if (app !is SelectedApp.Local || !app.temporary) return
+        trackTemporaryLocalCleanup(app)
+        ApprovedLocalInputs.register(app.file)
     }
 
     private fun trackTemporaryLocalCleanup(app: SelectedApp) {
-        val local = app as? SelectedApp.Local ?: return
-        if (!local.temporary) return
-        temporaryLocalCleanupPaths += local.file.absolutePath
+        if (app is SelectedApp.Local && app.temporary) temporaryLocalCleanupPaths += app.file.absolutePath
     }
 
     override fun onCleared() {
@@ -1705,6 +2012,7 @@ class SelectedAppInfoViewModel(
         pendingOptionInputOwnership.releaseAll()
         preparedApkCleanup?.invoke()
         preparedApkCleanup = null
+        (_selectedApp as? SelectedApp.Local)?.takeIf { it.temporary }?.let { releaseApprovedInput(it.file) }
         temporaryLocalCleanupPaths
             .asSequence()
             .map(::File)
@@ -1716,14 +2024,72 @@ class SelectedAppInfoViewModel(
         temporaryLocalCleanupPaths.clear()
     }
 
-    suspend fun getPatcherParams(): Patcher.ViewModelParams {
+    internal suspend fun awaitPatchConfiguration(): ScopedPatchConfiguration {
+        awaitProfileInitialization()
+        savedConfigurationLoadJob.awaitRepatchSelection()
         configurationUpdateJob?.join()
         selectionLoadJob?.join()
         optionsLoadJob?.join()
-        val allowIncompatible = prefs.disablePatchVersionCompatCheck.get()
-        val bundles = bundleInfoFlow.first()
+        return awaitScopedBundles()
+    }
+
+    private suspend fun awaitProfileInitialization() {
+        if (profileId == null) return
+        val load = profileLoadJob ?: throw CancellationException("Profile not initialized")
+        load.join()
+        // Missing and blocked profiles return normally, without publishing a configuration.
+        if (load.isCancelled || _profileLaunchState.value == null) {
+            throw CancellationException("Profile unavailable")
+        }
+    }
+
+    internal fun isCurrentPatchConfiguration(scoped: ScopedPatchConfiguration) =
+        scopedPatchConfiguration.value === scoped && selectedAppState.value == scoped.app
+
+    private suspend fun awaitScopedBundles(): ScopedPatchConfiguration =
+        combine(selectedAppState, scopedPatchConfiguration) { app, scoped ->
+            scoped?.takeIf { it.app == app }
+        }.filterNotNull().first(::isCurrentPatchConfiguration)
+
+    internal class ProfileSourceRequired(message: String) : CancellationException(message)
+
+    private fun requestProfileReplacement(source: SelectedApp.Local) {
+        requiresSourceSelection = true
+        selectedApp = SelectedApp.Search(packageName, source.version)
+        showSourceSelector = true
+        app.toast(app.getString(R.string.failed_to_load_apk))
+    }
+
+    suspend fun getPatcherParams(): Patcher.ViewModelParams {
+        if (applyingSource) throw CancellationException("Applying APK selection")
         val profile = profileId?.let { patchProfileRepository.getProfile(it) }
         val chooseInstallerPerInstall = prefs.chooseInstallerPerInstall.get()
+        val globalSignatureWorkflow = prefs.injectSignatureMetadataAfterPatching.get()
+        val (target, bundles, allowIncompatible) = awaitPatchConfiguration()
+        if (profileId != null && target is SelectedApp.Search && requiresSourceSelection) {
+            showSourceSelector = true
+            markProfileAutoLaunchConsumed()
+            throw ProfileSourceRequired("Profile needs an APK")
+        }
+        if (profileId != null && target is SelectedApp.Local) {
+            // The backing APK may have disappeared since preview or while reviewing options.
+            val actualPackage = withContext(Dispatchers.IO) {
+                if (!target.temporary) return@withContext pm.getPatchInputInfo(target.file)?.packageName
+                // Only the name escapes this read. Don't retain a base for each temporary path.
+                val cache = lazy { java.nio.file.Files.createTempDirectory(splitWorkspace.toPath(), "submit-").toFile() }
+                try {
+                    pm.getPreviewInputInfo(target.file) { cache.value }?.packageName
+                } finally {
+                    if (cache.isInitialized()) cache.value.deleteRecursively()
+                }
+            }
+            if (applyingSource || target != selectedApp) throw CancellationException("APK selection changed")
+            if (target.packageName != packageName || actualPackage != packageName) {
+                requestProfileReplacement(target)
+                markProfileAutoLaunchConsumed()
+                throw ProfileSourceRequired("Invalid profile APK")
+            }
+        }
         val profileInstallerToken = profile?.installerToken?.takeIf { storedToken ->
             shouldApplyProfileInstallerPreference(
                 chooseInstallerPerInstall = chooseInstallerPerInstall,
@@ -1734,16 +2100,28 @@ class SelectedAppInfoViewModel(
                 )
             )
         }
-        val globalSignatureWorkflow = prefs.injectSignatureMetadataAfterPatching.get()
         val rememberedWorkflow = inputSelectionPayload?.signatureWorkflow?.takeIf { it.remembered }
         val injectSignature = rememberedWorkflow?.enabled
             ?: profile?.payload?.signatureWorkflow?.enabled
             ?: globalSignatureWorkflow
+        val selection = getPatches(bundles, allowIncompatible)
+        val downloading = target is SelectedApp.Download || target is SelectedApp.Search
+        val downloadScope = if (downloading) selectionState.downloadPatchScope(
+            editedBuilds, allowUniversalPatches, preferredBundleUidFlow.value
+        ) else null
+        val pending = pendingMorpheOptions?.takeIf { downloading }?.bundles?.filter { row ->
+            selection[row.bundleUid].orEmpty().isNotEmpty() ||
+                (downloadScope?.editedBuilds?.isNotEmpty() == true && bundles.any { it.uid == row.bundleUid })
+        }
         return Patcher.ViewModelParams(
-            selectedApp = selectedApp,
-            selectedPatches = getPatches(bundles, allowIncompatible),
-            deferredRenameSelection = persistConfiguration && (selectionState as? SelectionState.Customized)
-                ?.let { bundles.selectsPackageRename(it.patchSelection) } == true,
+            selectedApp = inputForSubmission(target),
+            selectedPatches = selection,
+            downloadScope = downloadScope,
+            pendingMorpheOptionJson = pending?.takeIf { it.isNotEmpty() }
+                ?.let { json.encodeToString(PatchProfilePayload(it)) },
+            deferredRenameSelection = persistConfiguration &&
+                selectionState.forCurrentBuild(bundles, editedBuilds) is SelectionState.Customized &&
+                bundles.selectsPackageRename(selection),
             options = getOptionsFiltered(bundles),
             profileId = profile?.uid,
             profileInstallerToken = profileInstallerToken,
@@ -1756,20 +2134,26 @@ class SelectedAppInfoViewModel(
         )
     }
 
-    fun getPatches(bundles: List<PatchBundleInfo.Scoped>, allowIncompatible: Boolean) =
-        selectionState.patches(
+    fun needsMatchingBuild(bundles: List<PatchBundleInfo.Scoped>): Boolean =
+        (selectionState as? SelectionState.Customized)?.patchSelection?.needsMatchingMorpheBuild(bundles, editedBuilds) == true
+
+    fun getPatches(bundles: List<PatchBundleInfo.Scoped>, allowIncompatible: Boolean): PatchSelection {
+        val state = selectionState.forCurrentBuild(bundles, editedBuilds)
+        if (needsMatchingBuild(bundles)) return emptyMap()
+        return state.patches(
             bundles,
             allowIncompatible,
             installerTypeFor(usingMountInstall),
             patchAvailabilityEnabled,
             shouldRemoveGmsCore(usingMountInstall)
         )
+    }
 
     fun getCustomPatches(
         bundles: List<PatchBundleInfo.Scoped>,
         allowIncompatible: Boolean
     ): PatchSelection? =
-        (selectionState as? SelectionState.Customized)?.patches(
+        (selectionState.forCurrentBuild(bundles, editedBuilds) as? SelectionState.Customized)?.patches(
             bundles,
             allowIncompatible,
             installerTypeFor(usingMountInstall),
@@ -1779,8 +2163,7 @@ class SelectedAppInfoViewModel(
 
     private fun shouldRemoveGmsCore(useMount: Boolean): Boolean =
         useMount && removeGmsCoreForPrimaryMountEnabled &&
-            installerManager.baseInstallerToken(installerManager.getPrimaryToken()) ==
-                InstallerManager.Token.AutoSaved
+            installerManager.primaryIsMount()
 
 
     fun updateConfiguration(
@@ -1788,54 +2171,101 @@ class SelectedAppInfoViewModel(
         options: Options,
         persistState: Boolean = persistConfiguration,
         filterOptions: Boolean = true,
-        pendingInputs: Set<String> = emptySet()
+        pendingInputs: Set<String> = emptySet(),
+        deferredOptions: PatchProfilePayload? = null,
+        storedOptions: PatchProfilePayload? = null,
+        resetSelectionBundles: Set<Int> = emptySet(),
+        resetOptionPatches: PatchSelection = emptyMap(),
+        initialSelection: PatchSelection? = null,
     ): Job {
-        pendingOptionInputOwnership.accept(patchOptionInputManager.pendingInputsIn(pendingInputs))
-        configurationUpdateJob?.cancel()
+        // A restored Required Options screen can submit before its parent finishes loading.
+        // The loader's own update must neither wait on itself nor supersede that queued edit.
+        val initializingProfile = profileId != null && !filterOptions
+        val inputs = patchOptionInputManager.pendingInputsIn(pendingInputs)
+        // The profile may reconcile its original options before the submitted files are visible.
+        val reservation = if (profileId != null && inputs.isNotEmpty()) {
+            patchOptionInputManager.pendingInputOwnership(initiallyReferenced = inputs)
+        } else null
+        if (profileId == null) pendingOptionInputOwnership.accept(inputs)
+        if (!initializingProfile) configurationUpdateJob?.cancel()
         return viewModelScope.launch {
+            if (!initializingProfile) awaitProfileInitialization()
             optionsLoadJob?.cancel()
             optionsLoadJob = null
 
-            rememberedBundleSelections.clear()
-            selection?.let(::rememberBundleSelections)
-            selectionState = selection?.let(SelectionState::Customized) ?: SelectionState.Default
-
-            val filteredOptions = withContext(Dispatchers.Default) {
-                if (filterOptions) {
-                    options.filtered(bundleInfoFlow.first())
-                } else {
-                    options
-                }
+            val scoped = if (filterOptions || (persistConfiguration && persistState)) awaitScopedBundles() else null
+            val previousState = selectionState as? SelectionState.Customized
+            val pickerEdit = scoped?.let {
+                PickerSelectionEdit(
+                    selection, it.bundles, resetSelectionBundles, resetOptionPatches, initialSelection,
+                    previousState = previousState,
+                    previousBuilds = editedBuilds,
+                )
             }
-            withContext(Dispatchers.Main) {
+            uneditedOptions = storedOptions
+            pendingMorpheOptions = if (filterOptions) requireNotNull(pickerEdit).remainingPendingOptions(pendingMorpheOptions)
+                else deferredOptions
+            val mergedSelection = if (filterOptions) {
+                requireNotNull(pickerEdit).applyTo(previousState?.patchSelection.orEmpty())
+            } else selection
+            if (!filterOptions || requireNotNull(pickerEdit).replacesSetupSelection) {
+                if (!filterOptions || selection == null) rememberedBundleSelections.clear()
+                else rememberedBundleSelections.keys.removeAll(requireNotNull(scoped).bundles.mapTo(mutableSetOf()) { it.uid })
+                editedBuilds = if (filterOptions && mergedSelection != null) {
+                    requireNotNull(pickerEdit).updatedBuilds(editedBuilds)
+                } else emptyMap()
+                mergedSelection?.let(::rememberBundleSelections)
+            }
+            selectionState = if (filterOptions) {
+                requireNotNull(pickerEdit).setupAfterSave(selectionState, mergedSelection)
+            } else {
+                selection?.let { SelectionState.Customized(it, fromRecord = true) } ?: SelectionState.Default
+            }
+
+            val filteredOptions = if (filterOptions) {
+                val bundles = requireNotNull(scoped).bundles
+                val previous = this@SelectedAppInfoViewModel.options
+                withContext(Dispatchers.Default) {
+                    previous.mergePickerEdits(options, bundles, resetSelectionBundles, resetOptionPatches)
+                }
+            } else {
+                options
+            }
+            val optionsToPersist = withContext(Dispatchers.Main) {
+                optionResetScopes = if (filterOptions) optionResetScopes + requireNotNull(pickerEdit).optionResetScopes
+                    else emptySet()
                 replaceOptions(filteredOptions)
+                scopedPatchConfiguration.value?.takeIf(::isCurrentPatchConfiguration)?.let { restorePendingOptions(it.bundles) }
+                if (profileId != null && filterOptions) {
+                    profilePickerEdits = ProfilePickerEdits(
+                        selectionState,
+                        editedBuilds,
+                        optionResetScopes.groupBy({ it.first }, { it.second }),
+                        pendingMorpheOptions?.let { json.encodeToString(it) }
+                    )
+                }
+                scoped?.let { getOptionsFiltered(it.bundles) } ?: this@SelectedAppInfoViewModel.options
             }
 
             if (!persistConfiguration || !persistState) return@launch
             withContext(Dispatchers.Default) {
-                val scoped = bundleInfoFlow.first()
+                val bundles = requireNotNull(scoped).bundles
                 // A rename patch chooses its package during execution. Save its configuration once the APK exists.
-                if (selection != null && scoped.selectsPackageRename(selection)) return@withContext
-                val preserve = scoped.associate { it.uid to it.otherBuildPatches }.filterValues { it.isNotEmpty() }
-                val seenPatchesByBundle = scoped.associate { bundle ->
-                    bundle.uid to bundle.patches.map(PatchInfo::name).toSet()
-                }
-                if (selection != null || preserve.isNotEmpty()) {
-                    selectionRepository.updateSelectionWithSeenPatches(
-                        packageName,
-                        selection.orEmpty(),
-                        seenPatchesByBundle, preserve
-                    )
-                } else selectionRepository.resetSelectionForPackage(packageName)
+                if (selection != null && bundles.selectsPackageRename(selection)) return@withContext
+                requireNotNull(pickerEdit).persist(selectionRepository, packageName, mergedSelection)
 
-                optionsRepository.saveOptions(packageName, filteredOptions, preserve)
+                optionsRepository.saveOptions(packageName, optionsToPersist, pickerEdit.preserveOptionKeys)
             }
-        }.also { configurationUpdateJob = it }
+        }.also { update ->
+            if (!initializingProfile) configurationUpdateJob = update
+            if (reservation != null) update.invokeOnCompletion { reservation.releaseAll() }
+        }
     }
 
     fun updateSelectedApp(app: SelectedApp) {
         if (selectedApp == app) return
-        selectedApp = app
+        // A patcher retry can return a preserved copy at a different path.
+        replaceSelection(app, downloaded = isDownloadedCopy(selectedApp))
     }
 
     fun shouldAutoLaunchProfile() = autoLaunchProfilePatcher
@@ -1861,48 +2291,48 @@ class SelectedAppInfoViewModel(
         SourceSelectionRequired(R.string.downloader_helper_source_required)
     }
 
+    private fun PatchBundleInfo.Scoped.appSpecificRecommendationPatches(
+        packageName: String,
+        selectedPatches: Set<String>? = null
+    ): List<PatchInfo> {
+        val appPatches = patches.filter { patch ->
+            patch.compatiblePackages?.any { it.packageName.equals(packageName, ignoreCase = true) } == true
+        }
+        if (selectedPatches == null) return appPatches
+        return appPatches.filter { it.name in selectedPatches }.ifEmpty { appPatches }
+    }
+
     private fun PatchBundleInfo.Scoped.collectBundleSupport(
         packageName: String,
-        selectedPatches: Set<String>?
+        patches: List<PatchInfo>
     ): BundleSupport {
         var supportsAllVersions = false
         val versions = mutableSetOf<String>()
         val stableVersions = mutableSetOf<String>()
         val experimentalVersions = mutableSetOf<String>()
         val versionCodes = mutableMapOf<String, MutableSet<Long>>()
-        var hasSupport = false
 
         patches.asSequence()
-            .filter { selectedPatches == null || it.name in selectedPatches }
-            .forEach { patch ->
-            if (patch.compatiblePackages == null) {
-                hasSupport = true
-                supportsAllVersions = true
-                return@forEach
-            }
-            patch.compatiblePackages
-                ?.filter { it.packageName.equals(packageName, ignoreCase = true) }
-                ?.forEach { compatible ->
-                    hasSupport = true
-                    if (bundleType == PatchBundleType.MORPHE) {
-                        compatible.versionCodes.orEmpty().forEach { (version, codes) ->
-                            versionCodes.getOrPut(version) { mutableSetOf() } += codes
-                        }
-                    }
-                    val supportedVersions = compatible.versions
-                    if (supportedVersions.isNullOrEmpty()) {
-                        supportsAllVersions = true
-                    } else {
-                        val supportedExperimentalVersions = compatible.experimentalVersions.orEmpty().toSet()
-                        versions += supportedVersions
-                        experimentalVersions += supportedExperimentalVersions
-                        stableVersions += supportedVersions.filterNot { it in supportedExperimentalVersions }
+            .flatMap { it.compatiblePackages.orEmpty().asSequence() }
+            .filter { it.packageName.equals(packageName, ignoreCase = true) }
+            .forEach { compatible ->
+                if (bundleType == PatchBundleType.MORPHE) {
+                    compatible.versionCodes.orEmpty().forEach { (version, codes) ->
+                        versionCodes.getOrPut(version) { mutableSetOf() } += codes
                     }
                 }
-        }
+                val supportedVersions = compatible.versions
+                if (supportedVersions.isNullOrEmpty()) {
+                    supportsAllVersions = true
+                } else {
+                    val supportedExperimentalVersions = compatible.experimentalVersions.orEmpty()
+                    versions += supportedVersions
+                    experimentalVersions += supportedExperimentalVersions
+                    stableVersions += supportedVersions.filterNot { it in supportedExperimentalVersions }
+                }
+            }
 
         return BundleSupport(
-            hasSupport = hasSupport,
             supportsAllVersions = supportsAllVersions,
             versions = versions,
             stableVersions = stableVersions,
@@ -1912,19 +2342,23 @@ class SelectedAppInfoViewModel(
     }
 
     private data class BundleSupport(
-        val hasSupport: Boolean,
         val supportsAllVersions: Boolean,
         val versions: Set<String>,
         val stableVersions: Set<String>,
         val experimentalVersions: Set<String>,
         val versionCodes: Map<String, Set<Long>>
-    )
+    ) {
+        fun allowsRecommendation(versionOverride: String?, targetsAllVersions: Boolean): Boolean = when {
+            targetsAllVersions -> supportsAllVersions
+            versionOverride != null -> supportsAllVersions || versionOverride in versions
+            else -> true
+        }
+    }
 
-    private fun PatchBundleInfo.Scoped.recommendedVersionForSelection(
+    private fun PatchBundleInfo.Scoped.recommendedVersionForPatches(
         packageName: String,
-        selectedPatches: Set<String>?
+        patches: List<PatchInfo>
     ): String? {
-        val patches = patches.filter { selectedPatches == null || it.name in selectedPatches }
         if (patches.isEmpty()) return null
 
         return when (bundleType) {
@@ -1940,47 +2374,8 @@ class SelectedAppInfoViewModel(
 
             PatchBundleType.MORPHE,
             PatchBundleType.RESEAM,
-            PatchBundleType.AMPLE -> suggestedVersionForMorphe(patches, packageName)
+            PatchBundleType.AMPLE -> suggestedMorpheVersions(patches, packageName)[packageName]
         }
-    }
-
-    private fun suggestedVersionForMorphe(
-        patches: Iterable<PatchInfo>,
-        packageName: String
-    ): String? {
-        val versions = linkedMapOf<String, MorpheVersionStats>()
-
-        patches.forEach { patch ->
-            patch.compatiblePackages
-                ?.filter { it.packageName.equals(packageName, ignoreCase = true) }
-                ?.forEach { compatible ->
-                    val supportedVersions = compatible.versions ?: return@forEach
-                    supportedVersions.sorted().forEach { version ->
-                        val stats = versions.getOrPut(version) { MorpheVersionStats() }
-                        if (compatible.experimentalVersions?.contains(version) == true) {
-                            stats.experimentalPatchCount += 1
-                        } else {
-                            stats.stablePatchCount += 1
-                        }
-                    }
-                }
-        }
-
-        val stableVersions = versions.mapValues { (_, stats) -> stats.stablePatchCount }
-            .filterValues { it > 0 }
-        val selectedVersions = stableVersions.ifEmpty {
-            versions.mapValues { (_, stats) -> stats.totalPatchCount }
-        }
-
-        return selectSuggestedPatchVersion(selectedVersions)
-    }
-
-    private data class MorpheVersionStats(
-        var stablePatchCount: Int = 0,
-        var experimentalPatchCount: Int = 0
-    ) {
-        val totalPatchCount: Int
-            get() = stablePatchCount + experimentalPatchCount
     }
 
     private suspend fun resolveVersionFromDownloaderData(
@@ -2156,56 +2551,160 @@ class SelectedAppInfoViewModel(
 
     private companion object {
         private val TAG = SelectedAppInfoViewModel::class.java.simpleName ?: "SelectedAppInfoViewModel"
-        /**
-         * Returns a copy with all nonexistent options removed.
-         */
-        private fun Options.filtered(bundles: List<PatchBundleInfo.Scoped>): Options {
-            if (isEmpty()) return this
-            if (bundles.isEmpty()) return this
-
-            return buildMap options@{
-                bundles.forEach bundles@{ bundle ->
-                    val bundleOptions = this@filtered[bundle.uid] ?: return@bundles
-
-                    val patches = bundle.forSelection().patches.associateBy { it.name }
-
-                    this@options[bundle.uid] = buildMap bundleOptions@{
-                        bundleOptions.forEach patch@{ (patchName, values) ->
-                            // Get all valid option keys for the patch.
-                            val validOptionKeys =
-                                patches[patchName]?.options?.map { it.key }?.toSet() ?: return@patch
-
-                            this@bundleOptions[patchName] = values.filterKeys { key ->
-                                key in validOptionKeys
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
-private sealed interface SelectionState : Parcelable {
+internal fun InstallerManager.primaryIsMount() = baseInstallerToken(getPrimaryToken()) == InstallerManager.Token.AutoSaved
+
+internal fun initialPickerMount(
+    remembered: Boolean?, hasRoot: Boolean, choosePerInstall: Boolean, primaryMount: Boolean,
+) = hasRoot && (remembered ?: (!choosePerInstall && primaryMount))
+
+internal fun SelectionState.downloadPatchScope(
+    editedBuilds: Map<Int, Set<String>>, allowUniversal: Boolean, preferredBundleUid: Int?,
+): DownloadPatchScope? {
+    val custom = this as? SelectionState.Customized
+    // An implicit recommendation submits the chosen bundle's defaults for every possible build.
+    val defaults = this == SelectionState.Default ||
+        (custom?.recommendationBundleUid != null && custom.patchSelection.isEmpty())
+    if (!defaults && editedBuilds.isEmpty() && allowUniversal) return null
+    return DownloadPatchScope(
+        editedBuilds = editedBuilds,
+        followsDefaults = defaults,
+        allowUniversal = allowUniversal,
+        limitDefaultsToRequestedBundles = preferredBundleUid != null || custom?.recommendationBundleUid != null,
+    )
+}
+
+internal fun PatchBundleInfo.Scoped.recommendationSelection(
+    remembered: Set<String>, allowIncompatible: Boolean,
+): SelectionState.Customized {
+    val available = patchSequence(allowIncompatible).mapTo(mutableSetOf()) { it.name }
+    // Previewing one APK must not discard sibling rows or pin a legacy alias to that build.
+    val request = remembered.filterTo(mutableSetOf()) { key ->
+        storedPatchIndex[key]?.name in available || key in otherBuildPatches || key in ambiguousMorpheNames
+    }
+    return SelectionState.Customized(
+        if (request.isEmpty()) emptyMap() else mapOf(uid to request),
+        unsavedRecommendation = true,
+        recommendationBundleUid = uid,
+    )
+}
+
+private fun PatchBundleInfo.Scoped.recommendationDefaults(
+    allowIncompatible: Boolean, installerType: PatchInstallerType, availabilityEnabled: Boolean,
+): Set<String> {
+    fun defaults(allow: Boolean) = patchSequence(allow)
+        .filter { it.defaultSelected(installerType, availabilityEnabled) }
+        .map { it.name }.toSet()
+    return defaults(allowIncompatible).ifEmpty { defaults(false) }
+        .ifEmpty { patchSequence(false).map { it.name }.toSet() }
+}
+
+internal fun SelectionState.forCurrentBuild(
+    bundles: List<PatchBundleInfo.Scoped>, builds: Map<Int, Set<String>>,
+): SelectionState {
+    if (this !is SelectionState.Customized) return this
+    // A scoped reset follows this recommendation's defaults, not every enabled bundle's.
+    val active = patchSelection.forEditedBuilds(bundles, builds)
+        ?: if (recommendationBundleUid != null) emptyMap() else return SelectionState.Default
+    return if (active === patchSelection) this else copy(patchSelection = active)
+}
+
+// A fresh Repatch opens in automatic mode. An existing picker can have an explicit recommendation.
+internal fun SelectionState.Customized.forPickerAvailability(
+    bundles: List<PatchBundleInfo.Scoped>, allowIncompatible: Boolean,
+    installerType: PatchInstallerType, availabilityEnabled: Boolean, removeGmsCore: Boolean,
+    preferredBundleUid: Int? = null, versionOverride: String? = null,
+): SelectionState {
+    if (bundles.isEmpty()) return this
+    val state = prunedForAvailability(bundles, allowIncompatible)
+    if (state !is SelectionState.Customized || preferredBundleUid != null || !versionOverride.isNullOrBlank()) return state
+
+    // Attaching an APK clears the version override before its patch list is available.
+    if (state.recommendationBundleUid != null && state.patchSelection.isEmpty() &&
+        bundles.none { it.uid == state.recommendationBundleUid && it.patchSequence(allowIncompatible).any() }
+    ) return state.afterRecommendationCleared()
+    if (!state.canUsePackageDefaults) return state
+
+    val executable = state.patches(bundles, allowIncompatible, installerType, availabilityEnabled, removeGmsCore)
+    if (executable.values.any { it.isNotEmpty() }) return state
+    // Missing bundles and unresolved build aliases can still supply the requested patches later.
+    for ((uid, keys) in state.patchSelection) {
+        val bundle = bundles.firstOrNull { it.uid == uid } ?: return state
+        if (keys.any { it in bundle.ambiguousMorpheNames || it in bundle.otherBuildPatches }) return state
+    }
+    return SelectionState.Default
+}
+
+internal fun SelectionState.Customized.prunedForAvailability(
+    bundles: List<PatchBundleInfo.Scoped>, allowIncompatible: Boolean,
+): SelectionState {
+    if (bundles.isEmpty()) return this
+    val byUid = bundles.associateBy { it.uid }
+    val filtered = buildMap<Int, Set<String>> {
+        for ((uid, patches) in patchSelection) {
+            val bundle = byUid[uid]
+            if (bundle == null) {
+                put(uid, patches)
+                continue
+            }
+            val allowed = bundle.patchSequence(allowIncompatible).mapTo(mutableSetOf()) { it.name }
+            // Keep the original alias until the user chooses a specific variant.
+            val kept = patches.filterTo(mutableSetOf()) { stored ->
+                bundle.storedPatchIndex[stored]?.name in allowed ||
+                    stored in bundle.ambiguousMorpheNames || stored in bundle.otherBuildPatches
+            }
+            if (kept.isNotEmpty()) put(uid, kept)
+        }
+    }
+    if (filtered == patchSelection) return this
+    if (filtered.isEmpty() && canUsePackageDefaults && patchSelection.values.any { it.isNotEmpty() }) {
+        return SelectionState.Default
+    }
+    return copy(patchSelection = filtered)
+}
+
+internal fun SelectionState.afterRecommendationCleared(): SelectionState =
+    if (this is SelectionState.Customized && !fromRecord && patchSelection.values.all { it.isEmpty() }) {
+        SelectionState.Default
+    } else this
+
+internal sealed interface SelectionState : Parcelable {
     fun patches(
         bundles: List<PatchBundleInfo.Scoped>,
         allowIncompatible: Boolean,
-        installerType: app.universal.patch.manager.patcher.patch.PatchInstallerType,
+        installerType: PatchInstallerType,
         availabilityEnabled: Boolean,
         removeGmsCore: Boolean,
     ): PatchSelection
 
     @Parcelize
-    data class Customized(val patchSelection: PatchSelection) : SelectionState {
+    data class Customized(
+        val patchSelection: PatchSelection,
+        val fromRecord: Boolean = false,
+        val unsavedRecommendation: Boolean = false,
+        val recommendationBundleUid: Int? = null,
+    ) : SelectionState {
+        val canUsePackageDefaults get() = !fromRecord && recommendationBundleUid == null
+
         override fun patches(
             bundles: List<PatchBundleInfo.Scoped>,
             allowIncompatible: Boolean,
-            installerType: app.universal.patch.manager.patcher.patch.PatchInstallerType,
+            installerType: PatchInstallerType,
             availabilityEnabled: Boolean,
             removeGmsCore: Boolean,
-        ) = bundles.filter { it.uid in patchSelection }
-            .toPatchSelection(allowIncompatible) { uid, patch ->
-                patchSelection[uid]?.contains(patch.name) ?: false
+        ): PatchSelection {
+            val resolved = bundles.mapNotNull { bundle ->
+                val saved = patchSelection[bundle.uid] ?: if (bundle.uid == recommendationBundleUid) {
+                    bundle.recommendationDefaults(allowIncompatible, installerType, availabilityEnabled)
+                } else return@mapNotNull null
+                val ids = bundle.resolveStoredSelection(saved)
+                if (ids.isEmpty() && saved.any { it in bundle.otherBuildPatches || it in bundle.ambiguousMorpheNames }) return@mapNotNull null
+                bundle.uid to ids
+            }.toMap()
+            return bundles.filter { it.uid in resolved }.toPatchSelection(allowIncompatible) { uid, patch ->
+                patch.name in resolved.getValue(uid)
             }
             .applyAvailability(
                 installerType,
@@ -2216,6 +2715,7 @@ private sealed interface SelectionState : Parcelable {
                 availabilityEnabled
             )
             .removeGmsCoreSupport(removeGmsCore)
+        }
     }
 
     @Parcelize
@@ -2223,7 +2723,7 @@ private sealed interface SelectionState : Parcelable {
         override fun patches(
             bundles: List<PatchBundleInfo.Scoped>,
             allowIncompatible: Boolean,
-            installerType: app.universal.patch.manager.patcher.patch.PatchInstallerType,
+            installerType: PatchInstallerType,
             availabilityEnabled: Boolean,
             removeGmsCore: Boolean,
         ) = bundles.toPatchSelection(allowIncompatible) { _, patch ->
@@ -2241,6 +2741,39 @@ data class BundleRecommendationDetail(
     val otherSupportedVersions: List<SupportedVersionInfo>,
     val supportsAllVersions: Boolean
 )
+
+internal suspend fun PatchProfilePayload.manualRepatchConfiguration(
+    packageName: String, applied: PatchSelection, scopedBundles: Map<Int, PatchBundleInfo.Scoped>,
+    sources: Map<Int, PatchBundleSource>, allowUniversal: Boolean, allowIncompatible: Boolean,
+    roomOptions: suspend () -> PatchProfilePayload,
+): PatchProfileConfiguration {
+    val saved = bundles.filterNot { it.repatchOnly || it.appliedOnly }
+    if (saved.size == bundles.size) return toConfiguration(scopedBundles, sources, forPicker = true)
+
+    // A marker alone cannot make an otherwise unusable saved request override Room.
+    if (saved.isNotEmpty()) {
+        val recorded = copy(bundles = saved).toConfiguration(scopedBundles, sources)
+        val request = BatchConfiguration(recorded.selection, recorded.options, recorded.pendingOptions)
+        val visible = scopedBundles.values.filter { it.enabled }.visiblePickerBundles(allowUniversal)
+        val mismatch = visible.none { it.compatible.isNotEmpty() || it.universal.isNotEmpty() }
+        val selectable = visible.associate { bundle ->
+            bundle.uid to bundle.patchSequence(allowIncompatible || mismatch).mapTo(mutableSetOf()) { it.name }
+        }
+        if (request.appliesTo(packageName, scopedBundles, selectable)) {
+            return copy(bundles = bundles.filterNot { it.appliedOnly }).toConfiguration(scopedBundles, sources, forPicker = true)
+        }
+    }
+    val picker = toConfiguration(scopedBundles, sources, forPicker = true)
+    val stored = roomOptions()
+    val restored = stored.restoreVisibleOptions(scopedBundles)
+    return picker.copy(
+        selection = applied.mergeWith(picker.selection), options = restored.options,
+        pendingOptions = restored.pendingOptions, storedOptions = stored.takeIf { it.bundles.isNotEmpty() },
+    )
+}
+
+internal fun Collection<PatchBundleInfo.Scoped>.visiblePickerBundles(allowUniversal: Boolean) =
+    map { if (allowUniversal) it else it.withoutUniversalPatches() }
 
 private fun PatchBundleInfo.Scoped.withoutUniversalPatches(): PatchBundleInfo.Scoped {
     if (universal.isEmpty()) return this

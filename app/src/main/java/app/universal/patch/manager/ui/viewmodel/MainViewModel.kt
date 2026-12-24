@@ -1,6 +1,13 @@
 package app.universal.patch.manager.ui.viewmodel
 
+import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.data.platform.SharedApkFiles
+import app.universal.patch.manager.data.room.apps.downloaded.DownloadedApp
+import app.universal.patch.manager.data.room.apps.installed.InstalledApp
+import app.universal.patch.manager.domain.batch.batchOriginalPackageName
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import android.app.Activity
 import android.app.Application
 import android.content.Intent
@@ -24,7 +31,10 @@ import app.universal.patch.manager.receiver.BundleUpdateNotificationDismissRecei
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.ui.model.navigation.SelectedApplicationInfo
 import app.universal.patch.manager.ui.theme.Theme
+import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
+import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.PatchSelection
+import kotlinx.coroutines.ensureActive
 import app.universal.patch.manager.util.AnnouncementDeepLinkIntent
 import app.universal.patch.manager.worker.RootMountReconcileWorker
 import app.universal.patch.manager.util.BatchPatchIntents
@@ -37,8 +47,10 @@ import app.universal.patch.manager.util.SplitArchiveIntent
 import app.universal.patch.manager.util.SplitArchiveIntentParser
 import app.universal.patch.manager.util.tag
 import app.universal.patch.manager.util.toast
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
@@ -54,6 +66,49 @@ data class BatchPatchRequest(
     val scheduled: Boolean = false
 )
 
+internal data class RepatchBuild(val packageName: String, val version: String?, val code: Long)
+internal data class RepatchTarget(
+    val app: SelectedApp,
+    val remembered: Boolean,
+    val download: DownloadedApp? = null,
+)
+
+internal suspend fun resolveRepatchTarget(
+    entry: InstalledApp,
+    suggestedVersion: suspend (String) -> String?,
+    readBuild: suspend (File) -> RepatchBuild?,
+    downloaded: suspend (SelectedApp.Search) -> SelectedApp.Local?,
+): RepatchTarget {
+    val packageName = batchOriginalPackageName(entry)
+    val file = try {
+        entry.repatchSourcePath?.takeIf(String::isNotBlank)?.let(::File)?.takeIf(File::isFile)
+            ?.let(SharedApkFiles::resolve)?.takeIf(File::isFile)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+    // The saved row and download index may describe an older build at the same path.
+    suspend fun checked(local: SelectedApp.Local): SelectedApp.Local? {
+        val build = try {
+            readBuild(local.file)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (build.packageName != packageName) return null
+        return local.copy(version = build.version?.takeIf(String::isNotBlank) ?: local.version, versionCode = build.code)
+    }
+    if (file != null) {
+        val remembered = SelectedApp.Local(packageName, entry.version, file, temporary = false, resolved = false)
+        checked(remembered)?.let { return RepatchTarget(it, remembered = true) }
+    }
+    val search = SelectedApp.Search(packageName, suggestedVersion(packageName))
+    val cached = downloaded(search)?.let { checked(it) }
+    return RepatchTarget(cached ?: search, remembered = false)
+}
+
 class MainViewModel(
     private val patchBundleRepository: PatchBundleRepository,
     private val patchSelectionRepository: PatchSelectionRepository,
@@ -63,10 +118,49 @@ class MainViewModel(
     private val batchPlanResolver: BatchPlanResolver,
     private val app: Application,
     val prefs: PreferencesManager,
-    private val json: Json
+    private val json: Json,
+    private val fs: Filesystem,
+    private val pm: PM
 ) : ViewModel() {
-    private val appSelectChannel = Channel<SelectedApplicationInfo.ViewModelParams>(Channel.BUFFERED)
-    val appSelectFlow = appSelectChannel.receiveAsFlow()
+    private val appSelectChannel = Channel<AppSelection>(
+        capacity = Channel.BUFFERED,
+        onUndeliveredElement = { discardSelectorInput(it.params.app) }
+    )
+    private data class AppSelection(
+        val params: SelectedApplicationInfo.ViewModelParams,
+        val download: DownloadedApp?,
+    )
+
+    // A replacement can also arrive while navigation is buffered. Never charge it for the old APK.
+    val appSelectFlow = appSelectChannel.receiveAsFlow().mapNotNull { (params, download) ->
+        if (download != null) {
+            val local = params.app as? SelectedApp.Local ?: return@mapNotNull null
+            val current = try {
+                downloadedAppRepository.markUsedIfCurrent(download, local.file)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                Log.w(tag, "Cannot reopen cached Repatch input for ${local.packageName}", e)
+                false
+            }
+            if (!current || !local.file.isFile) return@mapNotNull null
+        }
+        params
+    }
+
+    private fun discardSelectorInput(app: SelectedApp) {
+        if (app !is SelectedApp.Local || !app.temporary) return
+        val file = app.file
+        if (file.parentFile == fs.uiTempDir && file.name.startsWith("selector-") && file.isFile) {
+            file.delete()
+        }
+    }
+
+    override fun onCleared() {
+        appSelectChannel.cancel()
+        super.onCleared()
+    }
+
     private val legacyImportActivityChannel = Channel<Intent>()
     val legacyImportActivityFlow = legacyImportActivityChannel.receiveAsFlow()
     private val bundleDeepLinkChannel = Channel<BundleDeepLink>(Channel.BUFFERED)
@@ -95,22 +189,28 @@ class MainViewModel(
         return patchBundleRepository.suggestedVersions.first()[packageName]
     }
 
-    private suspend fun findDownloadedApp(app: SelectedApp): SelectedApp.Local? {
+    private suspend fun findDownloadedApp(
+        app: SelectedApp,
+        preview: ((DownloadedApp) -> Unit)? = null,
+    ): SelectedApp.Local? {
         if (app !is SelectedApp.Search) return null
 
-        val suggestedVersion = suggestedVersion(app.packageName)
+        val suggestedVersion = if (preview != null) app.version else suggestedVersion(app.packageName)
         val downloadedApp = if (suggestedVersion != null) {
-            downloadedAppRepository.get(app.packageName, suggestedVersion, markUsed = true)
+            downloadedAppRepository.get(app.packageName, suggestedVersion, markUsed = preview == null)
         } else {
-            downloadedAppRepository.getLatest(app.packageName, markUsed = true)
+            downloadedAppRepository.getLatest(app.packageName, markUsed = preview == null)
         } ?: return null
 
         val file = try {
-            downloadedAppRepository.getApkFileForApp(downloadedApp)
+            downloadedAppRepository.getApkFileForApp(downloadedApp).takeIf(File::isFile) ?: return null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Log.w(tag, "Downloaded APK file not found for ${downloadedApp.packageName}", e)
             return null
         }
+        preview?.invoke(downloadedApp)
         return SelectedApp.Local(
             downloadedApp.packageName,
             downloadedApp.version,
@@ -119,24 +219,13 @@ class MainViewModel(
         )
     }
 
-    private suspend fun findRememberedRepatchApp(
-        packageName: String,
-        sourceEntryKey: String?
-    ): SelectedApp.Local? {
-        val sourceRecord = sourceEntryKey
-            ?.let { installedAppRepository.get(it) }
-            ?: return null
-        val sourcePath = sourceRecord.repatchSourcePath
-            ?.takeIf(String::isNotBlank)
-            ?: return null
-        val file = SharedApkFiles.resolve(File(sourcePath)).takeIf(File::isFile) ?: return null
-        return SelectedApp.Local(
-            packageName = packageName,
-            version = sourceRecord.version,
-            file = file,
-            temporary = false,
-            resolved = false
-        )
+    internal suspend fun repatchTarget(entry: InstalledApp) = withContext(Dispatchers.IO) {
+        var download: DownloadedApp? = null
+        val target = resolveRepatchTarget(entry, ::suggestedVersion, readBuild = { file ->
+            SplitArchiveDisplayResolver.resolvePackageInfo(file, fs.tempDir, pm, coroutineContext::ensureActive)
+                ?.let { RepatchBuild(it.packageName, it.versionName, pm.getVersionCode(it)) }
+        }) { search -> findDownloadedApp(search) { download = it } }
+        return@withContext if (target.app is SelectedApp.Local) target.copy(download = download) else target
     }
 
     fun selectApp(
@@ -146,14 +235,21 @@ class MainViewModel(
         persistConfiguration: Boolean = true,
         returnToDashboard: Boolean = false,
         batchQueue: Boolean = false,
-        sourceEntryKey: String? = null
-    ) = viewModelScope.launch {
-        val resolved = findDownloadedApp(app) ?: app
-        val selectionPayloadJson = selectionPayload?.let { json.encodeToString(it) }
-        val rememberedUseMount = sourceEntryKey
-            ?.let { installedAppRepository.get(it)?.useMount }
-        appSelectChannel.send(
-            SelectedApplicationInfo.ViewModelParams(
+        sourceEntryKey: String? = null,
+        resolvedRepatch: Boolean = false,
+        repatchDownload: DownloadedApp? = null,
+    ): Job {
+        var handedToChannel = false
+        val job = viewModelScope.launch {
+            // Do not substitute a new download or recommendation after the launch checks.
+            val resolved = if (resolvedRepatch) app else findDownloadedApp(app) ?: app
+            val download = if (resolvedRepatch && app is SelectedApp.Local && app.resolved) {
+                repatchDownload ?: return@launch
+            } else null
+            val selectionPayloadJson = selectionPayload?.let { json.encodeToString(it) }
+            val rememberedUseMount = sourceEntryKey
+                ?.let { installedAppRepository.get(it)?.useMount }
+            val params = SelectedApplicationInfo.ViewModelParams(
                 app = resolved,
                 patches = patches,
                 selectionPayloadJson = selectionPayloadJson,
@@ -163,7 +259,14 @@ class MainViewModel(
                 sourceEntryKey = sourceEntryKey,
                 useMount = rememberedUseMount
             )
-        )
+            // A cancelled send may already have delivered the file. Only the channel can tell.
+            handedToChannel = true
+            appSelectChannel.send(AppSelection(params, download))
+        }
+        job.invokeOnCompletion {
+            if (!handedToChannel) discardSelectorInput(app)
+        }
+        return job
     }
 
     fun selectApp(app: SelectedApp) = selectApp(app, null, null, true)
@@ -177,17 +280,12 @@ class MainViewModel(
         batchQueue: Boolean = false,
         sourceEntryKey: String? = null
     ) = viewModelScope.launch {
-        val rememberedSourceExists = sourceEntryKey
-            ?.let { installedAppRepository.get(it)?.repatchSourcePath }
-            ?.takeIf(String::isNotBlank)
-            ?.let(::File)
-            ?.isFile == true
-        val rememberedApp = findRememberedRepatchApp(packageName, sourceEntryKey)
-        if (rememberedSourceExists && rememberedApp == null) {
+        val entry = sourceEntryKey?.let { installedAppRepository.get(it) }
+        val target = entry?.let { repatchTarget(it) }
+        if (target != null && !target.remembered && !entry.repatchSourcePath.isNullOrBlank()) {
             app.toast(app.getString(R.string.repatch_source_missing_description))
         }
-        val selectedApp = rememberedApp
-            ?: SelectedApp.Search(packageName, suggestedVersion(packageName))
+        val selectedApp = target?.app ?: SelectedApp.Search(packageName, suggestedVersion(packageName))
         selectApp(
             selectedApp,
             patches,
@@ -195,7 +293,9 @@ class MainViewModel(
             persistConfiguration,
             returnToDashboard,
             batchQueue,
-            sourceEntryKey
+            sourceEntryKey,
+            resolvedRepatch = target != null,
+            repatchDownload = target?.download,
         )
     }
 
@@ -295,7 +395,7 @@ class MainViewModel(
             }
 
             BatchPatchIntents.ACTION_CHECK_UPDATES -> viewModelScope.launch {
-                runCatching { patchBundleRepository.updateCheck() }
+                runCatching { patchBundleRepository.updateCheck(userInitiated = true) }
                     .onFailure { Log.w(tag, "Failed to refresh patch bundles", it) }
                 openOutdatedBatch()
             }

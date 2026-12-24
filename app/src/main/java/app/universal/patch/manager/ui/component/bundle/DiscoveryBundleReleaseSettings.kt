@@ -9,6 +9,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import app.universal.patch.manager.R
 import app.universal.patch.manager.domain.bundles.*
+import app.universal.patch.manager.domain.repository.BundleUpdateNetworkBlock
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.network.api.ExternalBundlesApi
 import app.universal.patch.manager.network.api.ExternalBundlesEndpoints
@@ -17,6 +18,7 @@ import app.universal.patch.manager.network.utils.getOrThrow
 import app.universal.patch.manager.network.utils.getOrNull
 import app.universal.patch.manager.ui.component.settings.ExpressiveSettingsSwitch
 import app.universal.patch.manager.ui.screen.BundleHistorySheet
+import app.universal.patch.manager.ui.screen.MeteredDownloadConfirmationDialog
 import app.universal.patch.manager.ui.viewmodel.BundleDiscoveryViewModel
 import app.universal.patch.manager.util.toast
 import io.ktor.http.Url
@@ -36,6 +38,45 @@ private data class DiscoveryReleaseState(
     val metadata: ExternalBundleMetadata?
 )
 
+internal suspend fun discoveryPickerSnapshot(
+    api: ExternalBundlesApi, endpoint: String, sourceUrl: String, metadata: ExternalBundleMetadata
+): ExternalBundleSnapshot {
+    val selected = registryReleaseSource(endpoint, metadata.sourceUrl, metadata.ownerName, metadata.repoName)
+    require(selected != null && sameDiscoveryRepository(selected.sourceUrl, sourceUrl))
+    val path = Url(sourceUrl).encodedPath.trim('/')
+    fun accepts(row: ExternalBundleSnapshot) = row.bundleType.isNotBlank() &&
+        !row.conflictsWithRepository(path.substringBeforeLast('/'), path.substringAfterLast('/'), sourceUrl)
+
+    val legacy = legacyDiscoveryEndpoint(endpoint)
+    val numeric = legacy?.bundleId != null
+    if (legacy?.bundleId != null) {
+        // Only an unavailable legacy row permits fallback. A conflicting publisher must stop here.
+        api.getBundleById(legacy.bundleId, legacy.host, forceRefresh = true, cacheRelease = ::accepts)
+            .getOrNull()?.let { original ->
+                require(accepts(original))
+                return original.copy(sourceUrl = sourceUrl)
+            }
+        require(numericDiscoverySource(metadata.sourceUrl, metadata.ownerName, metadata.repoName) == sourceUrl)
+        require(metadata.version.isNotBlank() && !metadata.version.equals("latest", true))
+    }
+
+    fun acceptsRelease(row: ExternalBundleSnapshot) = accepts(row) && (!numeric ||
+        (row.sourceUrl.isNotBlank() && row.version == metadata.version &&
+            (metadata.isPrerelease == null || row.isPrerelease == metadata.isPrerelease)))
+
+    // A refresh can save a registry ID before the numeric endpoint migrates. Never guess its catalog.
+    val registry = ExternalBundlesEndpoints.REGISTRY_HOST
+    val byId = if (metadata.bundleId > 0 && (!numeric || metadata.apiHost.equals(registry, true))) {
+        api.getBundleById(metadata.bundleId, if (numeric) registry else metadata.apiHost ?: registry,
+            cacheRelease = ::acceptsRelease).getOrNull()
+    } else null
+    val snapshot = requireNotNull(byId ?: api.getBundleForSource(sourceUrl,
+        metadata.isPrerelease, metadata.version, cacheRelease = ::acceptsRelease).getOrThrow())
+    // The cache filter skips invalid entries but still returns a fresh reply to its caller.
+    require(acceptsRelease(snapshot))
+    return snapshot.copy(sourceUrl = sourceUrl)
+}
+
 @Composable
 internal fun DiscoveryBundleReleaseSettings(source: RemotePatchBundle) {
     val repository = koinInject<PatchBundleRepository>()
@@ -50,14 +91,18 @@ internal fun DiscoveryBundleReleaseSettings(source: RemotePatchBundle) {
         mutableStateOf<ExternalBundleSnapshot?>(null)
     }
 
-    LaunchedEffect(source.uid, source.endpoint) {
+    // History can resolve a different publisher without replacing the numeric endpoint.
+    var reload by remember(source.uid, source.endpoint) { mutableIntStateOf(0) }
+    LaunchedEffect(source.uid, source.endpoint, reload) {
         selection = withContext(Dispatchers.IO) {
             val metadata = ExternalBundleMetadataStore.read(source.bundleDirectory)
                 ?: return@withContext null
-            val registry = registryBundleIconSource(source.endpoint, metadata?.sourceUrl,
-                metadata?.ownerName, metadata?.repoName, metadata?.isPrerelease, metadata?.downloadUrl)
-                ?: return@withContext null
-            val version = runCatching { Url(source.endpoint).parameters["version"] }.getOrNull()
+            // An icon hint cannot authorize a channel change. Numeric IDs need a resolved source.
+            val registry = registryReleaseSource(source.endpoint, metadata.sourceUrl,
+                metadata.ownerName, metadata.repoName, metadata.isPrerelease) ?: return@withContext null
+            // Room can still hold the legacy path pin after the sidecar was migrated.
+            val version = (discoveryManifestEndpoint(source.endpoint)?.version
+                ?: runCatching { Url(source.endpoint).parameters["version"] }.getOrNull())
                 ?.takeUnless { it.equals("latest", true) || it.isBlank() }
             val stored = RepositoryBundleSettingsStore.read(source.bundleDirectory)
             val settings = if (version != null) stored.copy(useSpecificVersion = true)
@@ -70,11 +115,25 @@ internal fun DiscoveryBundleReleaseSettings(source: RemotePatchBundle) {
     val isCurrent = state.endpoint == source.endpoint
     val canEdit = isCurrent && !busy
 
-    fun apply(settings: RepositoryBundleSettings, version: String? = null) {
+    var pendingMetered by remember(source.uid, source.endpoint) {
+        mutableStateOf<Pair<RepositoryBundleSettings, String?>?>(null)
+    }
+    fun apply(settings: RepositoryBundleSettings, version: String? = null, confirmed: Boolean = false) {
         if (!isCurrent || busy) return
         busy = true
         scope.launch {
             try {
+                when (repository.downloadNetworkBlock(allowMeteredOnce = confirmed)) {
+                    BundleUpdateNetworkBlock.OFFLINE -> {
+                        context.toast(context.getString(R.string.bundle_update_offline))
+                        return@launch
+                    }
+                    BundleUpdateNetworkBlock.METERED -> {
+                        pendingMetered = settings to version
+                        return@launch
+                    }
+                    null -> Unit
+                }
                 // History can select a pre-release while the saved tracking channel is Release.
                 // Exact versions must not be restricted by that saved channel.
                 val channel = if (version != null || settings.useLatest) null else settings.usePrereleases
@@ -82,15 +141,25 @@ internal fun DiscoveryBundleReleaseSettings(source: RemotePatchBundle) {
                     ExternalBundlesEndpoints.REGISTRY_HOST, state.sourceUrl, channel))
                 val url = if (version == null) latest else latest.replace("version=latest",
                     "version=" + URLEncoder.encode(version, "UTF-8"))
-                repository.updateRemoteEndpoint(source, url, discoverySettings = settings)
+                val updated = repository.updateRemoteEndpoint(source, url,
+                    discoverySettings = settings, allowMeteredOnce = confirmed)
+                if (!updated) reload++
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
+                reload++
                 context.toast(failure.message ?: context.getString(R.string.patch_bundle_discovery_error))
             } finally {
                 busy = false
             }
         }
+    }
+
+    pendingMetered?.let { (settings, version) ->
+        MeteredDownloadConfirmationDialog(
+            onDismiss = { pendingMetered = null },
+            onDownloadAnyways = { apply(settings, version, confirmed = true) },
+        )
     }
 
     fun openHistory() {
@@ -99,15 +168,11 @@ internal fun DiscoveryBundleReleaseSettings(source: RemotePatchBundle) {
         scope.launch {
             try {
                 val metadata = state.metadata ?: error(context.getString(R.string.patch_bundle_discovery_error))
-                val byId = if (metadata.bundleId > 0) api.getBundleById(metadata.bundleId,
-                    metadata.apiHost ?: ExternalBundlesEndpoints.REGISTRY_HOST).getOrNull() else null
-                val snapshot = requireNotNull(byId ?: api.getBundleForSource(state.sourceUrl,
-                    metadata.isPrerelease, metadata.version).getOrThrow())
-                require(snapshot.bundleType.isNotBlank())
-                history = snapshot.copy(sourceUrl = state.sourceUrl)
+                history = discoveryPickerSnapshot(api, state.endpoint, state.sourceUrl, metadata)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
+                reload++
                 context.toast(failure.message ?: context.getString(R.string.patch_bundle_discovery_error))
             } finally {
                 busy = false

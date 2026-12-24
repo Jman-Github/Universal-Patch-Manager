@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import app.universal.patch.manager.util.catalogErrorMessage
 import app.universal.patch.manager.R
 import app.universal.patch.manager.ui.component.ScrollableBottomSheet
+import app.universal.patch.manager.network.api.matchesPickerRelease
 import app.universal.patch.manager.network.dto.ExternalBundleSnapshot
 import app.universal.patch.manager.network.dto.HistoricalRelease
 import app.universal.patch.manager.ui.component.LazyColumnWithScrollbar
@@ -79,14 +80,11 @@ internal fun BundleHistorySheet(
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 if (!append || !failure.message.orEmpty().contains("Catalog changed", true)) throw failure
-                // Cursors pin a generation. Discard old pages before restarting.
-                releases = emptyList()
-                generation = null
+                // Keep the visible generation until its replacement has loaded.
                 append = false
                 viewModel.releaseHistory(bundle.sourceUrl, null, true)
             }
             if (append && generation != page.generation) {
-                releases = emptyList()
                 append = false
                 page = viewModel.releaseHistory(bundle.sourceUrl, null, true)
             }
@@ -116,9 +114,6 @@ internal fun BundleHistorySheet(
                 IconButton(enabled = !loading, onClick = {
                     append = false
                     force = true
-                    releases = emptyList()
-                    generation = null
-                    nextCursor = null
                     loading = true
                     request++
                 }) {
@@ -135,9 +130,9 @@ internal fun BundleHistorySheet(
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 items(releases, key = { it.id }) { release ->
                     generation?.let { currentGeneration ->
-                        key(currentGeneration, release.id) {
+                        key(currentGeneration, release, bundle.sourceUrl, bundle.bundleType, selectionMode) {
                             HistoricalReleaseCard(release, currentGeneration, viewModel, onViewPatches,
-                                if (selectionMode) bundle.bundleType else null)
+                                if (selectionMode) bundle else null)
                         }
                     }
                 }
@@ -169,8 +164,9 @@ private fun HistoricalReleaseCard(
     generation: String,
     viewModel: BundleDiscoveryViewModel,
     onViewPatches: (ExternalBundleSnapshot) -> Unit,
-    requiredBundleType: String? = null,
+    selection: ExternalBundleSnapshot?,
 ) {
+    val requiredBundleType = selection?.bundleType
     val context = LocalContext.current
     var showNotes by remember { mutableStateOf(false) }
     var showBundles by remember { mutableStateOf(false) }
@@ -198,17 +194,18 @@ private fun HistoricalReleaseCard(
         }
     }
     fun matchesRequiredBundle(historical: ExternalBundleSnapshot): Boolean =
-        requiredBundleType == null ||
-            (historical.bundleType.equals(requiredBundleType, true) &&
+        selection == null ||
+            (historical.bundleType.equals(selection.bundleType, true) &&
                 !historical.isBundleV3 && !historical.downloadUrl.isNullOrBlank() &&
-                historical.version.isNotBlank())
+                historical.matchesPickerRelease(release, selection.sourceUrl))
 
     LaunchedEffect(showBundles, bundlesRequest) {
         if (!showBundles || (requiredBundleType == null && bundles != null)) return@LaunchedEffect
         bundlesLoading = true
         bundlesError = null
         try {
-            val loaded = bundles ?: viewModel.historicalBundles(release, generation).also { bundles = it }
+            val loaded = bundles ?: viewModel.historicalBundles(release, generation, selection?.sourceUrl)
+                .also { bundles = it }
             if (requiredBundleType != null) {
                 loaded.firstOrNull(::matchesRequiredBundle)?.let(onViewPatches)
             }

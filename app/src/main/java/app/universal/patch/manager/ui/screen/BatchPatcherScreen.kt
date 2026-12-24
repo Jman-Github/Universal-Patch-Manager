@@ -84,7 +84,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel as destinationViewModel
 import app.universal.patch.manager.R
+import app.universal.patch.manager.ui.component.patcher.PatchWarningNotice
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.batch.BatchInstallOutcome
 import app.universal.patch.manager.domain.batch.BatchInstallPolicy
@@ -93,6 +95,7 @@ import app.universal.patch.manager.domain.batch.BatchItemState
 import app.universal.patch.manager.domain.batch.BatchPatchItem
 import app.universal.patch.manager.domain.batch.BatchPhase
 import app.universal.patch.manager.domain.batch.BatchRunState
+import app.universal.patch.manager.domain.batch.BatchSelectionIssue
 import app.universal.patch.manager.domain.batch.canStartBatchPatch
 import app.universal.patch.manager.domain.batch.selectedBundleNames
 import app.universal.patch.manager.domain.installer.shouldUseConfiguredInstallerWithoutPrompt
@@ -102,6 +105,7 @@ import app.universal.patch.manager.ui.component.AppIcon
 import app.universal.patch.manager.ui.component.AppLabel
 import app.universal.patch.manager.ui.component.AppScaffold
 import app.universal.patch.manager.ui.component.AppTopBar
+import app.universal.patch.manager.ui.component.ApkArchitectureDialog
 import app.universal.patch.manager.ui.component.CenteredDialogTitle
 import app.universal.patch.manager.ui.component.LazyColumnWithScrollbar
 import app.universal.patch.manager.ui.component.appVersionLabel
@@ -142,12 +146,10 @@ fun BatchPatcherHostEffects(viewModel: BatchPatcherViewModel) {
     }
 
     viewModel.rootDowngradeRequest?.let { request ->
-        ConfirmDialog(
-            onDismiss = viewModel::dismissRootDowngrade,
-            onConfirm = viewModel::confirmRootDowngrade,
-            title = stringResource(R.string.root_mount_downgrade_title),
-            description = request.appName + "\n\n" + request.reason,
-            icon = Icons.Outlined.Warning
+        RootDowngradeDialog(
+            target = request.target,
+            onDismiss = { viewModel.dismissRootDowngrade(request) },
+            onConfirm = { viewModel.confirmRootDowngrade(request) }
         )
     }
 
@@ -210,6 +212,7 @@ fun BatchPatcherScreen(
     onEditPatches: (key: String, SelectedApplicationInfo.PatchesSelector.ViewModelParams) -> Unit,
     viewModel: BatchPatcherViewModel = koinViewModel()
 ) {
+    val attachmentOwner = destinationViewModel { BatchPatcherViewModel.AttachmentOwner(viewModel) }
     val state by viewModel.state.collectAsState()
     val plugins by viewModel.plugins.collectAsState(initial = emptyList())
     val downloadedApps by viewModel.downloadedApps.collectAsState(initial = emptyList())
@@ -276,6 +279,7 @@ fun BatchPatcherScreen(
     KeepScreenOn(state?.phase in setOf(BatchPhase.RUNNING, BatchPhase.INSTALLING, BatchPhase.CANCELLING))
 
     val phase = state?.phase
+    val resultOnly = phase == BatchPhase.PREFLIGHT && viewModel.staleManualReview
     val showLoadingOverlay = state == null ||
         phase == BatchPhase.PLANNING ||
         phase == BatchPhase.CANCELLING
@@ -339,7 +343,7 @@ fun BatchPatcherScreen(
                 actions = {
                     IconButton(
                         onClick = { showReorderDialog = true },
-                        enabled = state?.phase == BatchPhase.PREFLIGHT &&
+                        enabled = phase == BatchPhase.PREFLIGHT && !resultOnly &&
                             state?.items.orEmpty().size > 1
                     ) {
                         Icon(
@@ -367,6 +371,12 @@ fun BatchPatcherScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 item {
+                    if (resultOnly) {
+                        OutlinedButton(onClick = requestBack, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.save_patched_app_dialog_leave))
+                        }
+                        return@item
+                    }
                     BatchHeader(
                         state = current,
                         allowBulkInstall = shouldUseConfiguredInstallerWithoutPrompt(
@@ -390,13 +400,14 @@ fun BatchPatcherScreen(
                             it.packageName == item.packageName
                         } > 1,
                         phase = current.phase,
+                        resultOnly = resultOnly,
                         isActiveInstall = isActiveInstall,
                         canInstall = current.canInstallBatchItem(item),
                         resultActionOrder = batchResultActionOrder,
                         hiddenResultActions = batchResultHiddenActions,
                         onToggle = { viewModel.toggleExcluded(item.key) },
                         onAttach = {
-                            viewModel.requestAttach(item.key)
+                            viewModel.requestAttach(item.key, attachmentOwner)
                         },
                         onForce = { viewModel.forceVersion(item.key) },
                         onEdit = {
@@ -405,10 +416,11 @@ fun BatchPatcherScreen(
                                     item.key,
                                     SelectedApplicationInfo.PatchesSelector.ViewModelParams(
                                         app = input,
-                                        currentSelection = item.selection,
-                                        options = item.options,
+                                        currentSelection = item.pickerSelection,
+                                        options = item.pickerOptions,
                                         preferredAppVersion = item.version,
-                                        preferredBundleUid = item.selection.keys.firstOrNull(),
+                                        missingPatchNames = item.patchReview?.missing?.values?.flatten()?.distinct(),
+                                        preferredBundleUid = (item.patchReview?.selection ?: item.selection).keys.firstOrNull(),
                                         useMount = item.useMount,
                                     )
                                 )
@@ -437,11 +449,18 @@ fun BatchPatcherScreen(
         }
     }
 
-    if (showLoadingOverlay) {
+    val architectureWarning by viewModel.architectureCheck.warning.collectAsState()
+    val warning = architectureWarning
+    if (showLoadingOverlay || viewModel.applyingAttachment) {
         TransparentLoadingDialog()
-    }
-
-    if (showStorageDialog && useCustomFilePicker) {
+    } else if (warning != null) {
+        ApkArchitectureDialog(warning)
+    } else if (viewModel.inspectingAttachment) {
+        TransparentLoadingDialog(
+            cancelButtonText = stringResource(R.string.cancel),
+            onCancel = viewModel::dismissAttachSelector
+        )
+    } else if (showStorageDialog && useCustomFilePicker) {
         PathSelectorDialog(
             roots = storageRoots,
             onSelect = { path ->
@@ -452,13 +471,11 @@ fun BatchPatcherScreen(
             allowDirectorySelection = false,
             lastDirectoryPreference = prefs.selectedAppApkInputLastDirectory
         )
-    }
-
-    viewModel.attachTarget?.let { key ->
+    } else viewModel.attachTarget?.let { key ->
         val targetItem = state?.items?.firstOrNull { it.key == key }
         val packageName = targetItem?.packageName ?: key
         AppSourceSelectorDialog(
-            plugins = plugins,
+            plugins = if (targetItem?.canAttachDownloader == true) plugins else emptyList(),
             installedApp = null,
             searchApp = SelectedApp.Search(packageName, targetItem?.version),
             activeSearchJob = viewModel.activePluginAction,
@@ -477,7 +494,7 @@ fun BatchPatcherScreen(
         )
     }
 
-    if (showReorderDialog) {
+    if (showReorderDialog && !resultOnly) {
         state?.takeIf { it.phase == BatchPhase.PREFLIGHT }?.let { current ->
             BatchOrderDialog(
                 items = current.items,
@@ -801,10 +818,7 @@ private fun FinishedHeader(
             Text(stringResource(R.string.batch_patch_install_all))
         }
     }
-    if (state.items.any {
-            it.state == BatchItemState.FAILED || it.state == BatchItemState.CANCELLED
-        }
-    ) {
+    if (state.canRetry) {
         OutlinedButton(onClick = onRetry, modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(R.string.retry))
         }
@@ -817,6 +831,7 @@ private fun BatchItemCard(
     item: BatchPatchItem,
     showBundleNames: Boolean,
     phase: BatchPhase,
+    resultOnly: Boolean,
     isActiveInstall: Boolean,
     canInstall: Boolean,
     resultActionOrder: List<BatchResultActionKey>,
@@ -837,10 +852,6 @@ private fun BatchItemCard(
     val canOpenProgress = item.hasProgressDetails
     val canUseLogs = item.state == BatchItemState.SUCCEEDED ||
         item.state == BatchItemState.FAILED
-    val canEdit = phase == BatchPhase.PREFLIGHT &&
-        item.state != BatchItemState.EXCLUDED &&
-        item.input != null &&
-        item.bundles.isNotEmpty()
     val showPackageName = !item.appName.equals(item.packageName, ignoreCase = true)
     val showStatus = phase != BatchPhase.PREFLIGHT || item.state != BatchItemState.READY
     val displayVersion = item.version?.takeIf(String::isNotBlank)
@@ -863,7 +874,7 @@ private fun BatchItemCard(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (phase == BatchPhase.PREFLIGHT) {
+                if (!resultOnly && phase == BatchPhase.PREFLIGHT && (item.canAttachInput || item.state == BatchItemState.EXCLUDED)) {
                     Checkbox(
                         checked = item.state != BatchItemState.EXCLUDED,
                         onCheckedChange = { onToggle() }
@@ -957,7 +968,35 @@ private fun BatchItemCard(
                 }
             }
 
-            item.message?.let {
+            if (item.hasPatchWarnings) {
+                PatchWarningNotice(item.appName, item.patchWarnings) { item.logLines }
+            }
+            if (item.state == BatchItemState.NEEDS_APK && item.input != null) {
+                Text(
+                    text = stringResource(R.string.batch_patch_attach_build_apk),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            if (item.state == BatchItemState.MISSING_PATCHES) {
+                item.patchReview?.issue?.let { issue ->
+                    Text(
+                        text = when (issue) {
+                            BatchSelectionIssue.MixedBundles -> stringResource(R.string.mixed_patch_bundles_description)
+                            BatchSelectionIssue.MixedRevancedVersions ->
+                                stringResource(R.string.mixed_revanced_patcher_versions_description)
+                            is BatchSelectionIssue.RequiredOptions ->
+                                stringResource(R.string.patcher_download_required_options, issue.patches.joinToString(", "))
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+            val message = if (item.batchDownloadFailed && item.state == BatchItemState.NEEDS_APK) {
+                stringResource(R.string.batch_download_missing_failed)
+            } else item.message
+            message?.let {
                 Text(
                     text = it,
                     style = MaterialTheme.typography.bodySmall,
@@ -972,7 +1011,7 @@ private fun BatchItemCard(
                 )
             }
 
-            if (phase == BatchPhase.PREFLIGHT && item.state != BatchItemState.EXCLUDED) {
+            if (!resultOnly && phase == BatchPhase.PREFLIGHT && item.canAttachInput) {
                 BatchQuickActionRow {
                     if (item.state == BatchItemState.NEEDS_APK) {
                         BatchQuickActionButton(
@@ -988,12 +1027,14 @@ private fun BatchItemCard(
                             description = stringResource(R.string.batch_patch_use_anyway)
                         )
                     }
-                    if (canEdit) {
+                    if (item.canEditPatches) {
                         BatchQuickActionButton(
                             onClick = onEdit,
                             icon = Icons.Outlined.Tune,
                             description = stringResource(R.string.batch_patch_edit_patches)
                         )
+                    }
+                    if (item.canReplaceInput) {
                         BatchQuickActionButton(
                             onClick = onAttach,
                             icon = Icons.Outlined.Edit,
@@ -1253,6 +1294,7 @@ private fun BatchStatusPill(state: BatchItemState) {
         BatchItemState.FAILED,
         BatchItemState.VERSION_MISMATCH,
         BatchItemState.NEEDS_APK,
+        BatchItemState.MISSING_PATCHES,
         BatchItemState.NO_PATCHES -> MaterialTheme.colorScheme.errorContainer to
             MaterialTheme.colorScheme.onErrorContainer
 
@@ -1285,6 +1327,7 @@ private fun batchStateLabel(state: BatchItemState): String = stringResource(
     when (state) {
         BatchItemState.READY -> R.string.batch_patch_state_ready
         BatchItemState.NEEDS_APK -> R.string.batch_patch_state_needs_apk
+        BatchItemState.MISSING_PATCHES -> R.string.patcher_missing_patch_review
         BatchItemState.VERSION_MISMATCH -> R.string.batch_patch_state_version_mismatch
         BatchItemState.NO_PATCHES -> R.string.batch_patch_state_no_patches
         BatchItemState.EXCLUDED -> R.string.batch_patch_state_excluded

@@ -194,8 +194,8 @@ fun main() = runBlocking {
     val root = Files.createTempDirectory("app-entry-lifecycle-").toFile()
     try {
         val app = Application(root.resolve("cache").apply { mkdir() })
-        fun vm(state: SavedStateHandle) = AppEntryArchiveViewModel(
-            app, Filesystem(), PM(), InstalledAppRepository(), PatchBundleRepository(), state)
+        val archive = AppEntryArchive(app, Filesystem(), PM(), InstalledAppRepository(), PatchBundleRepository())
+        fun vm(state: SavedStateHandle) = AppEntryArchiveViewModel(app, archive, state)
         val first = AppEntryArchive.ExportEntry(Record("saved.first", "1"))
         val second = AppEntryArchive.ExportEntry(Record("saved.second", "2"))
         val unavailable = AppEntryArchive.ExportEntry(Record("saved.missing", "3"), false)

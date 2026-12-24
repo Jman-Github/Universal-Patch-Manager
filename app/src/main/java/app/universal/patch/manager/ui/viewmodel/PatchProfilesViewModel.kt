@@ -1,7 +1,6 @@
 package app.universal.patch.manager.ui.viewmodel
 
 import android.app.Application
-import android.content.pm.PackageInfo
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,27 +12,40 @@ import app.universal.patch.manager.data.room.options.Option.SerializedValue as S
 import app.universal.patch.manager.domain.bundles.PatchBundleSource
 import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
 import app.universal.patch.manager.domain.bundles.RemotePatchBundle
+import app.universal.patch.manager.domain.installer.copyInstallPayloadTo
 import app.universal.patch.manager.domain.repository.DuplicatePatchProfileNameException
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.domain.repository.PatchProfile
 import app.universal.patch.manager.domain.repository.PatchProfileRepository
+import app.universal.patch.manager.domain.repository.ProfileSourceIndex
 import app.universal.patch.manager.domain.repository.resolvePatchProfileAppVersion
+import app.universal.patch.manager.domain.repository.launchAvailability
 import app.universal.patch.manager.domain.repository.remapLocalBundles
+import app.universal.patch.manager.domain.repository.toSignatureMap
+import app.universal.patch.manager.domain.repository.profileSignature
 import app.universal.patch.manager.domain.repository.toConfiguration
-import app.universal.patch.manager.patcher.split.SplitApkInspector
+import app.universal.patch.manager.patcher.patch.PatchBundleInfo
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
+import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
 import app.universal.patch.manager.util.APK_FILE_EXTENSIONS
 import app.universal.patch.manager.util.PM
 import app.universal.patch.manager.util.mutableStateSetOf
 import app.universal.patch.manager.util.tag
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import app.universal.patch.manager.ui.model.SelectedApp
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
@@ -62,15 +74,60 @@ enum class BundleSourceType {
     Local
 }
 
-data class BundleDetail(
+data class ProfileBundleRow(
+    val index: Int,
     val uid: Int,
-    val displayName: String?,
-    val patchCount: Int,
+    val sourceName: String?,
+    val sourceEndpoint: String?,
     val patches: List<String>,
-    val options: Map<String, List<BundleOptionDisplay>>,
-    val isAvailable: Boolean,
+    val liveUid: Int?,
+    val displayName: String?,
     val type: BundleSourceType
-)
+) {
+    val isAvailable get() = liveUid != null
+    val label get() = displayName ?: uid.toString()
+}
+
+data class BundleDetail(
+    val row: ProfileBundleRow,
+    val options: Map<String, List<BundleOptionDisplay>>,
+    val patchLabels: Map<String, String> = emptyMap(),
+) {
+    val patchCount get() = row.patches.size
+}
+
+private val morpheIdSuffix = Regex(""" \[morphe:[0-9a-f]{32}\]$""")
+
+internal fun PatchProfilePayload.Bundle.profilePatchLabels(scoped: PatchBundleInfo.Scoped?) =
+    patches.associateWith { key ->
+        scoped?.storedPatchIndex?.get(key)?.displayName?.takeIf { it.isNotBlank() }
+            ?: patchDisplayInfo?.get(key)?.label?.takeIf { it.isNotBlank() }
+            ?: key.replace(morpheIdSuffix, "").ifBlank { key }
+    }
+
+internal fun ProfileSourceIndex.profileBundleRow(index: Int, bundle: PatchProfilePayload.Bundle): ProfileBundleRow {
+    val source = sourceFor(bundle)
+    return ProfileBundleRow(
+        index, bundle.bundleUid, bundle.sourceName, bundle.sourceEndpoint, bundle.patches,
+        source?.uid, source?.displayTitle ?: bundle.displayName ?: bundle.sourceName, source.determineType(bundle)
+    )
+}
+
+internal fun PatchProfilePayload.replaceProfileBundle(
+    row: ProfileBundleRow, target: PatchBundleSource, sources: List<PatchBundleSource>
+): PatchProfilePayload? {
+    // A missing source and its live sibling can share a UID. Recheck the selected row after the dialog.
+    val saved = bundles.getOrNull(row.index) ?: return null
+    val index = ProfileSourceIndex(sources.associateBy { it.uid })
+    if (index.profileBundleRow(row.index, saved) != row) return null
+    val replacement = saved.copy(
+        bundleUid = target.uid,
+        displayName = target.displayTitle,
+        sourceName = target.patchBundle?.manifestAttributes?.name ?: target.name,
+        sourceEndpoint = target.asRemoteOrNull?.endpoint
+    )
+    return copy(bundles = bundles.toMutableList().apply { this[row.index] = replacement })
+}
 
 data class BundleOptionDisplay(
     val key: String,
@@ -95,48 +152,66 @@ private fun Any?.toDisplayString(): String = when (this) {
     else -> toString()
 }
 
-private fun Map<Int, Map<String, Map<String, Any?>>>.toStringMap(): Map<Int, Map<String, Map<String, String>>> =
-    mapValues { (_, patchMap) ->
-        patchMap.mapValues { (_, optionMap) ->
-            optionMap.mapValues { (_, value) -> value.toDisplayString() }
-        }
-    }
-
-private fun Map<String, Map<String, app.universal.patch.manager.data.room.options.Option.SerializedValue>>.toSerializedStringMap(): Map<String, Map<String, String>> =
-    mapValues { (_, options) -> options.mapValues { (_, value) -> value.toJsonString() } }
-
 private fun <T> Map<String, T>.getIgnoreCase(key: String): T? =
     this[key]
         ?: this[key.trim()]
-        ?: entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
+        ?: entries.singleOrNull { it.key.trim().equals(key.trim(), ignoreCase = true) }?.value
+
+internal fun PatchProfilePayload.Bundle.profileOptionDisplays(
+    scoped: PatchBundleInfo.Scoped?,
+    resolvedOptions: Map<String, Map<String, Any?>> = emptyMap(),
+): Map<String, List<BundleOptionDisplay>> = buildMap {
+    val index = scoped?.storedPatchIndex.orEmpty()
+    val pending = scoped?.unresolvedMorpheOptionKeys.orEmpty()
+    val selected = patches.toSet()
+    val cached = optionDisplayInfo.orEmpty()
+    // Resolved options can span several saved rows. Only show this row's keys, including
+    // former IDs, and keep its spelling rather than caching a second entry for the current ID.
+    val byPatch = (selected + options.keys + cached.keys).groupBy { key ->
+        val stored = key.trim()
+        val exact = index[key] ?: index[stored]
+        when {
+            exact != null -> exact.name
+            pending.any { it.equals(stored, ignoreCase = true) } -> key
+            else -> index.getIgnoreCase(stored)?.name ?: key
+        }
+    }
+    for ((name, keys) in byPatch) {
+        val patch = index[name]
+        val current = resolvedOptions[name].orEmpty()
+        // The index has already grouped known aliases. A second case-insensitive lookup could
+        // borrow a value from a different, case-sensitive ID.
+        val saved = if (patch == null) options.getIgnoreCase(name) else keys.firstNotNullOfOrNull(options::get)
+        val labels = if (patch == null) cached.getIgnoreCase(name) else keys.firstNotNullOfOrNull(cached::get)
+        if (patch?.options.isNullOrEmpty() && current.isEmpty() && saved.isNullOrEmpty() && labels.isNullOrEmpty()) continue
+        val entries = buildBundleOptionDisplays(current, saved.orEmpty(), patch?.options.orEmpty(), labels.orEmpty())
+        val displayKeys = keys.filter(selected::contains).ifEmpty { listOf(keys.first()) }
+        for (key in displayKeys) put(key, entries)
+    }
+}
 
 private fun buildBundleOptionDisplays(
-    optionValues: Map<String, String>,
+    resolvedValues: Map<String, Any?>,
+    storedValues: Map<String, StoredOptionSerializedValue>,
     metadataOptions: List<app.universal.patch.manager.patcher.patch.Option<*>>,
     fallbackDisplayEntries: Map<String, PatchProfilePayload.OptionDisplayInfo>
 ): List<BundleOptionDisplay> {
     val metadataByKey = metadataOptions.associateBy { it.key }
-    val orderedKeys = buildList {
+    val orderedKeys = buildSet {
         addAll(metadataOptions.map { it.key })
-        addAll(optionValues.keys)
+        addAll(resolvedValues.keys)
+        addAll(storedValues.keys)
         addAll(fallbackDisplayEntries.keys)
-    }.distinct()
+    }
 
     return orderedKeys.map { key ->
         val option = metadataByKey[key]
         val fallbackEntry = fallbackDisplayEntries[key]
-        val serializedValue = optionValues[key]
-        val parsedResult = if (serializedValue != null && option != null) {
-            runCatching {
-                StoredOptionSerializedValue.fromJsonString(serializedValue).deserializeFor(option)
-            }
-        } else {
-            null
-        }
-        val parsedValue = parsedResult?.getOrNull()
+        val stored = storedValues[key]
         val effectiveValue = when {
-            parsedResult?.isSuccess == true -> parsedValue
-            serializedValue == null -> option?.default
+            key in resolvedValues -> resolvedValues[key]
+            stored == null -> option?.default
+            option != null -> runCatching { stored.deserializeFor(option) }.getOrNull()
             else -> null
         }
         val presetLabel = if (option != null && effectiveValue != null) {
@@ -145,15 +220,18 @@ private fun buildBundleOptionDisplays(
             null
         }
         val label = option?.title ?: fallbackEntry?.label ?: key
+        val resolved = if (key in resolvedValues) effectiveValue.toDisplayString() else null
+        val raw = resolved ?: stored?.toJsonString()
         val displayValue = presetLabel
+            ?: resolved
             ?: effectiveValue?.toDisplayString()
             ?: fallbackEntry?.displayValue
-            ?: serializedValue
+            ?: raw
             ?: ""
         BundleOptionDisplay(
             key = key,
             label = label,
-            value = serializedValue ?: effectiveValue?.toDisplayString().orEmpty(),
+            value = raw ?: effectiveValue?.toDisplayString().orEmpty(),
             displayValue = displayValue
         )
     }
@@ -212,96 +290,43 @@ class PatchProfilesViewModel(
     val selectedProfiles = mutableStateSetOf<Int>()
     private val splitWorkspace = filesystem.tempDir
 
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                profileApkCommit.withLock { recoverProfileApks() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(tag, "Failed to recover patch profile APKs", error)
+            }
+        }
+    }
+
     val profiles = combine(
         patchProfileRepository.profilesFlow(),
         patchBundleRepository.bundleInfoFlow,
         patchBundleRepository.sources
     ) { profiles, bundleInfoMap, sources ->
         val sourceMap = sources.associateBy { it.uid }
-        val endpointToSource = sources.mapNotNull { source ->
-            (source as? RemotePatchBundle)?.endpoint?.let { endpoint -> endpoint to source }
-        }.toMap()
-        val signatureMap = bundleInfoMap.mapValues { (_, info) ->
-            info.patches.map { it.name.trim().lowercase() }.toSet()
-        }
+        val signatureMap = bundleInfoMap.toSignatureMap()
         val availableIds = profiles.map { it.uid }.toSet()
         selectedProfiles.retainAll(availableIds)
         profiles.map { profile ->
-            val remappedPayload = profile.payload.remapLocalBundles(sources, signatureMap)
-            val workingPayload = if (remappedPayload === profile.payload) {
-                profile.payload
-            } else {
-                viewModelScope.launch(Dispatchers.Default) {
-                    patchProfileRepository.updateProfile(
-                        profile.uid,
-                        profile.packageName,
-                        profile.appVersion,
-                        profile.name,
-                        remappedPayload
-                    )
-                }
-                remappedPayload
-            }
+            val workingPayload = profile.payload.remapLocalBundles(sources, signatureMap)
+            val sourceIndex = ProfileSourceIndex(sourceMap)
             val workingProfile = profile.copy(payload = workingPayload)
             val effectiveAppVersion = workingProfile.effectiveAppVersion()
             val scopedBundles = bundleInfoMap.mapValues { (_, info) ->
                 info.forPackage(profile.packageName, effectiveAppVersion)
             }
-            val configuration = workingProfile.toConfiguration(scopedBundles, sourceMap)
-            val optionsByBundle = configuration.options.toStringMap()
-            val bundleNames = workingPayload.bundles.map { bundle ->
-                val resolvedSource = sourceMap[bundle.bundleUid]
-                    ?: bundle.sourceEndpoint?.let { endpointToSource[it] }
-                resolvedSource?.displayTitle
-                    ?: bundle.displayName
-                    ?: bundle.sourceName
-                    ?: bundle.bundleUid.toString()
-            }
+            val optionsByBundle = workingProfile.toConfiguration(scopedBundles, sourceMap).options
             var payloadNeedsDisplayUpdate = false
             val updatedBundles = workingPayload.bundles.toMutableList()
             val bundleDetails = workingPayload.bundles.mapIndexed { bundleIndex, bundle ->
-                val resolvedSource = sourceMap[bundle.bundleUid]
-                    ?: bundle.sourceEndpoint?.let { endpointToSource[it] }
-                val resolvedName = resolvedSource?.displayTitle ?: bundle.displayName ?: bundle.sourceName
-                val type = resolvedSource.determineType(bundle)
-                val resolvedUid = resolvedSource?.uid ?: bundle.bundleUid
-                val scopedInfo = scopedBundles[resolvedUid]
-                val fallbackOptions = bundle.options.toSerializedStringMap()
-                val resolvedOptions = optionsByBundle[resolvedUid]
-                val fallbackDisplayInfo = bundle.optionDisplayInfo
-                val patchMetadataForDisplay = scopedInfo
-                val patchMetadataByName = patchMetadataForDisplay?.patches
-                    ?.associateBy { it.name.trim().lowercase() }
-                    ?: emptyMap()
-                val optionPatchNames = buildSet {
-                    addAll(
-                        bundle.patches.filter { patchName ->
-                            patchMetadataByName[patchName.trim().lowercase()]
-                                ?.options
-                                ?.isNotEmpty() == true
-                        }
-                    )
-                    resolvedOptions?.keys?.let(::addAll)
-                    addAll(fallbackOptions.keys)
-                    fallbackDisplayInfo?.keys?.let(::addAll)
-                }
-                val optionDisplays = optionPatchNames.associateWith { patchName ->
-                    val metadataOptions = patchMetadataByName[patchName.trim().lowercase()]
-                        ?.options
-                        ?.toList()
-                        .orEmpty()
-                    val optionValues = resolvedOptions?.getIgnoreCase(patchName)
-                        ?.takeUnless { it.isEmpty() }
-                        ?: fallbackOptions.getIgnoreCase(patchName).orEmpty()
-                    val fallbackEntriesForPatch = fallbackDisplayInfo
-                        ?.getIgnoreCase(patchName)
-                        .orEmpty()
-                    buildBundleOptionDisplays(
-                        optionValues = optionValues,
-                        metadataOptions = metadataOptions,
-                        fallbackDisplayEntries = fallbackEntriesForPatch
-                    )
-                }
+                val row = sourceIndex.profileBundleRow(bundleIndex, bundle)
+                val scopedInfo = row.liveUid?.let(scopedBundles::get)
+                val resolvedOptions = row.liveUid?.let(optionsByBundle::get).orEmpty()
+                val optionDisplays = bundle.profileOptionDisplays(scopedInfo, resolvedOptions)
                 val optionDisplayInfoMap = optionDisplays
                     .filterValues { it.isNotEmpty() }
                     .mapValues { (_, entries) ->
@@ -314,27 +339,13 @@ class PatchProfilesViewModel(
                     payloadNeedsDisplayUpdate = true
                     updatedBundles[bundleIndex] = bundle.copy(optionDisplayInfo = normalizedDisplayInfo)
                 }
-                BundleDetail(
-                    uid = bundle.bundleUid,
-                    displayName = resolvedName,
-                    patchCount = bundle.patches.size,
-                    patches = bundle.patches,
-                    options = optionDisplays,
-                    isAvailable = resolvedSource != null,
-                    type = type
-                )
+                BundleDetail(row, optionDisplays, bundle.profilePatchLabels(scopedInfo))
             }
 
-            if (payloadNeedsDisplayUpdate) {
-                val newPayload = workingProfile.payload.copy(bundles = updatedBundles)
+            if (workingPayload !== profile.payload || payloadNeedsDisplayUpdate) {
+                val newPayload = workingPayload.copy(bundles = updatedBundles)
                 viewModelScope.launch(Dispatchers.Default) {
-                    patchProfileRepository.updateProfile(
-                        uid = profile.uid,
-                        packageName = profile.packageName,
-                        appVersion = profile.appVersion,
-                        name = profile.name,
-                        payload = newPayload
-                    )
+                    patchProfileRepository.updateRemappedPayload(profile.uid, profile.payload, newPayload)
                 }
             }
 
@@ -352,7 +363,7 @@ class PatchProfilesViewModel(
                 autoInstall = profile.autoInstall,
                 signatureWorkflow = workingPayload.signatureWorkflow,
                 bundleCount = workingPayload.bundles.size,
-                bundleNames = bundleNames,
+                bundleNames = bundleDetails.map { it.row.label },
                 createdAt = profile.createdAt,
                 bundleDetails = bundleDetails
             )
@@ -371,8 +382,7 @@ class PatchProfilesViewModel(
                 displayName = source.displayTitle,
                 version = info.version,
                 patchCount = info.patches.size,
-                patchNamesLowercase = info.patches
-                    .mapTo(mutableSetOf()) { it.name.trim().lowercase() }
+                patchNamesLowercase = info.patches.profileSignature().acceptedKeys
             )
         }.sortedBy { it.displayName.lowercase() }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -381,50 +391,67 @@ class PatchProfilesViewModel(
         val profile = patchProfileRepository.getProfile(profileId) ?: return null
         val sourcesList = patchBundleRepository.sources.first()
         val bundleInfoSnapshot = patchBundleRepository.bundleInfoFlow.first()
-        val signatureMap = bundleInfoSnapshot.mapValues { (_, info) ->
-            info.patches.map { it.name.trim().lowercase() }.toSet()
-        }
+        val signatureMap = bundleInfoSnapshot.toSignatureMap()
         val remappedPayload = profile.payload.remapLocalBundles(sourcesList, signatureMap)
         val workingProfile = if (remappedPayload === profile.payload) profile else profile.copy(payload = remappedPayload)
         val effectiveAppVersion = workingProfile.effectiveAppVersion()
         val scopedBundles = patchBundleRepository
-            .scopedBundleInfoFlow(workingProfile.packageName, effectiveAppVersion)
+            .scopedBundleInfoFlow(workingProfile.packageName, effectiveAppVersion, selectedApp =
+                workingProfile.apkPath?.let(::File)?.takeIf { it.isFile }?.let { apk ->
+                    SelectedApp.Local(workingProfile.packageName, workingProfile.apkVersion.orEmpty(), apk, temporary = false)
+                })
             .first()
             .associateBy { it.uid }
         val sources = sourcesList.associateBy { it.uid }
         val configuration = workingProfile.toConfiguration(scopedBundles, sources)
-        val availableBundles = workingProfile.payload.bundles.size - configuration.missingBundles.size
-        val universalPatchNamesByUid = bundleInfoSnapshot.mapValues { (_, info) ->
-            info.patches
-                .asSequence()
-                .filter { it.compatiblePackages == null }
-                .mapTo(mutableSetOf()) { it.name.trim().lowercase() }
-        }
-        val containsUniversalPatches = workingProfile.payload.bundles.any { bundle ->
-            val info = scopedBundles[bundle.bundleUid]
-            val universalNames = universalPatchNamesByUid[bundle.bundleUid].orEmpty()
-            bundle.patches.any { patchName ->
-                val normalized = patchName.trim().lowercase()
-                val matchesScoped = info?.patches?.any {
-                    it.name.equals(patchName, true) && it.compatiblePackages == null
-                } == true
-                matchesScoped || universalNames.contains(normalized)
-            }
-        }
+        val availability = workingProfile.payload.launchAvailability(sources, scopedBundles, bundleInfoSnapshot)
         return PatchProfileLaunchData(
             profile = workingProfile,
             missingBundles = configuration.missingBundles,
             changedBundles = configuration.changedBundles,
-            availableBundleCount = availableBundles,
-            containsUniversalPatches = containsUniversalPatches
+            availableBundleCount = availability.availableBundleCount,
+            containsUniversalPatches = availability.containsUniversalPatches
         )
     }
 
     suspend fun deleteProfile(profileId: Int) {
-        selectedProfiles.remove(profileId)
-        val profile = patchProfileRepository.getProfile(profileId)
-        profile?.apkPath?.let { File(it).delete() }
-        patchProfileRepository.deleteProfile(profileId)
+        deleteProfilesWithApks(listOf(profileId))
+    }
+
+    private suspend fun deleteProfilesWithApks(ids: List<Int>) {
+        try {
+            withContext(Dispatchers.IO) {
+                profileApkCommit.withLock {
+                    val previous = patchProfileRepository.profilesFlow().first().filter { it.uid in ids }
+                    // A deleted row cannot identify its files on restart. Leave an exact ID marker
+                    // until cleanup succeeds, including when Room commits just before process death.
+                    for (profile in previous) {
+                        val marker = deletionMarker(profile.uid)
+                        if (!marker.createNewFile() && !marker.isDeletionMarker()) {
+                            throw IOException("Invalid profile deletion marker")
+                        }
+                    }
+                    ensureActive()
+                    withContext(NonCancellable) {
+                        if (ids.size == 1) patchProfileRepository.deleteProfile(ids.single())
+                        else patchProfileRepository.deleteProfiles(ids)
+                        val remaining = patchProfileRepository.profilesFlow().first()
+                        val active = remaining.mapNotNullTo(hashSetOf()) { it.apkPath?.let(::File)?.canonicalFile }
+                        for (profile in previous) {
+                            if (remaining.any { it.uid == profile.uid }) continue
+                            if (deleteOwnedProfileApk(profile.uid, profile.apkPath, active)) {
+                                deletionMarker(profile.uid).delete()
+                            }
+                        }
+                        selectedProfiles.removeAll(ids.toSet() - remaining.map { it.uid }.toSet())
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.e(tag, "Failed to delete patch profiles", error)
+        }
     }
 
     suspend fun renameProfile(profileId: Int, name: String): RenameResult {
@@ -476,13 +503,175 @@ class PatchProfilesViewModel(
             }
         }
 
-    suspend fun updateProfileApk(profileId: Int, file: File?): ApkSelectionResult =
-        withContext(Dispatchers.IO) {
+    suspend fun updateProfileApk(
+        profileId: Int,
+        file: File,
+        confirm: suspend (File) -> Boolean
+    ): ApkSelectionResult? = withContext(Dispatchers.IO) {
+        var pending: File? = null
+        try {
+            val checkCancelled = coroutineContext::ensureActive
+            val input = try {
+                CacheCleanupGuard.withCacheInUse {
+                    // The source or its shared reference may change while the warning is visible.
+                    // Publish the private copy we checked, never another read of the original path.
+                    val source = SharedApkFiles.resolve(file)
+                    if (!source.isFile) return@withCacheInUse null
+                    val extension = source.extension.lowercase(Locale.ROOT)
+                        .takeIf { it in APK_FILE_EXTENSIONS } ?: "apk"
+                    // Filesystem clears this workspace on restart, including abandoned prompts.
+                    val destination = File.createTempFile("profile_${profileId}_", ".$extension", filesystem.tempDir)
+                    pending = destination
+                    source.inputStream().use { input ->
+                        destination.outputStream().use { input.copyInstallPayloadTo(it) }
+                    }
+                    // Use the same archive identity for the warning, retained slot and worker.
+                    try {
+                        SplitApkPreparer.prepareLocalInput(
+                            source = destination,
+                            workspace = splitWorkspace,
+                            checkCancelled = checkCancelled,
+                            moveStagedCopy = true,
+                            readPackage = pm::getPatchInputInfo
+                        )?.also { pending = it.file }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        Log.e(tag, "Failed to inspect patch profile APK", error)
+                        null
+                    }
+                } ?: return@withContext ApkSelectionResult.INVALID_FILE
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(tag, "Failed to copy patch profile APK", error)
+                return@withContext ApkSelectionResult.FAILED
+            }
+            val destination = input.file
+            ensureActive()
+            if (!confirm(destination)) return@withContext null
             CacheCleanupGuard.withCacheInUse {
+                val packageInfo = input.standalonePackage ?: try {
+                    SplitArchiveDisplayResolver.resolvePackageInfo(destination, splitWorkspace, pm, checkCancelled)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.e(tag, "Failed to resolve package info for patch profile APK", error)
+                    null
+                }
+                ensureActive()
+                if (packageInfo == null) return@withCacheInUse ApkSelectionResult.INVALID_FILE
+
+                // Only serialize publication. Other picks can scan and prompt independently.
+                profileApkCommit.withLock {
+                    val profile = patchProfileRepository.getProfile(profileId)
+                        ?: return@withLock ApkSelectionResult.PROFILE_NOT_FOUND
+                    if (packageInfo.packageName != profile.packageName) {
+                        return@withLock ApkSelectionResult.PACKAGE_MISMATCH
+                    }
+                    val version = packageInfo.versionName?.takeIf { it.isNotBlank() } ?: profile.appVersion.orEmpty()
+                    ensureActive()
+                    val otherInputs = otherProfileApks(profileId)
+                    val retained = try {
+                        val active = otherInputs + listOfNotNull(profile.apkPath?.let(::File)?.canonicalFile)
+                        promoteProfileApk(profileId, destination, active)
+                    } catch (error: IOException) {
+                        Log.e(tag, "Failed to retain patch profile APK", error)
+                        return@withLock ApkSelectionResult.FAILED
+                    }
+                    // Roll back before unlocking. A later pick may reuse this slot immediately.
+                    var committed = false
+                    try {
+                        ensureActive()
+                        withContext(NonCancellable) commit@{
+                            patchProfileRepository.updateProfileApk(
+                                profileId,
+                                retained.absolutePath,
+                                version,
+                                file.absolutePath,
+                                appVersion = profile.appVersion,
+                                useSelectedApkVersion = true
+                            ) ?: return@commit ApkSelectionResult.FAILED
+                            committed = true
+                            deleteOwnedProfileApk(profileId, profile.apkPath, otherInputs + retained)
+                            ApkSelectionResult.SUCCESS
+                        }
+                    } finally {
+                        if (!committed) retained.delete()
+                    }
+                }
+            }
+        } finally {
+            pending?.delete()
+        }
+    }
+
+    // Only these two names per supported extension are reserved. Room identifies the active
+    // slot after a crash on either side of its write. Never sweep by prefix or timestamp.
+    private fun profileApkSlots(profileId: Int, extension: String): List<File> {
+        val target = filesystem.getPatchProfileInputFile(profileId, extension)
+        return listOf(target, target.resolveSibling("${target.nameWithoutExtension}_alternate.$extension"))
+    }
+
+    private fun promoteProfileApk(profileId: Int, staged: File, active: Set<File>): File {
+        val slots = profileApkSlots(profileId, staged.extension)
+        requireNotNull(slots.first().parentFile).mkdirs()
+        val retained = slots.firstOrNull { !Files.isSymbolicLink(it.toPath()) && it.canonicalFile !in active }
+            ?: throw IOException("No inactive profile APK slot")
+        Files.move(staged.toPath(), retained.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        return retained
+    }
+
+    private suspend fun otherProfileApks(profileId: Int): Set<File> =
+        patchProfileRepository.profilesFlow().first().filter { it.uid != profileId }
+            .mapNotNullTo(hashSetOf()) { it.apkPath?.let(::File)?.canonicalFile }
+
+    private fun deletionMarker(id: Int) =
+        filesystem.getPatchProfileInputFile(id, "apk").resolveSibling(".profile_$id.deleting")
+
+    private fun File.isDeletionMarker() = isFile && !Files.isSymbolicLink(toPath()) && length() == 0L
+
+    // Read Room inside the publication lock, never from a previously emitted UI snapshot.
+    private suspend fun recoverProfileApks() {
+        val rows = patchProfileRepository.profilesFlow().first()
+        val active = rows.mapNotNullTo(hashSetOf()) { it.apkPath?.let(::File)?.canonicalFile }
+        val ids = rows.mapTo(mutableSetOf()) { it.uid }
+        val directory = deletionMarker(0).parentFile ?: return
+        for (entry in directory.listFiles().orEmpty()) {
+            val id = entry.name.removePrefix(".profile_").removeSuffix(".deleting").toIntOrNull() ?: continue
+            if (entry == deletionMarker(id) && entry.isDeletionMarker()) ids.add(id)
+        }
+        for (id in ids) {
+            if (deleteOwnedProfileApk(id, null, active)) {
+                deletionMarker(id).takeIf { it.isDeletionMarker() }?.delete()
+            }
+        }
+    }
+
+    private fun deleteOwnedProfileApk(profileId: Int, path: String?, active: Set<File>): Boolean {
+        val candidates = APK_FILE_EXTENSIONS.flatMap { profileApkSlots(profileId, it) }.toMutableList()
+        // An older unique file is ours only if the previous row named it explicitly.
+        val old = path?.let(::File)
+        if (old != null && old.extension in APK_FILE_EXTENSIONS &&
+            old.parentFile == filesystem.getPatchProfileInputFile(profileId, old.extension).parentFile &&
+            old.nameWithoutExtension.matches(Regex("profile_${profileId}_-?[0-9]+"))
+        ) candidates.add(old)
+        var complete = true
+        for (file in candidates) {
+            if (!file.isFile || Files.isSymbolicLink(file.toPath())) continue
+            if (file !in active && file.canonicalFile !in active && !file.delete()) complete = false
+        }
+        return complete
+    }
+
+    suspend fun clearProfileApk(profileId: Int): ApkSelectionResult = withContext(Dispatchers.IO) {
+        CacheCleanupGuard.withCacheInUse {
+            profileApkCommit.withLock {
                 val profile = patchProfileRepository.getProfile(profileId)
-                    ?: return@withCacheInUse ApkSelectionResult.PROFILE_NOT_FOUND
-                if (file == null) {
-                    profile.apkPath?.let { File(it).delete() }
+                    ?: return@withLock ApkSelectionResult.PROFILE_NOT_FOUND
+                val active = otherProfileApks(profileId)
+                ensureActive()
+                withContext(NonCancellable) clear@{
                     patchProfileRepository.updateProfileApk(
                         profileId,
                         null,
@@ -490,55 +679,17 @@ class PatchProfilesViewModel(
                         null,
                         appVersion = if (profile.useSelectedApkVersion) null else profile.appVersion,
                         useSelectedApkVersion = false
-                    )
-                    return@withCacheInUse ApkSelectionResult.CLEARED
+                    ) ?: return@clear ApkSelectionResult.FAILED
+                    deleteOwnedProfileApk(profileId, profile.apkPath, active)
+                    ApkSelectionResult.CLEARED
                 }
-                val source = SharedApkFiles.resolve(file)
-                if (!source.isFile) return@withCacheInUse ApkSelectionResult.INVALID_FILE
-
-                val extension = file.extension.lowercase(Locale.ROOT)
-                    .takeIf { it in APK_FILE_EXTENSIONS }
-                    ?: "apk"
-
-                val destination = filesystem.getPatchProfileInputFile(profileId, extension)
-                try {
-                    destination.parentFile?.mkdirs()
-                    Files.copy(source.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                } catch (error: Exception) {
-                    Log.e(tag, "Failed to copy patch profile APK", error)
-                    destination.delete()
-                    return@withCacheInUse ApkSelectionResult.FAILED
-                }
-
-                val packageInfo = resolvePackageInfo(destination)
-                if (packageInfo == null) {
-                    destination.delete()
-                    return@withCacheInUse ApkSelectionResult.INVALID_FILE
-                }
-                if (packageInfo.packageName != profile.packageName) {
-                    destination.delete()
-                    return@withCacheInUse ApkSelectionResult.PACKAGE_MISMATCH
-                }
-
-                val version = packageInfo.versionName?.takeIf { it.isNotBlank() } ?: profile.appVersion.orEmpty()
-                val updated = patchProfileRepository.updateProfileApk(
-                    profileId,
-                    destination.absolutePath,
-                    version,
-                    file.absolutePath,
-                    appVersion = profile.appVersion,
-                    useSelectedApkVersion = true
-                )
-                if (updated == null) {
-                    destination.delete()
-                    return@withCacheInUse ApkSelectionResult.FAILED
-                }
-                profile.apkPath
-                    ?.takeIf { it != destination.absolutePath }
-                    ?.let { File(it).delete() }
-                ApkSelectionResult.SUCCESS
             }
         }
+    }
+
+    private companion object {
+        val profileApkCommit = Mutex()
+    }
 
     suspend fun updateProfileSignatureWorkflow(
         profileId: Int,
@@ -562,42 +713,28 @@ class PatchProfilesViewModel(
 
     suspend fun changeLocalBundleUid(
         profileId: Int,
-        currentUid: Int,
+        row: ProfileBundleRow,
         newUid: Int
     ): ChangeUidResult = withContext(Dispatchers.Default) {
         val profile = patchProfileRepository.getProfile(profileId)
             ?: return@withContext ChangeUidResult.PROFILE_OR_BUNDLE_NOT_FOUND
         val sourcesList = patchBundleRepository.sources.first()
         val remappedPayload = profile.payload.remapLocalBundles(sourcesList)
-        val bundles = remappedPayload.bundles.toMutableList()
-        val bundleIndex = bundles.indexOfFirst { it.bundleUid == currentUid }
-        if (bundleIndex == -1) return@withContext ChangeUidResult.PROFILE_OR_BUNDLE_NOT_FOUND
-
         val targetSource = sourcesList.firstOrNull { it.uid == newUid && it.asRemoteOrNull == null }
             ?: return@withContext ChangeUidResult.TARGET_NOT_FOUND
 
-        val updatedBundle = bundles[bundleIndex].copy(
-            bundleUid = targetSource.uid,
-            displayName = targetSource.displayTitle,
-            sourceName = targetSource.patchBundle?.manifestAttributes?.name ?: targetSource.name,
-            sourceEndpoint = null
-        )
-        bundles[bundleIndex] = updatedBundle
-        val updatedPayload = remappedPayload.copy(bundles = bundles.toList())
-
-        patchProfileRepository.updateProfile(
-            uid = profileId,
-            packageName = profile.packageName,
-            appVersion = profile.appVersion,
-            name = profile.name,
-            payload = updatedPayload
-        )
-        ChangeUidResult.SUCCESS
+        val updated = remappedPayload.replaceProfileBundle(row, targetSource, sourcesList)
+            ?: return@withContext ChangeUidResult.PROFILE_OR_BUNDLE_NOT_FOUND
+        if (patchProfileRepository.updateRemappedPayload(profileId, profile.payload, updated)) {
+            ChangeUidResult.SUCCESS
+        } else {
+            ChangeUidResult.PROFILE_OR_BUNDLE_NOT_FOUND
+        }
     }
 
     suspend fun replaceRemoteBundle(
         profileId: Int,
-        currentUid: Int,
+        row: ProfileBundleRow,
         targetUid: Int,
         requiredPatchesLowercase: Set<String>,
         allowIncompatible: Boolean = false
@@ -611,8 +748,7 @@ class PatchProfilesViewModel(
             val bundleInfoSnapshot = patchBundleRepository.bundleInfoFlow.first()
             val targetInfo = bundleInfoSnapshot[targetUid]
                 ?: return@withContext ReplaceRemoteBundleResult.INCOMPATIBLE
-            val availablePatches = targetInfo.patches
-                .mapTo(mutableSetOf()) { it.name.trim().lowercase() }
+            val availablePatches = targetInfo.patches.profileSignature().acceptedKeys
             if (!requiredPatchesLowercase.all { it in availablePatches }) {
                 return@withContext ReplaceRemoteBundleResult.INCOMPATIBLE
             }
@@ -621,30 +757,9 @@ class PatchProfilesViewModel(
         val targetSource = sourcesList.firstOrNull { it.uid == targetUid }?.asRemoteOrNull
             ?: return@withContext ReplaceRemoteBundleResult.TARGET_NOT_FOUND
         val remappedPayload = profile.payload.remapLocalBundles(sourcesList)
-        val bundles = remappedPayload.bundles.toMutableList()
-        val bundleIndex = bundles.indexOfFirst { it.bundleUid == currentUid }
-        if (bundleIndex == -1) {
-            return@withContext ReplaceRemoteBundleResult.PROFILE_OR_BUNDLE_NOT_FOUND
-        }
-
-        val updatedBundle = bundles[bundleIndex].copy(
-            bundleUid = targetSource.uid,
-            displayName = targetSource.displayTitle,
-            sourceName = targetSource.patchBundle?.manifestAttributes?.name ?: targetSource.name,
-            sourceEndpoint = targetSource.endpoint
-        )
-        bundles[bundleIndex] = updatedBundle
-        val updatedPayload = remappedPayload.copy(bundles = bundles.toList())
-
-        val updated = patchProfileRepository.updateProfile(
-            uid = profileId,
-            packageName = profile.packageName,
-            appVersion = profile.appVersion,
-            name = profile.name,
-            payload = updatedPayload
-        )
-
-        if (updated == null) {
+        val updated = remappedPayload.replaceProfileBundle(row, targetSource, sourcesList)
+            ?: return@withContext ReplaceRemoteBundleResult.PROFILE_OR_BUNDLE_NOT_FOUND
+        if (!patchProfileRepository.updateRemappedPayload(profileId, profile.payload, updated)) {
             ReplaceRemoteBundleResult.FAILED
         } else {
             ReplaceRemoteBundleResult.SUCCESS
@@ -661,13 +776,7 @@ class PatchProfilesViewModel(
             Event.DELETE_SELECTED -> viewModelScope.launch(Dispatchers.Default) {
                 val ids = selectedProfiles.toList()
                 if (ids.isEmpty()) return@launch
-                ids.forEach { id ->
-                    patchProfileRepository.getProfile(id)?.apkPath?.let { path ->
-                        File(path).delete()
-                    }
-                }
-                patchProfileRepository.deleteProfiles(ids)
-                selectedProfiles.clear()
+                deleteProfilesWithApks(ids)
             }
         }
     }
@@ -683,23 +792,6 @@ class PatchProfilesViewModel(
     fun reorderProfiles(orderedUids: List<Int>) = viewModelScope.launch(Dispatchers.IO) {
         patchProfileRepository.reorderProfiles(orderedUids)
     }
-
-    private suspend fun resolvePackageInfo(file: File): PackageInfo? =
-        runCatching {
-            if (SplitApkPreparer.isSplitArchive(file)) {
-                val extracted = SplitApkInspector.extractRepresentativeApk(file, splitWorkspace)
-                    ?: return null
-                try {
-                    pm.getPackageInfo(extracted.file)
-                } finally {
-                    extracted.cleanup()
-                }
-            } else {
-                pm.getPackageInfo(file)
-            }
-        }.onFailure { error ->
-            Log.e(tag, "Failed to resolve package info for patch profile APK", error)
-        }.getOrNull()
 }
 
 private fun PatchBundleSource?.determineType(bundle: PatchProfilePayload.Bundle): BundleSourceType {

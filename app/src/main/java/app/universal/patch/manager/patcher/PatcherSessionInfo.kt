@@ -22,7 +22,6 @@ data class PatcherSessionInfo(
     val appVersionCodeReported: Boolean? = null,
     val bundleType: String? = null,
     val patcherEngine: String? = null,
-    val morpheBytecodeMode: String? = null,
     val memoryOverride: String? = null,
     val aapt2: String? = null,
     val aapt2Fallback: Boolean? = null,
@@ -56,7 +55,6 @@ fun PatcherSessionInfo.withFallback(fallback: PatcherSessionInfo): PatcherSessio
         appVersionCodeReported = appVersionCodeReported ?: fallback.appVersionCodeReported,
         bundleType = bundleType ?: fallback.bundleType,
         patcherEngine = patcherEngine ?: fallback.patcherEngine,
-        morpheBytecodeMode = morpheBytecodeMode ?: fallback.morpheBytecodeMode,
         memoryOverride = memoryOverride ?: fallback.memoryOverride,
         aapt2 = aapt2 ?: fallback.aapt2,
         aapt2Fallback = aapt2Fallback ?: fallback.aapt2Fallback,
@@ -93,11 +91,6 @@ fun PatcherSessionInfo.updatedFromLog(message: String): PatcherSessionInfo {
     }
     if (message.startsWith("Patcher engine:")) {
         return copy(patcherEngine = message.logValue("Patcher engine:") ?: patcherEngine)
-    }
-    if (message.startsWith("Morphe bytecode mode:")) {
-        return copy(
-            morpheBytecodeMode = message.logValue("Morphe bytecode mode:") ?: morpheBytecodeMode
-        )
     }
     if (message.startsWith("Memory override:")) {
         return copy(memoryOverride = message.logValue("Memory override:") ?: memoryOverride)

@@ -23,7 +23,6 @@ import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -49,15 +48,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -66,8 +62,6 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
@@ -105,8 +99,6 @@ import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -159,6 +151,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -168,8 +162,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.universal.patch.manager.R
+import app.universal.patch.manager.ui.component.ApkArchitectureDialog
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.installer.InstallerManager
+import app.universal.patch.manager.domain.installer.RootInstaller
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.batch.selectedBatchTargetIdentifiers
 import app.universal.patch.manager.patcher.aapt.Aapt
@@ -178,6 +174,7 @@ import app.universal.patch.manager.ui.component.AlertDialogExtended
 import app.universal.patch.manager.ui.component.AppIcon
 import app.universal.patch.manager.ui.component.AppLabel
 import app.universal.patch.manager.ui.component.AppTopBar
+import app.universal.patch.manager.ui.component.CollapsibleFloatingActions
 import app.universal.patch.manager.ui.component.AppVersion
 import app.universal.patch.manager.ui.component.AutoUpdatesDialog
 import app.universal.patch.manager.ui.component.AvailableUpdateDialog
@@ -247,6 +244,10 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Locale
+import app.universal.patch.manager.util.PatchSelection
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -309,7 +310,7 @@ fun DashboardScreen(
     val pm: PM = koinInject()
     val installedApps by installedAppsViewModel.apps.collectAsStateWithLifecycle(initialValue = emptyList())
     val profiles by patchProfilesViewModel.profiles.collectAsStateWithLifecycle(emptyList())
-    val bundleSources by patchBundleRepository.sources.collectAsStateWithLifecycle(emptyList())
+    val hasBundleSources by patchBundleRepository.hasSources.collectAsStateWithLifecycle(false)
     var appsSearchActive by rememberSaveable { mutableStateOf(false) }
     var appsSearchQuery by rememberSaveable { mutableStateOf("") }
     var bundlesSearchActive by rememberSaveable { mutableStateOf(false) }
@@ -359,6 +360,7 @@ fun DashboardScreen(
     val bundleImportBannerCollapsed by prefs.dashboardBundleImportBannerCollapsed.getAsState()
     val bundleUpdateBannerCollapsed by prefs.dashboardBundleUpdateBannerCollapsed.getAsState()
     val installerManager: InstallerManager = koinInject()
+    val rootInstaller: RootInstaller = koinInject()
     val bundlesSelectable by remember { derivedStateOf { selectedSourceCount > 0 } }
     val selectedProfileCount by remember { derivedStateOf { patchProfilesViewModel.selectedProfiles.size } }
     val profilesSelectable = showPatchProfilesTab && selectedProfileCount > 0
@@ -370,7 +372,7 @@ fun DashboardScreen(
             installedApps.count { app ->
                 installedAppsViewModel.bundleSummaries[app.currentPackageName]
                     .orEmpty()
-                    .any { it.hasUpdate }
+                    .any { it.hasAppPatchUpdate }
             }
         }
     }
@@ -402,11 +404,12 @@ fun DashboardScreen(
         if (uri != null) {
             pickerScope.launch {
                 prefs.dashboardApkInputLastDirectory.update(uri.toPickerDirectoryUri().toString())
-                storageVm.handleStorageResult(uri)
             }
+            storageVm.handleStorageResult(uri)
         }
     }
     val openStoragePicker = {
+        storageVm.cancelBrowserDownload()
         if (useCustomFilePicker) {
             if (fs.hasStoragePermission()) {
                 showStorageDialog = true
@@ -427,9 +430,6 @@ fun DashboardScreen(
     EventEffect(flow = vm.openSplitMergeScreenFlow) {
         onMergeSplitClick()
     }
-    val bundleUpdateProgress by vm.bundleUpdateProgress.collectAsStateWithLifecycle(null)
-    val bundleImportProgress by vm.bundleImportProgress.collectAsStateWithLifecycle(null)
-    val storageSuggestedVersions by storageVm.suggestedAppVersions.collectAsStateWithLifecycle(emptyMap())
     val androidContext = LocalContext.current
     val composableScope = rememberCoroutineScope()
     var showBundleOrderDialog by rememberSaveable { mutableStateOf(false) }
@@ -542,22 +542,55 @@ fun DashboardScreen(
     }
     var quickRootDiagnosticsExportInProgress by rememberSaveable { mutableStateOf(false) }
     var pendingQuickRootDiagnosticsFileName by rememberSaveable { mutableStateOf<String?>(null) }
+    var showQuickUniversalBlockedDialog by remember { mutableStateOf(false) }
     var showQuickMixedBundleDialog by remember { mutableStateOf(false) }
     var showQuickMixedRevancedPatcherDialog by remember { mutableStateOf(false) }
     var pendingRepatchSourceWarning by remember {
         mutableStateOf<Pair<String?, () -> Unit>?>(null)
     }
 
-    fun runRepatchOrWarn(app: InstalledApp, action: () -> Unit) {
-        val sourcePath = app.repatchSourcePath
-        val sourceAvailable = sourcePath
-            ?.takeIf(String::isNotBlank)
-            ?.let(::File)
-            ?.isFile == true
-        if (sourceAvailable) {
-            action()
-        } else {
-            pendingRepatchSourceWarning = sourcePath to action
+    fun runRepatchOrWarn(
+        app: InstalledApp,
+        sourceAvailable: Boolean,
+        onConfirm: () -> Unit,
+        action: () -> Unit,
+    ) {
+        if (sourceAvailable) action() else pendingRepatchSourceWarning = app.repatchSourcePath to onConfirm
+    }
+
+    suspend fun launchRepatch(app: InstalledApp, selection: PatchSelection, confirmed: Boolean = false) {
+        val target = mainVm.repatchTarget(app)
+        val block = withContext(Dispatchers.IO) {
+            patchBundleRepository.awaitReady()
+            repatchBlock(
+                app, selection, patchBundleRepository.sources.first(), patchBundleRepository.allBundlesInfoFlow.first(),
+                prefs.disableUniversalPatchCheck.get(), prefs.disablePatchVersionCompatCheck.get(),
+                patchBundleRepository::selectionHasMixedBundleTypes,
+                patchBundleRepository::selectionHasMixedRevancedPatcherVersions,
+                target = target.app,
+                rules = pickerInstallRules(app.useMount, rootInstaller.hasRootAccess(), prefs, installerManager),
+            )
+        }
+        when (block) {
+            RepatchBlock.EMPTY -> androidContext.toast(androidContext.getString(R.string.no_patches_selected))
+            RepatchBlock.UNIVERSAL -> showQuickUniversalBlockedDialog = true
+            RepatchBlock.MIXED -> showQuickMixedBundleDialog = true
+            RepatchBlock.VERSIONS -> showQuickMixedRevancedPatcherDialog = true
+            null -> runRepatchOrWarn(app, target.remembered || confirmed, onConfirm = {
+                // Continue skips only this warning. The cached APK may have changed.
+                composableScope.launch { launchRepatch(app, selection, confirmed = true) }
+            }) {
+                mainVm.selectApp(
+                    app = target.app,
+                    resolvedRepatch = true,
+                    repatchDownload = target.download,
+                    patches = selection,
+                    selectionPayload = app.selectionPayload,
+                    persistConfiguration = app.installType != InstallType.SAVED,
+                    returnToDashboard = true,
+                    sourceEntryKey = app.currentPackageName
+                )
+            }
         }
     }
 
@@ -1229,13 +1262,21 @@ fun DashboardScreen(
 
     @Composable
     fun BundleProgressBanner(modifier: Modifier = Modifier) {
+        val bundleUpdateProgress = vm.bundleUpdateProgress.collectAsStateWithLifecycle(null)
+        val bundleImportProgress = vm.bundleImportProgress.collectAsStateWithLifecycle(null)
+        val updateStartedOrder by remember(bundleUpdateProgress) {
+            derivedStateOf { bundleUpdateProgress.value?.startedOrder }
+        }
+        val importStartedOrder by remember(bundleImportProgress) {
+            derivedStateOf { bundleImportProgress.value?.startedOrder }
+        }
         val bannerSizeSpec = tween<IntSize>(durationMillis = 260, easing = FastOutSlowInEasing)
         val bannerOffsetSpec = tween<IntOffset>(durationMillis = 260, easing = FastOutSlowInEasing)
         val bannerExitAlphaSpec = tween<Float>(durationMillis = 240, easing = FastOutSlowInEasing)
         var lastImportBannerOrder by remember { mutableStateOf(Long.MAX_VALUE) }
         var lastUpdateBannerOrder by remember { mutableStateOf(Long.MAX_VALUE) }
-        val importBannerOrder = bundleImportProgress?.startedOrder ?: lastImportBannerOrder
-        val updateBannerOrder = bundleUpdateProgress?.startedOrder ?: lastUpdateBannerOrder
+        val importBannerOrder = importStartedOrder ?: lastImportBannerOrder
+        val updateBannerOrder = updateStartedOrder ?: lastUpdateBannerOrder
         val bannerOrder = remember(importBannerOrder, updateBannerOrder) {
             BundleProgressBannerType.entries.sortedWith(
                 compareBy<BundleProgressBannerType> { bannerType ->
@@ -1247,8 +1288,8 @@ fun DashboardScreen(
             )
         }
         SideEffect {
-            bundleImportProgress?.startedOrder?.let { lastImportBannerOrder = it }
-            bundleUpdateProgress?.startedOrder?.let { lastUpdateBannerOrder = it }
+            importStartedOrder?.let { lastImportBannerOrder = it }
+            updateStartedOrder?.let { lastUpdateBannerOrder = it }
         }
 
         Column(
@@ -1259,7 +1300,7 @@ fun DashboardScreen(
                 key(bannerType) {
                     when (bannerType) {
                         BundleProgressBannerType.IMPORT -> AnimatedVisibility(
-                            visible = bundleImportProgress != null,
+                            visible = importStartedOrder != null,
                             enter = fadeIn(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)) +
                                 expandVertically(expandFrom = Alignment.Top, animationSpec = bannerSizeSpec) +
                                 slideInVertically(
@@ -1273,7 +1314,7 @@ fun DashboardScreen(
                                     animationSpec = bannerOffsetSpec
                                 )
                         ) {
-                            bundleImportProgress?.let { progress ->
+                            bundleImportProgress.value?.let { progress ->
                                 val context = LocalContext.current
                                 val total = progress.total.coerceAtLeast(1)
                                 val bundleCount = progress.bundleCount.coerceAtLeast(1)
@@ -1355,7 +1396,7 @@ fun DashboardScreen(
                         }
 
                         BundleProgressBannerType.UPDATE -> AnimatedVisibility(
-                            visible = bundleUpdateProgress != null,
+                            visible = updateStartedOrder != null,
                             enter = fadeIn(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)) +
                                 expandVertically(expandFrom = Alignment.Top, animationSpec = bannerSizeSpec) +
                                 slideInVertically(
@@ -1369,7 +1410,7 @@ fun DashboardScreen(
                                     animationSpec = bannerOffsetSpec
                                 )
                         ) {
-                            bundleUpdateProgress?.let { progress ->
+                            bundleUpdateProgress.value?.let { progress ->
                                 val context = LocalContext.current
                                 val perBundleFraction = progress.bytesTotal
                                     ?.takeIf { it > 0L }
@@ -1605,28 +1646,7 @@ fun DashboardScreen(
                     }
                     return@LaunchedEffect
                 }
-                if (patchBundleRepository.selectionHasMixedBundleTypes(selection)) {
-                    showQuickMixedBundleDialog = true
-                    pendingQuickAction = null
-                    return@LaunchedEffect
-                }
-                if (patchBundleRepository.selectionHasMixedRevancedPatcherVersions(selection)) {
-                    showQuickMixedRevancedPatcherDialog = true
-                    pendingQuickAction = null
-                    return@LaunchedEffect
-                }
-                val payload = actionApp.selectionPayload
-                val persistConfiguration = actionApp.installType != InstallType.SAVED
-                runRepatchOrWarn(actionApp) {
-                    mainVm.selectApp(
-                        packageName = actionApp.originalPackageName,
-                        patches = selection,
-                        selectionPayload = payload,
-                        persistConfiguration = persistConfiguration,
-                        returnToDashboard = true,
-                        sourceEntryKey = actionApp.currentPackageName
-                    )
-                }
+                launchRepatch(actionApp, selection)
                 pendingQuickAction = null
             }
         }
@@ -1649,6 +1669,9 @@ fun DashboardScreen(
             lastDirectoryPreference = prefs.dashboardApkInputLastDirectory
         )
     }
+    val architectureWarning by storageVm.architectureCheck.warning.collectAsStateWithLifecycle()
+    architectureWarning?.let { ApkArchitectureDialog(it) }
+
     storageVm.universalFallbackDialogSubject?.let {
         UniversalFallbackVersionDialog(
             onContinue = storageVm::continueWithUniversalFallback,
@@ -1659,7 +1682,7 @@ fun DashboardScreen(
         NonSuggestedVersionDialog(
             suggestedVersion = storageVm.nonSuggestedVersionDialogSuggestedVersion
                 ?.takeUnless { it.isBlank() }
-                ?: storageSuggestedVersions[local.packageName].orEmpty().ifBlank { local.version },
+                ?: local.version,
             suggestedVersionCodes = storageVm.nonSuggestedVersionDialogSuggestedVersionCodes,
             requiresUniversalPatchesEnabled = storageVm.nonSuggestedVersionDialogRequiresUniversalEnabled,
             onDismiss = storageVm::dismissNonSuggestedVersionDialog
@@ -2276,6 +2299,8 @@ fun DashboardScreen(
         )
     }
 
+    if (showQuickUniversalBlockedDialog) RepatchUniversalBlockedDialog { showQuickUniversalBlockedDialog = false }
+
     if (showQuickMixedBundleDialog) {
         AlertDialog(
             onDismissRequest = { showQuickMixedBundleDialog = false },
@@ -2555,7 +2580,7 @@ fun DashboardScreen(
                                     onClick = {
                                         installedAppsViewModel.clearSelection()
                                         patchProfilesViewModel.handleEvent(PatchProfilesViewModel.Event.CANCEL)
-                                        if (bundleSources.isEmpty()) {
+                                        if (!hasBundleSources) {
                                             androidContext.toast(
                                                 androidContext.getString(R.string.bundle_reorder_empty_toast)
                                             )
@@ -2617,64 +2642,34 @@ fun DashboardScreen(
                         storedOrder, listOf("discovery", "add"), hiddenButtons, "bundles"
                     )
                     if (visibleButtons.isNotEmpty()) {
-                        val enterExitSpec = tween<IntOffset>(durationMillis = 220, easing = FastOutSlowInEasing)
-                        val sizeSpec = tween<IntSize>(durationMillis = 220, easing = FastOutSlowInEasing)
-                        Row(
-                            modifier = Modifier
-                                .height(56.dp)
-                                .offset(x = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            AnimatedVisibility(
-                                visible = !bundlesFabCollapsed,
-                                enter = fadeIn(animationSpec = tween(180)) +
-                                    expandHorizontally(expandFrom = Alignment.End, animationSpec = sizeSpec) +
-                                    slideInHorizontally(
-                                        initialOffsetX = { it / 2 },
-                                        animationSpec = enterExitSpec
-                                    ),
-                                exit = fadeOut(animationSpec = tween(180)) +
-                                    shrinkHorizontally(shrinkTowards = Alignment.End, animationSpec = sizeSpec) +
-                                    slideOutHorizontally(
-                                        targetOffsetX = { it / 2 },
-                                        animationSpec = enterExitSpec
-                                    )
-                            ) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    visibleButtons.forEach { button ->
-                                        when (button) {
-                                            "discovery" -> HapticFloatingActionButton(
-                                                onClick = onBundleDiscoveryClick
-                                            ) {
-                                                Icon(
-                                                    Icons.Outlined.Public,
-                                                    stringResource(R.string.patch_bundle_discovery_title)
-                                                )
-                                            }
-                                            "add" -> HapticFloatingActionButton(
-                                                onClick = {
-                                                    vm.cancelSourceSelection()
-                                                    installedAppsViewModel.clearSelection()
-                                                    patchProfilesViewModel.handleEvent(PatchProfilesViewModel.Event.CANCEL)
-                                                    showAddBundleDialog = true
-                                                }
-                                            ) { Icon(Icons.Default.Add, stringResource(R.string.add)) }
-                                        }
-                                    }
+                        CollapsibleFloatingActions(
+                            collapsed = bundlesFabCollapsed,
+                            onToggle = {
+                                composableScope.launch {
+                                    prefs.dashboardBundlesFabCollapsed.update(!bundlesFabCollapsed)
                                 }
                             }
-                            BundleFabHandle(
-                                collapsed = bundlesFabCollapsed,
-                                onToggle = {
-                                    composableScope.launch {
-                                        prefs.dashboardBundlesFabCollapsed.update(!bundlesFabCollapsed)
+                        ) {
+                            visibleButtons.forEach { button ->
+                                when (button) {
+                                    "discovery" -> HapticFloatingActionButton(
+                                        onClick = onBundleDiscoveryClick
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.Public,
+                                            stringResource(R.string.patch_bundle_discovery_title)
+                                        )
                                     }
+                                    "add" -> HapticFloatingActionButton(
+                                        onClick = {
+                                            vm.cancelSourceSelection()
+                                            installedAppsViewModel.clearSelection()
+                                            patchProfilesViewModel.handleEvent(PatchProfilesViewModel.Event.CANCEL)
+                                            showAddBundleDialog = true
+                                        }
+                                    ) { Icon(Icons.Default.Add, stringResource(R.string.add)) }
                                 }
-                            )
+                            }
                         }
                     }
                 }
@@ -2686,147 +2681,78 @@ fun DashboardScreen(
                         storedOrder, listOf("storage", "add", "batch"), hiddenButtons, "apps"
                     )
                     if (visibleButtons.isNotEmpty()) {
-                        val enterExitSpec = tween<IntOffset>(durationMillis = 220, easing = FastOutSlowInEasing)
-                        val sizeSpec = tween<IntSize>(durationMillis = 220, easing = FastOutSlowInEasing)
-                        Row(
-                            modifier = Modifier
-                                .height(56.dp)
-                                .offset(x = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        CollapsibleFloatingActions(
+                            collapsed = appsFabCollapsed,
+                            onToggle = {
+                                composableScope.launch {
+                                    prefs.dashboardAppsFabCollapsed.update(!appsFabCollapsed)
+                                }
+                            }
                         ) {
-                            AnimatedVisibility(
-                                visible = !appsFabCollapsed,
-                                enter = fadeIn(animationSpec = tween(180)) +
-                                    expandHorizontally(expandFrom = Alignment.End, animationSpec = sizeSpec) +
-                                    slideInHorizontally(
-                                        initialOffsetX = { it / 2 },
-                                        animationSpec = enterExitSpec
-                                    ),
-                                exit = fadeOut(animationSpec = tween(180)) +
-                                    shrinkHorizontally(shrinkTowards = Alignment.End, animationSpec = sizeSpec) +
-                                    slideOutHorizontally(
-                                        targetOffsetX = { it / 2 },
-                                        animationSpec = enterExitSpec
-                                    )
-                            ) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    visibleButtons.forEach { button ->
-                                        when (button) {
-                                            "storage" -> HapticFloatingActionButton(
-                                                onClick = { attemptAppInput(openStoragePicker) },
-                                                enabled = appInputEnabled,
-                                                containerColor = if (appInputEnabled) {
-                                                    FloatingActionButtonDefaults.containerColor
-                                                } else {
-                                                    disabledAppInputFabColor
-                                                }
-                                            ) {
-                                                Icon(Icons.Default.Storage, stringResource(R.string.select_from_storage))
-                                            }
-                                            "add" -> HapticFloatingActionButton(
-                                                onClick = { attemptAppInput(onAppSelectorClick) },
-                                                enabled = appInputEnabled,
-                                                containerColor = if (appInputEnabled) {
-                                                    FloatingActionButtonDefaults.containerColor
-                                                } else {
-                                                    disabledAppInputFabColor
-                                                }
-                                            ) {
-                                                Icon(Icons.Default.Add, stringResource(R.string.add))
-                                            }
-                                            "batch" -> HapticFloatingActionButton(
-                                                onClick = { attemptAppInput(onBatchQueueClick) },
-                                                enabled = appInputEnabled,
-                                                containerColor = if (appInputEnabled) {
-                                                    FloatingActionButtonDefaults.containerColor
-                                                } else {
-                                                    disabledAppInputFabColor
-                                                }
-                                            ) {
-                                                Icon(
-                                                    Icons.AutoMirrored.Outlined.PlaylistPlay,
-                                                    stringResource(R.string.batch_queue_create)
-                                                )
-                                            }
+                            visibleButtons.forEach { button ->
+                                when (button) {
+                                    "storage" -> HapticFloatingActionButton(
+                                        onClick = { attemptAppInput(openStoragePicker) },
+                                        enabled = appInputEnabled,
+                                        containerColor = if (appInputEnabled) {
+                                            FloatingActionButtonDefaults.containerColor
+                                        } else {
+                                            disabledAppInputFabColor
                                         }
+                                    ) {
+                                        Icon(Icons.Default.Storage, stringResource(R.string.select_from_storage))
+                                    }
+                                    "add" -> HapticFloatingActionButton(
+                                        onClick = { attemptAppInput(onAppSelectorClick) },
+                                        enabled = appInputEnabled,
+                                        containerColor = if (appInputEnabled) {
+                                            FloatingActionButtonDefaults.containerColor
+                                        } else {
+                                            disabledAppInputFabColor
+                                        }
+                                    ) {
+                                        Icon(Icons.Default.Add, stringResource(R.string.add))
+                                    }
+                                    "batch" -> HapticFloatingActionButton(
+                                        onClick = { attemptAppInput(onBatchQueueClick) },
+                                        enabled = appInputEnabled,
+                                        containerColor = if (appInputEnabled) {
+                                            FloatingActionButtonDefaults.containerColor
+                                        } else {
+                                            disabledAppInputFabColor
+                                        }
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Outlined.PlaylistPlay,
+                                            stringResource(R.string.batch_queue_create)
+                                        )
                                     }
                                 }
                             }
-                            BundleFabHandle(
-                                collapsed = appsFabCollapsed,
-                                onToggle = {
-                                    composableScope.launch {
-                                        prefs.dashboardAppsFabCollapsed.update(!appsFabCollapsed)
-                                    }
-                                }
-                            )
                         }
                     }
                 }
 
                 DashboardPage.LSPOSED -> {
-                    val enterExitSpec = tween<IntOffset>(
-                        durationMillis = 220,
-                        easing = FastOutSlowInEasing,
-                    )
-                    val sizeSpec = tween<IntSize>(
-                        durationMillis = 220,
-                        easing = FastOutSlowInEasing,
-                    )
-                    Row(
-                        modifier = Modifier
-                            .height(56.dp)
-                            .offset(x = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        AnimatedVisibility(
-                            visible = !lsposedFabCollapsed,
-                            enter = fadeIn(animationSpec = tween(180)) +
-                                expandHorizontally(
-                                    expandFrom = Alignment.End,
-                                    animationSpec = sizeSpec,
-                                ) +
-                                slideInHorizontally(
-                                    initialOffsetX = { it / 2 },
-                                    animationSpec = enterExitSpec,
-                                ),
-                            exit = fadeOut(animationSpec = tween(180)) +
-                                shrinkHorizontally(
-                                    shrinkTowards = Alignment.End,
-                                    animationSpec = sizeSpec,
-                                ) +
-                                slideOutHorizontally(
-                                    targetOffsetX = { it / 2 },
-                                    animationSpec = enterExitSpec,
-                                ),
-                        ) {
-                            HapticFloatingActionButton(
-                                onClick = { showAddLsposedDialog = true },
-                                enabled = lsposedRootAvailable,
-                                containerColor = if (lsposedRootAvailable) {
-                                    FloatingActionButtonDefaults.containerColor
-                                } else {
-                                    disabledAppInputFabColor
-                                },
-                            ) {
-                                Icon(Icons.Default.Add, stringResource(R.string.add))
+                    CollapsibleFloatingActions(
+                        collapsed = lsposedFabCollapsed,
+                        onToggle = {
+                            composableScope.launch {
+                                prefs.dashboardLsposedFabCollapsed.update(!lsposedFabCollapsed)
                             }
                         }
-                        BundleFabHandle(
-                            collapsed = lsposedFabCollapsed,
-                            onToggle = {
-                                composableScope.launch {
-                                    prefs.dashboardLsposedFabCollapsed.update(
-                                        !lsposedFabCollapsed
-                                    )
-                                }
+                    ) {
+                        HapticFloatingActionButton(
+                            onClick = { showAddLsposedDialog = true },
+                            enabled = lsposedRootAvailable,
+                            containerColor = if (lsposedRootAvailable) {
+                                FloatingActionButtonDefaults.containerColor
+                            } else {
+                                disabledAppInputFabColor
                             },
-                        )
+                        ) {
+                            Icon(Icons.Default.Add, stringResource(R.string.add))
+                        }
                     }
                 }
 
@@ -2848,6 +2774,9 @@ fun DashboardScreen(
                         }
                         else -> null
                     }
+                    val updateDescription = if (page == DashboardPage.DASHBOARD && updateCount != null) {
+                        pluralStringResource(R.plurals.apps_with_patch_changes, updateCount, updateCount)
+                    } else null
                     DashboardTab(
                         selected = selected,
                         onClick = {
@@ -2863,7 +2792,8 @@ fun DashboardScreen(
                                 DashboardTabLabel(
                                     text = stringResource(page.titleResId),
                                     selected = selected,
-                                    updateCount = updateCount
+                                    updateCount = updateCount,
+                                    updateDescription = updateDescription
                                 )
                             }
                         },
@@ -2871,7 +2801,7 @@ fun DashboardScreen(
                             val description = if (hideMainTabLabels) stringResource(page.titleResId) else null
                             if (hideMainTabLabels && updateCount != null) {
                                 BadgedBox(
-                                    badge = { DashboardTabUpdateBadge(updateCount) }
+                                    badge = { DashboardTabUpdateBadge(updateCount, updateDescription) }
                                 ) {
                                     Icon(page.icon, description)
                                 }
@@ -3093,26 +3023,7 @@ fun DashboardScreen(
                                                 )
                                                 return@launch
                                             }
-                                            if (patchBundleRepository.selectionHasMixedBundleTypes(selection)) {
-                                                showQuickMixedBundleDialog = true
-                                                return@launch
-                                            }
-                                            if (patchBundleRepository.selectionHasMixedRevancedPatcherVersions(selection)) {
-                                                showQuickMixedRevancedPatcherDialog = true
-                                                return@launch
-                                            }
-                                            val payload = app.selectionPayload
-                                            val persistConfiguration = app.installType != InstallType.SAVED
-                                            runRepatchOrWarn(app) {
-                                                mainVm.selectApp(
-                                                    packageName = app.originalPackageName,
-                                                    patches = selection,
-                                                    selectionPayload = payload,
-                                                    persistConfiguration = persistConfiguration,
-                                                    returnToDashboard = true,
-                                                    sourceEntryKey = app.currentPackageName
-                                                )
-                                            }
+                                            launchRepatch(app, selection)
                                         }
                                         return@InstalledAppsScreen
                                     }
@@ -3177,7 +3088,7 @@ fun DashboardScreen(
             }
         }
 
-        if (storageVm.storageSelectionInProgress) {
+        if (storageVm.storageSelectionInProgress && architectureWarning == null) {
             TransparentLoadingDialog()
         }
     }
@@ -3815,7 +3726,7 @@ private fun MergeSplitInstalledAppCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    AppVersion(packageInfo)
+                    AppVersion(packageInfo, prefixVersion = true)
                 }
             }
             Row(
@@ -4051,7 +3962,8 @@ private fun DashboardTab(
 private fun DashboardTabLabel(
     text: String,
     selected: Boolean,
-    updateCount: Int?
+    updateCount: Int?,
+    updateDescription: String?
 ) {
     val compactTabLabelStyle = MaterialTheme.typography.labelSmall.copy(
         letterSpacing = 0.sp,
@@ -4083,7 +3995,7 @@ private fun DashboardTabLabel(
             )
             updateCount?.let {
                 Box(if (baselineAligned) Modifier.alignByBaseline() else Modifier) {
-                    DashboardTabUpdateBadge(it)
+                    DashboardTabUpdateBadge(it, updateDescription)
                 }
             }
         }
@@ -4113,56 +4025,17 @@ private fun DashboardTabLabel(
 }
 
 @Composable
-private fun DashboardTabUpdateBadge(updateCount: Int) {
+private fun DashboardTabUpdateBadge(updateCount: Int, description: String?) {
     Badge(
+        modifier = if (description != null) {
+            Modifier.clearAndSetSemantics { contentDescription = description }
+        } else Modifier,
         containerColor = MaterialTheme.colorScheme.primary,
         contentColor = MaterialTheme.colorScheme.onPrimary
     ) {
         Text(
             text = updateCount.toString(),
             style = MaterialTheme.typography.labelSmall
-        )
-    }
-}
-
-@Composable
-private fun BundleFabHandle(
-    collapsed: Boolean,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val shape = RoundedCornerShape(
-        topStart = 22.dp,
-        bottomStart = 22.dp,
-        topEnd = 0.dp,
-        bottomEnd = 0.dp
-    )
-    val interactionSource = remember { MutableInteractionSource() }
-    val container = MaterialTheme.colorScheme.primaryContainer
-    val contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-    val icon = if (collapsed) {
-        Icons.Outlined.ChevronLeft
-    } else {
-        Icons.Outlined.ChevronRight
-    }
-
-    Box(
-        modifier = modifier
-            .size(width = 22.dp, height = 56.dp)
-            .clip(shape)
-            .background(container)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onToggle
-            ),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = contentColor,
-            modifier = Modifier.size(16.dp)
         )
     }
 }

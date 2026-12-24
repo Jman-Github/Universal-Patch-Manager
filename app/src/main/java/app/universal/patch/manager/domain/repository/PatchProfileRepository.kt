@@ -3,9 +3,14 @@ package app.universal.patch.manager.domain.repository
 import app.universal.patch.manager.data.room.AppDatabase
 import app.universal.patch.manager.data.room.profile.PatchProfileEntity
 import app.universal.patch.manager.data.room.profile.PatchProfilePayload
+import app.universal.patch.manager.domain.bundles.PatchBundleSource
+import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
 import app.universal.patch.manager.domain.manager.InstallerPreferenceTokens
+import app.universal.patch.manager.network.service.conflictingBundleExportKeys
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import java.io.File
 
@@ -14,6 +19,13 @@ class PatchProfileRepository(
     private val patchOptionInputManager: PatchOptionInputManager
 ) {
     private val dao = db.patchProfileDao()
+
+    // A full-row upsert must not restore a retired APK slot or resurrect a deleted profile.
+    // Serialize from the initial read, including writers that also maintain option references.
+    private val profileWrites = Mutex()
+
+    private suspend fun <T> updateReferences(mutation: suspend () -> T): T =
+        patchOptionInputManager.updateReferences { profileWrites.withLock { mutation() } }
 
     fun profilesFlow(): Flow<List<PatchProfile>> =
         dao.observeAll().map(List<PatchProfileEntity>::toDomain)
@@ -26,7 +38,7 @@ class PatchProfileRepository(
         appVersion: String?,
         name: String,
         payload: PatchProfilePayload
-    ): PatchProfile = patchOptionInputManager.updateReferences {
+    ): PatchProfile = updateReferences {
         val existing = dao.findByPackageAndName(packageName, name)
         if (existing != null) {
             throw DuplicatePatchProfileNameException(packageName, name)
@@ -51,14 +63,14 @@ class PatchProfileRepository(
     }
 
     suspend fun deleteProfile(uid: Int) {
-        patchOptionInputManager.updateReferences {
+        updateReferences {
             dao.delete(uid)
         }
     }
 
     suspend fun deleteProfiles(uids: Collection<Int>) {
         if (uids.isEmpty()) return
-        patchOptionInputManager.updateReferences {
+        updateReferences {
             dao.delete(uids.toList())
         }
     }
@@ -69,18 +81,20 @@ class PatchProfileRepository(
         appVersion: String?,
         name: String,
         payload: PatchProfilePayload,
-        useSelectedApkVersion: Boolean? = null
-    ): PatchProfile? = patchOptionInputManager.updateReferences {
+        useSelectedApkVersion: Boolean? = null,
+        mergePayload: (PatchProfilePayload, PatchProfilePayload) -> PatchProfilePayload = { _, replacement -> replacement },
+    ): PatchProfile? = updateReferences {
         val existing = dao.get(uid) ?: return@updateReferences null
         val conflicting = dao.findByPackageAndName(packageName, name)
         if (conflicting != null && conflicting.uid != uid) {
             throw DuplicatePatchProfileNameException(packageName, name)
         }
+        val updated = if (existing.packageName == packageName) mergePayload(existing.payload, payload) else payload
         val entity = existing.copy(
             packageName = packageName,
             appVersion = appVersion,
             name = name,
-            payload = payload.copy(signatureWorkflow = existing.payload.signatureWorkflow),
+            payload = updated.copy(signatureWorkflow = existing.payload.signatureWorkflow),
             useSelectedApkVersion = useSelectedApkVersion ?: existing.useSelectedApkVersion,
             autoPatch = existing.autoPatch,
             sortOrder = existing.sortOrder
@@ -93,7 +107,7 @@ class PatchProfileRepository(
         uid: Int,
         expectedPayload: PatchProfilePayload,
         payload: PatchProfilePayload
-    ): Boolean = patchOptionInputManager.updateReferences {
+    ): Boolean = updateReferences {
         dao.updateRemappedPayload(uid, expectedPayload, payload)
     }
 
@@ -104,8 +118,8 @@ class PatchProfileRepository(
         apkSourcePath: String?,
         appVersion: String?,
         useSelectedApkVersion: Boolean? = null
-    ): PatchProfile? {
-        val existing = dao.get(uid) ?: return null
+    ): PatchProfile? = profileWrites.withLock {
+        val existing = dao.get(uid) ?: return@withLock null
         val entity = existing.copy(
             appVersion = appVersion,
             apkPath = apkPath,
@@ -114,45 +128,45 @@ class PatchProfileRepository(
             useSelectedApkVersion = useSelectedApkVersion ?: existing.useSelectedApkVersion
         )
         dao.upsert(entity)
-        return entity.toDomain()
+        entity.toDomain()
     }
 
     suspend fun updateProfileSignatureWorkflow(
         uid: Int,
         workflow: PatchProfilePayload.SignatureWorkflow
-    ): PatchProfile? {
-        val existing = dao.get(uid) ?: return null
+    ): PatchProfile? = profileWrites.withLock {
+        val existing = dao.get(uid) ?: return@withLock null
         val entity = existing.copy(
             payload = existing.payload.copy(signatureWorkflow = workflow)
         )
         dao.upsert(entity)
-        return entity.toDomain()
+        entity.toDomain()
     }
 
-    suspend fun updateProfileAutoPatch(uid: Int, enabled: Boolean): PatchProfile? {
-        val existing = dao.get(uid) ?: return null
+    suspend fun updateProfileAutoPatch(uid: Int, enabled: Boolean): PatchProfile? = profileWrites.withLock {
+        val existing = dao.get(uid) ?: return@withLock null
         val entity = existing.copy(autoPatch = enabled)
         dao.upsert(entity)
-        return entity.toDomain()
+        entity.toDomain()
     }
 
     suspend fun updateProfileInstaller(
         uid: Int,
         installerToken: String?,
         autoInstall: Boolean
-    ): PatchProfile? {
-        val existing = dao.get(uid) ?: return null
+    ): PatchProfile? = profileWrites.withLock {
+        val existing = dao.get(uid) ?: return@withLock null
         val normalizedInstallerToken = normalizePatchProfileInstallerToken(installerToken)
         val entity = existing.copy(
             installerToken = normalizedInstallerToken,
             autoInstall = autoInstall && normalizedInstallerToken != null
         )
         dao.upsert(entity)
-        return entity.toDomain()
+        entity.toDomain()
     }
 
     suspend fun migrateLegacyShizukuInstallerTokens() {
-        patchOptionInputManager.updateReferences {
+        updateReferences {
             dao.getAll()
                 .filter { it.installerToken == InstallerPreferenceTokens.SHIZUKU_GOOGLE_PLAY }
                 .forEach { entity ->
@@ -165,12 +179,12 @@ class PatchProfileRepository(
 
     suspend fun getProfile(uid: Int): PatchProfile? = dao.get(uid)?.toDomain()
 
-    suspend fun exportProfiles(): List<PatchProfileExportEntry> =
-        dao.getAll().map(PatchProfileEntity::toExportEntry)
+    suspend fun exportProfiles(sources: List<PatchBundleSource>): List<PatchProfileExportEntry> =
+        dao.getAll().toExportEntries(sources)
 
     suspend fun importProfiles(entries: Collection<PatchProfileExportEntry>): ImportProfilesResult {
         if (entries.isEmpty()) return ImportProfilesResult(0, 0, 0)
-        return patchOptionInputManager.updateReferences {
+        return updateReferences {
             var imported = 0
             var updated = 0
             var skipped = 0
@@ -220,7 +234,7 @@ class PatchProfileRepository(
         }
     }
 
-    suspend fun reorderProfiles(orderedUids: List<Int>) {
+    suspend fun reorderProfiles(orderedUids: List<Int>) = profileWrites.withLock {
         orderedUids.forEachIndexed { index, uid ->
             dao.updateSortOrder(uid, index)
         }
@@ -253,7 +267,8 @@ data class PatchProfileExportEntry(
     val installerToken: String? = null,
     val autoInstall: Boolean = false,
     val createdAt: Long?,
-    val payload: PatchProfilePayload
+    val payload: PatchProfilePayload,
+    val hasConflictingSources: Boolean? = null
 )
 
 data class ImportProfilesResult(
@@ -307,14 +322,28 @@ class DuplicatePatchProfileNameException(
 
 private fun List<PatchProfileEntity>.toDomain() = map(PatchProfileEntity::toDomain)
 
-private fun PatchProfileEntity.toExportEntry() = PatchProfileExportEntry(
-    name = name,
-    packageName = packageName,
-    appVersion = appVersion,
-    useSelectedApkVersion = useSelectedApkVersion,
-    autoPatch = autoPatch,
-    installerToken = normalizePatchProfileInstallerToken(installerToken),
-    autoInstall = autoInstall,
-    createdAt = createdAt,
-    payload = payload
-)
+internal fun List<PatchProfileEntity>.toExportEntries(sources: List<PatchBundleSource>): List<PatchProfileExportEntry> {
+    val index = ProfileSourceIndex(sources.associateBy { it.uid })
+    // A removed source may only appear in a different profile. Collect all origins
+    // before marking either side of a collision, regardless of profile order.
+    val origins = sources.mapNotNullTo(mutableSetOf()) { it.asRemoteOrNull?.endpoint }
+    val payloads = map { profile -> index.forExport(profile.payload) { origins += it } }
+    val conflicts = origins.conflictingBundleExportKeys()
+    return zip(payloads) { profile, exported -> profile.toExportEntry(exported, conflicts) }
+}
+
+private fun PatchProfileEntity.toExportEntry(exported: PatchProfilePayload, conflicts: Set<String>): PatchProfileExportEntry {
+    val hasConflictingSources = exported.bundles.any { it.sourceEndpoint in conflicts }
+    return PatchProfileExportEntry(
+        name = name,
+        packageName = packageName,
+        appVersion = appVersion,
+        useSelectedApkVersion = useSelectedApkVersion,
+        autoPatch = autoPatch,
+        installerToken = normalizePatchProfileInstallerToken(installerToken),
+        autoInstall = autoInstall,
+        createdAt = createdAt,
+        payload = exported,
+        hasConflictingSources = if (hasConflictingSources) true else null
+    )
+}

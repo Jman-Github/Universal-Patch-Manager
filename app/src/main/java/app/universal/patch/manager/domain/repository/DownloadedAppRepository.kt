@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageInfo
 import android.os.Parcelable
 import android.util.Log
+import app.universal.patch.manager.data.platform.SharedApkFiles
 import app.universal.patch.manager.data.room.AppDatabase
 import app.universal.patch.manager.data.room.AppDatabase.Companion.generateUid
 import app.universal.patch.manager.data.room.apps.downloaded.DownloadedApp
@@ -13,9 +14,8 @@ import app.universal.patch.manager.domain.storage.CacheCleanupGuard
 import app.universal.patch.manager.network.downloader.LoadedDownloaderPlugin
 import app.universal.patch.manager.plugin.downloader.OutputDownloadScope
 import app.universal.patch.manager.util.PM
-import app.universal.patch.manager.patcher.split.SplitApkInspector
-import app.universal.patch.manager.patcher.split.SplitApkPreparer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -132,12 +132,12 @@ class DownloadedAppRepository(
             if (downloadedBytes.get() < 1) error("Downloader did not download anything.")
 
             val workingFile = targetFile.toFile()
-            val pkgInfo = resolvePackageInfoForValidation(workingFile, saveDir) ?: run {
+            val (storedFile, pkgInfo) = DownloadedAppFiles.validateDownload(workingFile) { pm.getPackageInfo(it) } ?: run {
                 Log.e(
                     TAG,
                     "Downloaded APK file is invalid: " +
                         "plugin=${plugin.packageName}, file=${workingFile.absolutePath}, " +
-                        "size=${workingFile.length()}, split=${SplitApkPreparer.isSplitArchive(workingFile)}"
+                        "size=${downloadedBytes.get()}"
                 )
                 error("Downloaded APK file is invalid")
             }
@@ -149,8 +149,7 @@ class DownloadedAppRepository(
                 ) error("The selected app version ($pkgInfo.versionName) doesn't match the suggested version. Please use the suggested version ($expectedVersion), or adjust your settings by disabling \"Require suggested app version\" and enabling \"Disable version compatibility check\".")
             }
 
-            val needsSplit = SplitApkPreparer.isSplitArchive(workingFile)
-            val storedFile = DownloadedAppFiles.finishDownload(workingFile, needsSplit)
+            val needsSplit = storedFile.extension == "apks"
 
             if (persistDownload) {
                 val versionName = pkgInfo.versionName!!
@@ -199,6 +198,17 @@ class DownloadedAppRepository(
             if (markUsed) dao.markUsed(packageName, version)
         }
 
+    // A fresh download gets a new directory even when package and version are unchanged.
+    suspend fun markUsedIfCurrent(download: DownloadedApp, approvedFile: File): Boolean =
+        withContext(Dispatchers.IO) {
+            CacheCleanupGuard.withCacheInUse {
+                val source = getApkFileForApp(download)
+                if (!SharedApkFiles.identical(source, approvedFile, coroutineContext::ensureActive)) return@withCacheInUse false
+                ensureActive()
+                dao.markUsedIfCurrent(download.packageName, download.version, download.directory) == 1
+            }
+        }
+
     suspend fun getLatest(packageName: String, markUsed: Boolean = false) =
         dao.getLatest(packageName)?.also {
             if (markUsed) dao.markUsed(it.packageName, it.version)
@@ -216,18 +226,6 @@ class DownloadedAppRepository(
             if (requireSuccess && !deleted) {
                 throw IllegalStateException("Failed to delete existing directory: ${targetDir.absolutePath}")
             }
-        }
-    }
-
-    private suspend fun resolvePackageInfoForValidation(file: File, workspace: File): PackageInfo? {
-        if (!file.exists()) return null
-        if (!SplitApkPreparer.isSplitArchive(file)) return pm.getPackageInfo(file)
-
-        val extracted = SplitApkInspector.extractRepresentativeApk(file, workspace) ?: return null
-        return try {
-            pm.getPackageInfo(extracted.file)
-        } finally {
-            extracted.cleanup()
         }
     }
 

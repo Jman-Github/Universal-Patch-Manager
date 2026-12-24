@@ -52,7 +52,6 @@ import app.universal.patch.manager.domain.manager.KeystoreManager
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.ui.component.AppScaffold
 import app.universal.patch.manager.ui.component.AppTopBar
-import app.universal.patch.manager.ui.component.ExportSavedApkFileNameDialog
 import app.universal.patch.manager.ui.component.PasswordField
 import app.universal.patch.manager.ui.component.NotificationCard
 import app.universal.patch.manager.ui.component.haptics.HapticExtendedFloatingActionButton
@@ -91,6 +90,7 @@ fun KeystoreConverterScreen(onBackClick: () -> Unit) {
     var alias by rememberSaveable { mutableStateOf("") }
     var storePassword by rememberSaveable { mutableStateOf("") }
     var keyPassword by rememberSaveable { mutableStateOf("") }
+    var outputPassword by rememberSaveable { mutableStateOf("") }
     var algorithm by rememberSaveable { mutableStateOf<SigningKeyAlgorithm?>(null) }
     var format by rememberSaveable { mutableStateOf(KeystoreManager.KeystoreFormat.PKCS12) }
 
@@ -110,7 +110,7 @@ fun KeystoreConverterScreen(onBackClick: () -> Unit) {
             ?: "converted-keystore"
         val sanitized = sourceName.trim().replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "converted-keystore" }
         val suffix = algorithm?.name?.lowercase()?.replace('_', '-')?.let { "-$it" }.orEmpty()
-        return "$sanitized$suffix.${format.extension}"
+        return "$sanitized$suffix.${(convertedKeystore?.format ?: format).extension}"
     }
 
     fun setInput(uri: Uri, fallbackName: String?) {
@@ -210,7 +210,7 @@ fun KeystoreConverterScreen(onBackClick: () -> Unit) {
                 permissionLauncher.launch(permissionName)
             }
         } else {
-            openDocumentLauncher.launch("application/octet-stream")
+            openDocumentLauncher.launch("*/*")
         }
     }
 
@@ -268,18 +268,18 @@ fun KeystoreConverterScreen(onBackClick: () -> Unit) {
     }
 
     outputDialogState?.let { state ->
-        ExportSavedApkFileNameDialog(
+        KeystoreExportFileNameDialog(
+            directory = state.directory,
             initialName = state.fileName,
             onDismiss = { outputDialogState = null },
-            onConfirm = { enteredName ->
-                val bytes = convertedKeystore?.bytes ?: return@ExportSavedApkFileNameDialog
-                val finalName = enteredName.trim().ifBlank { state.fileName }
+            onSave = { target, replaceExisting ->
+                val bytes = convertedKeystore?.bytes ?: return@KeystoreExportFileNameDialog
                 outputDialogState = null
                 showOutputPicker = false
                 scope.launch {
                     runCatching {
                         withContext(Dispatchers.IO) {
-                            Files.write(state.directory.resolve(finalName), bytes)
+                            writeKeystoreExportFile(target, bytes, replaceExisting)
                         }
                     }.onSuccess {
                         context.toast(context.getString(R.string.tools_keystore_converter_saved))
@@ -447,6 +447,21 @@ fun KeystoreConverterScreen(onBackClick: () -> Unit) {
                     }
                 }
             }
+            if (format == KeystoreManager.KeystoreFormat.PKCS12) {
+                item {
+                    PasswordField(
+                        modifier = Modifier.fillMaxWidth(),
+                        value = outputPassword,
+                        onValueChange = { if (!converting) { outputPassword = it; convertedKeystore = null } },
+                        label = { Text(stringResource(R.string.tools_keystore_converter_output_password)) }
+                    )
+                    Text(
+                        text = stringResource(R.string.tools_keystore_converter_pkcs12_password),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+            }
             item {
                 Button(
                     onClick = {
@@ -464,7 +479,8 @@ fun KeystoreConverterScreen(onBackClick: () -> Unit) {
                                             storePass = storePassword,
                                             keyPass = keyPassword,
                                             format = format,
-                                            algorithm = algorithm
+                                            algorithm = algorithm,
+                                            outputPassword = outputPassword
                                         )
                                     }
                                 }
@@ -477,7 +493,7 @@ fun KeystoreConverterScreen(onBackClick: () -> Unit) {
                             converting = false
                         }
                     },
-                    enabled = !converting && inputSource != null && storePassword.isNotBlank(),
+                    enabled = !converting && inputSource != null && storePassword.isNotEmpty(),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     if (converting) {

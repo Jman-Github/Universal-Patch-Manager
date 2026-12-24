@@ -41654,7 +41654,6 @@ HPLapp/universal/patch/manager/network/dto/GitHubAsset$$serializer;->deserialize
 HPLapp/universal/patch/manager/network/dto/GitHubRelease$$serializer;->deserialize(Lkotlinx/serialization/encoding/Decoder;)Lapp/universal/patch/manager/network/dto/GitHubRelease;
 Lapp/universal/patch/manager/network/runtime/InternalRuntimeSupportKt;
 HSPLapp/universal/patch/manager/network/runtime/InternalRuntimeSupportKt;->isInternalSupport(Lapp/universal/patch/manager/network/runtime/PatcherRuntimePluginSourceEntry;)Z
-HSPLapp/universal/patch/manager/network/runtime/InternalRuntimeSupportKt;->withInternalSupportPolicy(Lapp/universal/patch/manager/network/runtime/PatcherRuntimePluginSourceEntry;)Lapp/universal/patch/manager/network/runtime/PatcherRuntimePluginSourceEntry;
 Lapp/universal/patch/manager/network/runtime/LoadedPatcherRuntimePlugin;
 HSPLapp/universal/patch/manager/network/runtime/LoadedPatcherRuntimePlugin;-><clinit>()V
 HSPLapp/universal/patch/manager/network/runtime/LoadedPatcherRuntimePlugin;-><init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lapp/universal/patch/manager/network/runtime/PatcherRuntimeKind;Ljava/lang/String;Ljava/io/File;JJLjava/lang/String;)V
@@ -41828,14 +41827,6 @@ HSPLapp/universal/patch/manager/patcher/runtime/jvm/PatcherService;->onBind(Land
 HSPLapp/universal/patch/manager/patcher/runtime/jvm/PatcherService;->startJvm$lambda$0(Lapp/universal/patch/manager/patcher/runtime/jvm/PatcherService;Landroid/os/ParcelFileDescriptor;Lkotlin/collections/ArrayDeque;)Lkotlin/Unit;
 HSPLapp/universal/patch/manager/patcher/runtime/jvm/PatcherService;->startJvm$lambda$1(Landroid/os/ParcelFileDescriptor;Lapp/universal/patch/manager/patcher/runtime/jvm/PatcherService;Landroid/os/ParcelFileDescriptor;Ljava/util/concurrent/CompletableFuture;Ljava/lang/Thread;Lkotlin/collections/ArrayDeque;Lapp/universal/patch/manager/patcher/runtime/jvm/JvmLaunch;Ljava/lang/String;)Lkotlin/Unit;
 HSPLapp/universal/patch/manager/patcher/runtime/jvm/PatcherService;->startJvm(Lapp/universal/patch/manager/patcher/runtime/jvm/JvmLaunch;Ljava/lang/String;Landroid/os/ParcelFileDescriptor;)I
-Lapp/universal/patch/manager/patcher/runtime/morphe/MorpheBytecodeMode$Companion;
-HSPLapp/universal/patch/manager/patcher/runtime/morphe/MorpheBytecodeMode$Companion;-><init>()V
-HSPLapp/universal/patch/manager/patcher/runtime/morphe/MorpheBytecodeMode$Companion;-><init>(Lkotlin/jvm/internal/DefaultConstructorMarker;)V
-Lapp/universal/patch/manager/patcher/runtime/morphe/MorpheBytecodeMode;
-HSPLapp/universal/patch/manager/patcher/runtime/morphe/MorpheBytecodeMode;->$values()[Lapp/universal/patch/manager/patcher/runtime/morphe/MorpheBytecodeMode;
-HSPLapp/universal/patch/manager/patcher/runtime/morphe/MorpheBytecodeMode;-><clinit>()V
-HSPLapp/universal/patch/manager/patcher/runtime/morphe/MorpheBytecodeMode;-><init>(Ljava/lang/String;ILjava/lang/String;)V
-HSPLapp/universal/patch/manager/patcher/runtime/morphe/MorpheBytecodeMode;->values()[Lapp/universal/patch/manager/patcher/runtime/morphe/MorpheBytecodeMode;
 HPLapp/universal/patch/manager/patcher/runtime/morphe/MorpheJvmRuntime;->execute$lambda$5(Lapp/universal/patch/manager/patcher/logger/Logger;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function2;Ljava/lang/String;Ljava/util/Map;)Lkotlin/Unit;
 HPLapp/universal/patch/manager/patcher/runtime/revanced/Revanced21RuntimeAssets;->sha256(Ljava/io/File;)Ljava/lang/String;
 HPLapp/universal/patch/manager/patcher/runtime/revanced/RevancedLegacyFormat;->hasLegacyApi(Ljava/io/InputStream;)Z
@@ -50932,7 +50923,6 @@ HSPLru/solrudev/ackpine/uninstaller/PackageUninstaller;-><clinit>()V
 [Lapp/universal/patch/manager/network/runtime/PatcherRuntimeKind;
 [Lapp/universal/patch/manager/patcher/logger/LogLevel;
 [Lapp/universal/patch/manager/patcher/logger/PatcherLogMode;
-[Lapp/universal/patch/manager/patcher/runtime/morphe/MorpheBytecodeMode;
 [Lapp/universal/patch/manager/ui/model/BatchResultActionKey;
 [Lapp/universal/patch/manager/ui/model/LsposedModuleActionKey;
 [Lapp/universal/patch/manager/ui/model/PatchBundleActionKey;

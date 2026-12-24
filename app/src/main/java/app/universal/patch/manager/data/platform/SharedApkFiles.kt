@@ -1,14 +1,18 @@
 package app.universal.patch.manager.data.platform
 
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.zip.ZipException
+import java.util.zip.ZipFile
 
 /** Owners retain references; immutable content is collected only after every owner releases it. */
 internal object SharedApkFiles {
     private const val MAGIC = "UPM_SHARED_APK_V1\n"
     private const val POOL = "app_shared-apks"
+    private val archiveExtensions = setOf("apks", "apkm", "xapk", "zip")
 
     fun resolve(file: File): File {
         if (!file.isFile || file.length() > 2048) return file
@@ -25,7 +29,7 @@ internal object SharedApkFiles {
         return blob
     }
 
-    fun identical(a: File, b: File): Boolean {
+    fun identical(a: File, b: File, checkCancelled: () -> Unit = {}): Boolean {
         val first = resolve(a)
         val second = resolve(b)
         if (!first.isFile || !second.isFile || first.length() != second.length()) return false
@@ -35,6 +39,7 @@ internal object SharedApkFiles {
                 val x = ByteArray(65536)
                 val y = ByteArray(65536)
                 while (true) {
+                    checkCancelled()
                     val n = input.read(x)
                     if (n != other.read(y)) return@secondUse false
                     if (n < 0) return@secondUse true
@@ -58,18 +63,40 @@ internal object SharedApkFiles {
         } finally { staging.delete() }
     }
 
+    // A wrapper manifest can belong to either a declared archive or an installable carrier.
+    // Only the former keeps an archive suffix. Plain files still share the ordinary APK key.
+    private fun archiveExtension(owner: File, input: File): String? {
+        val extension = owner.extension.lowercase()
+        if (extension !in archiveExtensions || !input.isFile) return null
+        return try {
+            ZipFile(input).use { zip ->
+                val hasApks = zip.entries().asSequence().any { it.name.endsWith(".apk", ignoreCase = true) }
+                if (hasApks) extension else null
+            }
+        } catch (_: ZipException) {
+            null
+        } catch (_: IOException) {
+            // Stream-only storage may not support opening the ZIP directory.
+            extension
+        }
+    }
+
     @Synchronized
     fun copy(source: File, target: File, roots: List<File>) {
         require(roots.isNotEmpty())
         val input = resolve(source)
         check(input.isFile) { "Shared APK source is unavailable" }
         val pool = File(roots.first().parentFile, POOL).apply { mkdirs() }
-        if (input.parentFile?.canonicalPath == pool.canonicalPath) {
+        val pooled = input.parentFile?.canonicalPath == pool.canonicalPath
+        val extension = if (pooled && (source == input || input.extension != "apk")) {
+            input.extension
+        } else {
+            archiveExtension(source, input) ?: "apk"
+        }
+        if (pooled && input.extension == extension) {
             writeReference(target, input)
             return
         }
-        // Content inspection distinguishes standalone APKs from split archives.
-        val extension = "apk"
         val hash = MessageDigest.getInstance("SHA-256")
         input.inputStream().buffered().use { stream ->
             val bytes = ByteArray(65536)
@@ -126,9 +153,17 @@ internal object SharedApkFiles {
         roots.forEach { root ->
             root.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }.filter {
                 it.isFile && !Files.isSymbolicLink(it.toPath()) &&
-                    it.extension.lowercase() in setOf("apk", "apks", "xapk", "apkm")
+                    (it.extension.equals("apk", true) || it.extension.lowercase() in archiveExtensions)
             }.forEach { file ->
-                if (resolve(file).canonicalPath == file.canonicalPath) {
+                val input = resolve(file)
+                val shouldPool = if (input.canonicalPath == file.canonicalPath) {
+                    // Generic ZIPs outside the reference system are not managed APKs.
+                    !file.extension.equals("zip", ignoreCase = true)
+                } else {
+                    // Older V1 blobs used .apk even when the owner declared a split archive.
+                    input.extension == "apk" && archiveExtension(file, input) != null
+                }
+                if (shouldPool) {
                     val size = file.length()
                     val modified = file.lastModified()
                     val staging = File.createTempFile(".apk-ref-", ".tmp", file.parentFile)

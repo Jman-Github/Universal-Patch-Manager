@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="manager_toast_bottom_offset">64dp</dimen>
+</resources>

@@ -24,13 +24,14 @@ import app.universal.patch.manager.data.room.options.Option as StoredOption
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.domain.installer.InstallerManager
 import app.universal.patch.manager.domain.bundles.PatchBundleSource.Extensions.asRemoteOrNull
-import app.universal.patch.manager.domain.bundles.RemotePatchBundle
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.domain.repository.PatchSelectionRepository
 import app.universal.patch.manager.domain.repository.DuplicatePatchProfileNameException
 import app.universal.patch.manager.domain.repository.PatchProfileRepository
+import app.universal.patch.manager.domain.repository.ProfileSourceIndex
 import app.universal.patch.manager.domain.repository.PatchOptionInputManager
 import app.universal.patch.manager.domain.repository.remapLocalBundles
+import app.universal.patch.manager.domain.repository.toSignatureMap
 import app.universal.patch.manager.domain.repository.DownloadedAppRepository
 import app.universal.patch.manager.patcher.patch.Option
 import app.universal.patch.manager.patcher.patch.PatchBundleType
@@ -38,15 +39,15 @@ import app.universal.patch.manager.patcher.patch.PatchBundleInfo
 import app.universal.patch.manager.patcher.patch.PatchBundleInfo.Extensions.toPatchSelection
 import app.universal.patch.manager.patcher.patch.PatchInfo
 import app.universal.patch.manager.patcher.patch.PatchLockState
-import app.universal.patch.manager.patcher.patch.GMSCORE_SUPPORT_PATCH_NAME
+import app.universal.patch.manager.patcher.patch.isGmsCoreSupportKey
 import app.universal.patch.manager.patcher.patch.applyAvailability
 import app.universal.patch.manager.patcher.patch.installerTypeFor
 import app.universal.patch.manager.patcher.patch.removeGmsCoreSupport
 import app.universal.patch.manager.patcher.patch.hasRequiredValue
-import app.universal.patch.manager.patcher.split.SplitApkInspector
-import app.universal.patch.manager.patcher.split.SplitApkPreparer
+import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
 import app.universal.patch.manager.ui.model.SelectedApp
 import app.universal.patch.manager.ui.model.SupportedVersionInfo
+import app.universal.patch.manager.ui.model.versionChoices
 import app.universal.patch.manager.ui.model.navigation.SelectedApplicationInfo
 import app.universal.patch.manager.util.Options
 import app.universal.patch.manager.util.PM
@@ -62,9 +63,11 @@ import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toPersistentMap
 import kotlinx.collections.immutable.toPersistentSet
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -73,7 +76,8 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.flatMapLatest
@@ -100,9 +104,10 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
 
     val selectedApp = input.app
     private val packageName = selectedApp.packageName
-    val selectedAppInfo = flow {
+    private val resolvedSelectedAppInfo = flow {
         emit(resolveSelectedAppInfo())
-    }.stateIn(
+    }.shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
+    val selectedAppInfo = resolvedSelectedAppInfo.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
         initialValue = null
@@ -118,7 +123,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
     val appPackageName: String
         get() = packageName
     val currentAppVersion: String?
-        get() = appVersion
+        get() = selectedApkVersion(selectedAppInfo.value) ?: appVersion
     private val installerType = installerTypeFor(input.useMount)
     private val patchAvailabilityEnabled = prefs.patchAvailabilityEnabled.getBlocking()
     private val removeGmsCoreForMount = input.useMount &&
@@ -136,7 +141,8 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
     private val suggestedVersionSafeguardEnabled = prefs.suggestedVersionSafeguard.getBlocking()
     private val allowUniversalPatchesFlow = prefs.disableUniversalPatchCheck.flow
     private val scopedBundlesFlow =
-        combine(appVersionState, selectedAppInfo) { version, info ->
+        combine(appVersionState, resolvedSelectedAppInfo) { versionHint, info ->
+            val version = selectedApkVersion(info) ?: versionHint
             val resolvedVersionCode =
                 info?.takeIf { it.versionName == version }?.let(pm::getVersionCode)
             val knownVersionCode =
@@ -150,9 +156,20 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
             }
         }
 
-    // Publish the leading section with the same bundle snapshot used by selection actions.
+    val isLoadingBundles = patchBundleRepository.reloadInProgress
+
     val patchSectionsFlow = scopedBundlesFlow
-        .mapLatest { bundles -> bundles to loadNewPatchNames(bundles) }
+        .distinctUntilChanged()
+        .combine(prefs.patchSelectionShowNewPatches.flow) { bundles, showNew -> bundles to showNew }
+        .transformLatest { (bundles, showNew) ->
+            // Patch rows can be shown before looking up the optional "New patches" section.
+            emit(bundles to emptyMap<Int, Set<String>>())
+            if (showNew) {
+                val newPatchNames = loadNewPatchNames(bundles)
+                if (newPatchNames.isNotEmpty()) emit(bundles to newPatchNames)
+            }
+        }
+        .flowOn(Dispatchers.Default)
         .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
     val bundlesFlow = patchSectionsFlow.map { it.first }.distinctUntilChanged()
     private val currentBundles: List<PatchBundleInfo.Scoped>
@@ -175,20 +192,6 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
             sources.associate { source ->
                 val title = source.displayTitle
                 source.uid to title
-            }
-        }
-    val bundleEndpoints =
-        patchBundleRepository.sources.map { sources ->
-            sources.associate { source ->
-                source.uid to (source as? RemotePatchBundle)?.endpoint
-            }
-        }
-    val bundleIdentifiers =
-        patchBundleRepository.sources.map { sources ->
-            sources.associate { source ->
-                val identifier = source.patchBundle?.manifestAttributes?.name?.takeUnless { it.isNullOrBlank() }
-                    ?: source.name
-                source.uid to identifier
             }
         }
     val bundleTypes =
@@ -234,7 +237,9 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
         }
     var showNewPatchesSection by mutableStateOf(prefs.patchSelectionShowNewPatches.getBlocking())
         private set
-    val suggestedVersionsByBundle = patchBundleRepository.suggestedVersionsByBundle
+    val suggestedVersionsByBundle = bundlesFlow
+        .map(patchBundleRepository::suggestedVersionsByBundleFor)
+        .flowOn(Dispatchers.Default)
 
     init {
         if (prefs.patchSelectionFilterFlags.getBlocking() < 0) {
@@ -311,19 +316,23 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
     }
 
     private var hasModifiedSelection = false
-    private val customPatchSelectionKey = "selection_${packageName}"
+    private val selectionDraft = PickerSelectionDraft(savedStateHandle, packageName)
+    // A bundle reset is intentional even when its visible choices happen to stay the same.
+    var resetSelectionBundles: Set<Int>
+        get() = selectionDraft.resetBundles
+        private set(value) { selectionDraft.resetBundles = value }
+    var resetOptionPatches: PatchSelection
+        get() = selectionDraft.resetOptionPatches
+        private set(value) { selectionDraft.resetOptionPatches = value }
+
     private var customPatchSelectionState by mutableStateOf(
-        restoreInitialCustomPatchSelection(input.currentSelection)
+        selectionDraft.restore(input.currentSelection)?.toPersistentPatchSelection()
     )
     var customPatchSelection: PersistentPatchSelection?
         get() = customPatchSelectionState
         set(value) {
             customPatchSelectionState = value
-            if (value == null) {
-                savedStateHandle.remove<Any?>(customPatchSelectionKey)
-                return
-            }
-            savedStateHandle[customPatchSelectionKey] = Nullable(value.toPatchSelection())
+            selectionDraft.save(value?.toPatchSelection())
         }
 
     private val patchOptions: PersistentOptions by savedStateHandle.saveable(
@@ -374,7 +383,9 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
 
     private data class SelectionSnapshot(
         val selection: PersistentPatchSelection?,
-        val options: Options
+        val options: Options,
+        val resetBundles: Set<Int>,
+        val resetOptionPatches: PatchSelection,
     )
 
     private data class HistoryEntry(
@@ -536,6 +547,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
 
     fun reset() {
         recordSnapshot(actionLabel(R.string.patch_selection_action_all_defaults))
+        resetSelectionBundles = resetSelectionBundles + currentBundles.map { it.uid }
         patchOptions.clear()
         reconcilePendingOptionInputs()
         customPatchSelection = null
@@ -545,6 +557,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
 
     fun deselectAll() {
         recordSnapshot(actionLabel(R.string.patch_selection_action_deselect_all))
+        resetSelectionBundles = resetSelectionBundles + currentBundles.map { it.uid }
         hasModifiedSelection = true
         customPatchSelection = requiredSelection(currentBundles)
         patchOptions.clear()
@@ -657,6 +670,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
         }
 
         recordSnapshot(actionLabel(R.string.patch_selection_action_deselect_bundle, bundleName))
+        resetSelectionBundles = resetSelectionBundles + bundleUid
         hasModifiedSelection = true
         val required = bundle?.patchSequence(allowIncompatiblePatches)
             .orEmpty()
@@ -712,6 +726,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
         }
 
         recordSnapshot(actionLabel(R.string.patch_selection_action_bundle_defaults, bundleName))
+        resetSelectionBundles = resetSelectionBundles + bundleUid
         hasModifiedSelection = true
         customPatchSelection = if (defaultSelection.isEmpty()) {
             baseSelection.remove(bundleUid)
@@ -727,6 +742,12 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
             )
         )
     }
+
+    /** The batch worker needs the actual displayed IDs even when the picker follows defaults. */
+    internal fun getDisplayedSelection(): PatchSelection = displayedSelection().toPatchSelection()
+
+    internal fun scopedSelectionEdit(selection: PatchSelection?) =
+        PickerSelectionEdit(selection, currentBundles, resetSelectionBundles, resetOptionPatches)
 
     fun getCustomSelection(): PatchSelection? {
         // Convert persistent collections to standard hash collections because persistent collections are not parcelable.
@@ -758,6 +779,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
 
     fun resetOptions(bundle: Int, patch: PatchInfo) {
         app.toast(app.getString(R.string.patch_options_reset_toast))
+        resetOptionPatches = resetOptionPatches + (bundle to (resetOptionPatches[bundle].orEmpty() + patch.name))
         val bundleOptions = patchOptions[bundle] ?: return
         patchOptions[bundle] = bundleOptions.remove(patch.name)
         reconcilePendingOptionInputs()
@@ -803,11 +825,11 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
     ).removeGmsCoreSupport(removeGmsCoreForMount)
 
     private fun isDefaultSelected(patch: PatchInfo): Boolean =
-        !(removeGmsCoreForMount && patch.name == GMSCORE_SUPPORT_PATCH_NAME) &&
+        !(removeGmsCoreForMount && patch.name.isGmsCoreSupportKey()) &&
             patch.defaultSelected(installerType, patchAvailabilityEnabled)
 
     private fun effectiveLockState(bundleUid: Int, patch: PatchInfo): PatchLockState {
-        if (removeGmsCoreForMount && patch.name == GMSCORE_SUPPORT_PATCH_NAME) {
+        if (removeGmsCoreForMount && patch.name.isGmsCoreSupportKey()) {
             return PatchLockState.LOCKED_OFF
         }
         val lockState = patch.lockState(installerType, patchAvailabilityEnabled)
@@ -841,9 +863,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
                 patchBundleRepository.sources
             ) { bundleInfoSnapshot, sources ->
                 withContext(Dispatchers.Default) {
-                    val signatureMap = bundleInfoSnapshot.mapValues { (_, info) ->
-                        info.patches.map { it.name.trim().lowercase() }.toSet()
-                    }
+                    val signatureMap = bundleInfoSnapshot.toSignatureMap()
 
                     profiles.map { profile ->
                         val remappedPayload = profile.payload.remapLocalBundles(sources, signatureMap)
@@ -873,7 +893,7 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
             return existingProfileVersion
         }
 
-        val existing = appVersion?.takeUnless { it.isBlank() }
+        val existing = currentAppVersion?.takeUnless { it.isBlank() }
         if (existing != null) return existing
 
         downloadedAppRepository.getLatest(packageName)?.version?.takeUnless { it.isNullOrBlank() }?.let {
@@ -928,20 +948,20 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
                 existingProfileVersion = existingProfileVersion
             )
         val snapshot = snapshotPatchProfileState(selectedBundles)
-        val displayNames = bundleDisplayNames.first()
-        val endpoints = bundleEndpoints.first()
-        val identifiers = bundleIdentifiers.first()
+        val edit = scopedSelectionEdit(snapshot.selection)
+        val sources = patchBundleRepository.sources.first().associateBy { it.uid }
 
         val bundles = snapshot.bundleOrder.map { bundleUid ->
+            val source = sources[bundleUid]
             val patches = snapshot.selection[bundleUid]?.toList().orEmpty()
             val serializedOptions = serializeOptions(bundleUid, patches.toSet(), snapshot.options)
             PatchProfilePayload.Bundle(
                 bundleUid = bundleUid,
                 patches = patches,
                 options = serializedOptions.values,
-                displayName = displayNames[bundleUid],
-                sourceEndpoint = endpoints[bundleUid],
-                sourceName = identifiers[bundleUid],
+                displayName = source?.displayTitle,
+                sourceEndpoint = source?.asRemoteOrNull?.endpoint,
+                sourceName = source?.patchBundle?.manifestAttributes?.name?.takeUnless { it.isBlank() } ?: source?.name,
                 optionDisplayInfo = serializedOptions.displayInfo
             )
         }
@@ -955,7 +975,10 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
                         packageName = packageName,
                         appVersion = resolvedAppVersion,
                         name = name,
-                        payload = payload
+                        payload = payload,
+                        mergePayload = { previous, replacement ->
+                            edit.mergeProfile(previous, replacement, ProfileSourceIndex(sources))
+                        }
                     )
                     if (updated != null) {
                         withContext(Dispatchers.Main) {
@@ -1095,6 +1118,13 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
         else -> value.toString()
     }
 
+    private fun selectedApkVersion(info: PackageInfo?): String? = when (selectedApp) {
+        is SelectedApp.Installed, is SelectedApp.Local ->
+            info?.versionName?.takeIf { it.isNotBlank() }
+                ?: selectedApp.version?.takeIf { it.isNotBlank() }
+        else -> null
+    }
+
     private fun setAppVersion(value: String?) {
         val normalized = value?.takeUnless { it.isBlank() }
         if (normalized == appVersion) return
@@ -1116,19 +1146,8 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
     }
 
     fun openIncompatibleDialog(incompatiblePatch: PatchInfo) {
-        val compatiblePackage = incompatiblePatch.compatiblePackages
-            ?.find { it.packageName == packageName }
-            ?: return
         compatibleVersions.clear()
-        compatibleVersions.addAll(
-            compatiblePackage.versions.orEmpty().map { version ->
-                SupportedVersionInfo(
-                    version = version,
-                    experimental = compatiblePackage.experimentalVersions?.contains(version) == true,
-                    versionCodes = compatiblePackage.versionCodes?.get(version).orEmpty()
-                )
-            }
-        )
+        compatibleVersions.addAll(incompatiblePatch.versionChoices(packageName).listed.values)
     }
 
     fun toggleFlag(flag: Int) {
@@ -1146,10 +1165,12 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
         bundles: List<PatchBundleInfo.Scoped>
     ): Map<Int, Set<String>> = withContext(Dispatchers.Default) {
         bundles.mapNotNull { bundle ->
+            if (bundle.patches.isEmpty()) return@mapNotNull null
             val seenPatchNames = patchSelectionRepository.getSeenPatches(packageName, bundle.uid)
                 ?: return@mapNotNull null
             val currentPatchNames = bundle.patches.map(PatchInfo::name).toSet()
-            val newPatchNames = currentPatchNames - seenPatchNames
+            val seenIds = seenPatchNames.mapNotNullTo(mutableSetOf()) { bundle.storedPatchIndex[it]?.name }
+            val newPatchNames = currentPatchNames - seenIds
             if (newPatchNames.isEmpty()) null else bundle.uid to newPatchNames
         }.toMap()
     }
@@ -1212,11 +1233,15 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
 
     private fun currentSnapshot() = SelectionSnapshot(
         customPatchSelection,
-        patchOptions.toOptions()
+        patchOptions.toOptions(),
+        resetSelectionBundles,
+        resetOptionPatches,
     )
 
     private fun applySnapshot(snapshot: SelectionSnapshot) {
         customPatchSelection = snapshot.selection
+        resetSelectionBundles = snapshot.resetBundles
+        resetOptionPatches = snapshot.resetOptionPatches
         patchOptions.clear()
         snapshot.options.forEach { (bundleUid, patchMap) ->
             val persistent = patchMap.mapValues { (_, options) ->
@@ -1267,52 +1292,19 @@ class PatchesSelectorViewModel(input: SelectedApplicationInfo.PatchesSelector.Vi
     private suspend fun resolveSelectedAppInfo(): PackageInfo? = runCatching {
         withContext(Dispatchers.IO) {
             when (val source = selectedApp) {
-                is SelectedApp.Local -> {
-                    if (SplitApkPreparer.isSplitArchive(source.file)) {
-                        val extracted = SplitApkInspector.extractRepresentativeApk(
-                            source.file,
-                            filesystem.tempDir
-                        ) ?: return@withContext null
-                        try {
-                            pm.getPatchInputInfo(extracted.file)
-                        } finally {
-                            extracted.cleanup()
-                        }
-                    } else {
-                        pm.getPatchInputInfo(source.file)
-                    }
-                }
-
+                is SelectedApp.Local -> SplitArchiveDisplayResolver.resolvePackageInfo(
+                    source.file, filesystem.tempDir, pm, coroutineContext::ensureActive
+                )
                 is SelectedApp.Installed -> pm.getPackageInfo(source.packageName)
                 is SelectedApp.Download, is SelectedApp.Search -> null
             }
         }
     }.onFailure { error ->
+        if (error is CancellationException) throw error
         Log.w(tag, "Failed to resolve selected app package info", error)
     }.getOrNull()
 
-    private fun restoreInitialCustomPatchSelection(
-        initialSelection: PatchSelection?
-    ): PersistentPatchSelection? {
-        if (initialSelection != null) {
-            return initialSelection.toPersistentPatchSelection()
-        }
 
-        val stored = try {
-            savedStateHandle.get<Any?>(customPatchSelectionKey)
-        } catch (exception: Exception) {
-            Log.w(tag, "Failed to restore custom patch selection; clearing corrupt saved state", exception)
-            savedStateHandle.remove<Any?>(customPatchSelectionKey)
-            return null
-        }
-
-        val restored = stored.toPersistentPatchSelectionOrNull()
-        if (stored != null && restored == null) {
-            // Self-heal invalid saved state to prevent repeat crashes on next launch.
-            savedStateHandle.remove<Any?>(customPatchSelectionKey)
-        }
-        return restored
-    }
 
     private fun defaultFilterFlags(): Int =
         if (allowIncompatiblePatches || !suggestedVersionSafeguardEnabled)
@@ -1355,15 +1347,39 @@ private fun PatchSelection.toPersistentPatchSelection(): PersistentPatchSelectio
 private fun PersistentPatchSelection.toPatchSelection(): PatchSelection =
     mapValues { (_, v) -> v.toSet() }
 
-private fun Any?.toPersistentPatchSelectionOrNull(): PersistentPatchSelection? = when (this) {
-    null -> null
-    is Nullable<*> -> when (val value = inner) {
-        null -> null
-        is Map<*, *> -> value.toPatchSelectionOrNull()?.toPersistentPatchSelection()
-        else -> null
+internal class PickerSelectionDraft(private val state: SavedStateHandle, packageName: String) {
+    private val selectionKey = "selection_$packageName"
+    private val resetKey = "reset_selection_bundles_$packageName"
+    private val resetOptionsKey = "reset_patch_options_$packageName"
+
+    var resetOptionPatches: PatchSelection
+        get() = state.get<Map<*, *>>(resetOptionsKey)?.toPatchSelectionOrNull().orEmpty()
+        set(value) { state[resetOptionsKey] = value }
+
+
+    var resetBundles: Set<Int>
+        get() = state.get<IntArray>(resetKey)?.toSet().orEmpty()
+        set(value) { state[resetKey] = value.toIntArray() }
+
+    fun save(selection: PatchSelection?) {
+        // A saved null means the user chose defaults, not that the draft is absent.
+        state[selectionKey] = Nullable(selection)
     }
-    is Map<*, *> -> toPatchSelectionOrNull()?.toPersistentPatchSelection()
-    else -> null
+
+    fun restore(initial: PatchSelection?): PatchSelection? {
+        val stored = try {
+            state.get<Any?>(selectionKey) ?: return initial
+        } catch (exception: Exception) {
+            Log.w("PickerSelectionDraft", "Failed to restore custom patch selection", exception)
+            state.remove<Any?>(selectionKey)
+            return initial
+        }
+        val raw = if (stored is Nullable<*>) stored.inner ?: return null else stored
+        val restored = (raw as? Map<*, *>)?.toPatchSelectionOrNull()
+        if (restored != null) return restored
+        state.remove<Any?>(selectionKey)
+        return initial
+    }
 }
 
 private fun Map<*, *>.toPatchSelectionOrNull(): PatchSelection? {

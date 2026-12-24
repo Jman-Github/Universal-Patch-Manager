@@ -12,8 +12,12 @@ internal fun parseRegistryAppMetadata(body: String, packageName: String): Pair<S
     val name = (app["app_name"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
         ?.takeIf { it.isNotBlank() && it.length <= 200 && it != packageName }
     val rawIcon = (app["icon_url"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-    val icon = listOf("fdroid", "izzy", "play").firstNotNullOfOrNull { safeStoreAppIconUrl(rawIcon, it) }
-    return name to icon
+    return name to safeRegistryAppIconUrl(rawIcon)
+}
+
+internal fun safeRegistryAppIconUrl(raw: String?): String? {
+    if (raw == null || !raw.trim().startsWith("https://", ignoreCase = true)) return null
+    return listOf("fdroid", "izzy", "play", "apkmirror").firstNotNullOfOrNull { safeStoreAppIconUrl(raw, it) }
 }
 
 // Provider selection and JSON-LD handling follow the registry's name enrichment:
@@ -105,6 +109,7 @@ internal fun safeStoreAppIconUrl(raw: String?, provider: String): String? = runC
         "fdroid" -> "https://f-droid.org/"
         "izzy" -> "https://apt.izzysoft.de/"
         "play" -> "https://play.google.com/"
+        "apkmirror" -> "https://www.apkmirror.com/"
         else -> return null
     }
     val url = URI(base).resolve(raw.trim().replace("&amp;", "&"))
@@ -112,6 +117,7 @@ internal fun safeStoreAppIconUrl(raw: String?, provider: String): String? = runC
     val allowed = when (provider) {
         "fdroid" -> host == "f-droid.org"
         "izzy" -> host == "apt.izzysoft.de" || host == "repo.izzyondroid.org"
+        "apkmirror" -> host in setOf("apkmirror.com", "www.apkmirror.com", "download.apkmirror.com", "downloadr2.apkmirror.com")
         else -> host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")
     }
     if (!allowed || !url.scheme.equals("https", true) || url.userInfo != null || url.port !in setOf(-1, 443)) return null

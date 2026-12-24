@@ -46,10 +46,114 @@ with tempfile.TemporaryDirectory(prefix="patcher-progress-", dir=ROOT / "build")
     sources += [ROOT / "app/src/main/java/app/universal/patch/manager/ui/model" / name
                 for name in ("PatcherProgressTracker.kt", "ExpandableStepProgress.kt")]
     sources += [ROOT / "app/src/test/java/app/universal/patch/manager/ui/model/PatcherProgressTrackerTest.kt"]
+    sources += [ROOT / "app/src/main/java/app/universal/patch/manager/patcher/patch/PatchBundleType.kt",
+                ROOT / "app/src/main/java/app/universal/patch/manager/patcher/worker/PatchExecutionProgress.kt",
+                ROOT / "app/src/test/java/app/universal/patch/manager/patcher/worker/PatchExecutionProgressTest.kt"]
     sources += [ROOT / "app/src/main/java/app/universal/patch/manager/patcher/worker/ReseamProgressFraction.kt",
                 ROOT / "app/src/test/java/app/universal/patch/manager/patcher/worker/ReseamProgressFractionTest.kt"]
     sources += [ROOT / "app/src/main/java/app/universal/patch/manager/patcher/split/SplitMergeProgress.kt",
                 ROOT / "app/src/test/java/app/universal/patch/manager/patcher/split/SplitMergeProgressTest.kt"]
+    replay_test = work / "MorpheSnapshotReplayTest.kt"
+    replay_test.write_text("""
+package app.universal.patch.manager.ui.model
+
+import androidx.compose.runtime.mutableStateListOf
+import app.universal.patch.manager.patcher.ProgressEvent
+import app.universal.patch.manager.patcher.RemoteError
+import app.universal.patch.manager.patcher.StepId
+import app.universal.patch.manager.patcher.patch.PatchBundleType
+import app.universal.patch.manager.patcher.worker.PatchExecutionProgress
+import org.junit.Assert.*
+import org.junit.Test
+
+class MorpheSnapshotReplayTest {
+    private val a = StepId.ExecutePatch(0)
+    private val b = StepId.ExecutePatch(1)
+    private val execution = PatchExecutionProgress()
+    private val progress = tracker(morphe = true)
+
+    private fun tracker(morphe: Boolean) = PatcherProgressTracker(
+        steps = mutableStateListOf(
+            Step(StepId.ExecutePatches, "Execute", StepCategory.PATCHING, hide = true),
+            Step(a, "A", StepCategory.PATCHING),
+            Step(b, "B", StepCategory.PATCHING),
+            Step(StepId.WriteAPK, "Write", StepCategory.SAVING),
+            Step(StepId.SignAPK, "Sign", StepCategory.SAVING)
+        ),
+        stepSubSteps = mutableMapOf(),
+        isMorpheSelection = { morphe }
+    )
+
+    private fun row(id: StepId) = progress.steps.single { it.id == id }
+    private fun record(event: ProgressEvent) = execution.record(PatchBundleType.MORPHE, event)
+
+    private fun replay(event: ProgressEvent, failed: Set<Int> = emptySet()) {
+        record(event)
+        progress.applyPatchExecutionOrder(execution.snapshotOrder(PatchBundleType.MORPHE, event))
+        progress.seedProgressFromSnapshot(event, failed)
+        progress.processProgressEventLocked(event)
+    }
+
+    @Test fun missedFinalizerAndGroupResultsDoNotTurnAWriteFailureIntoAPatchFailure() {
+        record(ProgressEvent.Started(a))
+        record(ProgressEvent.Started(b))
+        replay(ProgressEvent.Completed(b))
+        assertEquals(State.RUNNING, row(a).state)
+        assertEquals(State.COMPLETED, row(b).state)
+        assertEquals(State.WAITING, row(StepId.WriteAPK).state)
+
+        record(ProgressEvent.Completed(a))
+        record(ProgressEvent.Completed(StepId.ExecutePatches))
+        replay(ProgressEvent.Progress(StepId.WriteAPK, 1L, 2L))
+        assertEquals(State.COMPLETED, row(a).state)
+        assertEquals(State.RUNNING, row(StepId.WriteAPK).state)
+        progress.reconcileFailureState("Write failed")
+        assertEquals(StepId.WriteAPK, progress.steps.single { it.state == State.FAILED }.id)
+        for (id in listOf(a, b, StepId.ExecutePatches)) assertEquals(State.COMPLETED, row(id).state)
+    }
+
+    @Test fun laterPatchSnapshotSettlesOnlyTheFinishedPrefixAndKeepsFailures() {
+        val c = StepId.ExecutePatch(2)
+        progress.steps.add(progress.steps.indexOf(row(StepId.WriteAPK)), Step(c, "C", StepCategory.PATCHING))
+        val failed = setOf(c.index)
+        replay(ProgressEvent.Started(StepId.ExecutePatches))
+        replay(ProgressEvent.Progress(a, 1L, 2L, "Pending"))
+        record(ProgressEvent.Started(b))
+        replay(ProgressEvent.Failed(c, RemoteError("Patch", "Failed", "C stack")), failed)
+        assertEquals(State.RUNNING, row(a).state)
+        assertEquals(State.RUNNING, row(b).state)
+
+        record(ProgressEvent.Completed(a))
+        replay(ProgressEvent.Progress(b), failed)
+        assertEquals(State.COMPLETED, row(a).state)
+        assertNull(row(a).message)
+        assertNull(row(a).progress)
+        assertEquals(State.RUNNING, row(b).state)
+        assertEquals(State.RUNNING, row(StepId.ExecutePatches).state)
+
+        record(ProgressEvent.Completed(b))
+        record(ProgressEvent.Completed(StepId.ExecutePatches))
+        replay(ProgressEvent.Started(StepId.SignAPK), failed)
+        assertEquals(State.COMPLETED, row(b).state)
+        assertEquals(State.COMPLETED, row(StepId.ExecutePatches).state)
+        assertEquals(State.FAILED, row(c).state)
+        assertEquals("C stack", row(c).message)
+    }
+
+    @Test fun missingOrderOrNonMorpheOrderCannotSettleAnEarlierRunningPatch() {
+        for (morphe in listOf(true, false)) {
+            val state = tracker(morphe)
+            state.processProgressEventLocked(ProgressEvent.Started(a))
+            state.applyPatchExecutionOrder(if (morphe) emptyList() else listOf(a.index, b.index))
+            val next = ProgressEvent.Started(b)
+            state.seedProgressFromSnapshot(next, emptySet())
+            state.processProgressEventLocked(next)
+            assertEquals(State.RUNNING, state.steps.single { it.id == a }.state)
+        }
+    }
+}
+""", encoding="utf-8")
+    sources.append(replay_test)
     # Check the merger's production failure/cancellation row mapping too.
     merger = (ROOT / "app/src/main/java/app/universal/patch/manager/ui/screen/MergeSplitApkScreen.kt").read_text()
     resolver = merger.split("private fun resolveSubStepState(", 1)[1].split(
@@ -83,6 +187,8 @@ class MergerFailureTest {
         "-d", str(classes), *map(str, sources)], check=True, timeout=120)
     subprocess.run([str(JAVA), "-cp", cp([classes] + dependencies), "org.junit.runner.JUnitCore",
         "app.universal.patch.manager.ui.model.PatcherProgressTrackerTest",
+        "app.universal.patch.manager.ui.model.MorpheSnapshotReplayTest",
         "app.universal.patch.manager.ui.model.MergerFailureTest",
+        "app.universal.patch.manager.patcher.worker.PatchExecutionProgressTest",
         "app.universal.patch.manager.patcher.worker.ReseamProgressFractionTest",
         "app.universal.patch.manager.patcher.split.SplitMergeProgressTest"], check=True, timeout=90)

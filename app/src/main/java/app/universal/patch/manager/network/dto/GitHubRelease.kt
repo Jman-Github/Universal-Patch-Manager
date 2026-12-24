@@ -15,8 +15,16 @@ data class GitHubRelease(
     val publishedAt: String? = null,
     @SerialName("created_at")
     val createdAt: String? = null,
-    val assets: List<GitHubAsset> = emptyList(),
-)
+    val assets: List<GitHubAsset> = OmittedAssets,
+) {
+    // A notes-only response can omit assets. Only an explicit list can prove absence.
+    val hasAssetList: Boolean get() = assets !== OmittedAssets
+
+    private object OmittedAssets : AbstractList<GitHubAsset>() {
+        override val size: Int get() = 0
+        override fun get(index: Int): GitHubAsset = throw IndexOutOfBoundsException(index.toString())
+    }
+}
 
 @Serializable
 data class GitHubAsset(

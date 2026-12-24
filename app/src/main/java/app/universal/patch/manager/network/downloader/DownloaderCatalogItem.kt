@@ -1,6 +1,6 @@
 package app.universal.patch.manager.network.downloader
 
-/** Stable identity is independent of the release tag and APK filename version. */
+/** The ID identifies a filename across tags. Only a unique selector can follow a rename. */
 data class DownloaderCatalogItem(
     val id: String,
     val name: String,
@@ -9,5 +9,6 @@ data class DownloaderCatalogItem(
     val assetSelector: String,
     val downloadUrl: String,
     val versionKey: String,
-    val size: Long?
+    val size: Long?,
+    val hasSelectorSiblings: Boolean = false
 )

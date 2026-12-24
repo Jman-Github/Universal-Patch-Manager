@@ -8,7 +8,9 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.Locale
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -20,10 +22,8 @@ object SplitApkPreparer {
     private const val SKIPPED_STEP_PREFIX = "[skipped]"
     private const val MAX_FLATTEN_RETRIES = 2
     internal const val MAX_ARCHIVE_ENTRIES = 100_000
-    internal const val MAX_EXTRACTED_ENTRY_BYTES = 2L * 1024L * 1024L * 1024L
-    internal const val MAX_TOTAL_EXTRACTED_BYTES = 4L * 1024L * 1024L * 1024L
-    private const val MAX_COMPRESSION_RATIO = 1_000L
-    private const val RATIO_CHECK_MIN_SIZE = 64L * 1024L * 1024L
+    internal const val MAX_EXTRACTED_ENTRY_BYTES = SplitApkFiles.MAX_ENTRY_BYTES
+    internal const val MAX_TOTAL_EXTRACTED_BYTES = SplitApkFiles.MAX_METADATA_BYTES
 
     private class SplitArchiveEntryLimitException(maxArchiveEntries: Int) :
         IllegalArgumentException(
@@ -63,9 +63,63 @@ object SplitApkPreparer {
         }
     }
 
+    internal class LocalInput<T : Any>(val file: File, val standalonePackage: T?)
+
+    /** A local .apk can carry another app. Never substitute its payload if either package reader
+     * recognizes the outer app. Only the picker's private copy may be moved. */
+    internal fun <T : Any> prepareLocalInput(
+        source: File,
+        workspace: File,
+        checkCancelled: () -> Unit,
+        moveStagedCopy: Boolean = false,
+        readPackage: (File) -> T?
+    ): LocalInput<T>? {
+        if (isSplitArchive(source, checkCancelled = checkCancelled)) return LocalInput(source, null)
+        checkCancelled()
+        readPackage(source)?.let { return LocalInput(source, it) }
+        if (!source.extension.equals("apk", ignoreCase = true)) return null
+        checkCancelled()
+        ZipFile(source).use { zip ->
+            if (zip.size() > MAX_ARCHIVE_ENTRIES) return null
+            val manifest = zip.getEntry("AndroidManifest.xml") ?: return null
+            val names = resolveSplitApkEntryNames(zip, "apks", false, checkCancelled)
+            if (names.size < 2) return null
+            if (zip.getInputStream(manifest).use { SplitManifestInspector.hasReadableManifest(it, checkCancelled) }) {
+                return null
+            }
+            checkedArchiveOrder(zip, names, checkCancelled)
+        }
+
+        // Keep the archive suffix through selection, display and the worker's independent detection.
+        checkCancelled()
+        require(!moveStagedCopy || source.parentFile == workspace) { "Cannot move an external APK." }
+        workspace.mkdirs()
+        val archive = File.createTempFile("local-input-", ".apks", workspace)
+        try {
+            if (moveStagedCopy) {
+                Files.move(source.toPath(), archive.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } else {
+                source.inputStream().use { input ->
+                    archive.outputStream().use { output ->
+                        input.copyToBounded(
+                            output, MAX_TOTAL_EXTRACTED_BYTES, MAX_TOTAL_EXTRACTED_BYTES, 0L, checkCancelled
+                        )
+                    }
+                }
+                checkCancelled()
+            }
+            return LocalInput(archive, null)
+        } catch (error: Throwable) {
+            archive.delete()
+            throw error
+        }
+    }
+
     internal fun splitApkEntryNames(
         file: File,
         maxArchiveEntries: Int = MAX_ARCHIVE_ENTRIES,
+        flattenRetry: Boolean = false,
+        openArchive: (File) -> ZipFile = ::ZipFile,
         checkCancelled: () -> Unit = {}
     ): Set<String> {
         require(maxArchiveEntries >= 0) { "Invalid archive entry limit." }
@@ -75,17 +129,46 @@ object SplitApkPreparer {
             return emptySet()
         }
         return try {
-            ZipFile(file).use { zip ->
+            openArchive(file).use { zip ->
                 checkCancelled()
                 if (zip.size() > maxArchiveEntries) {
                     throw SplitArchiveEntryLimitException(maxArchiveEntries)
                 }
-                resolveSplitApkEntryNames(zip, extension)
+                resolveSplitApkEntryNames(zip, extension, flattenRetry, checkCancelled)
             }
         } catch (error: SplitArchiveEntryLimitException) {
             throw error
         } catch (error: kotlinx.coroutines.CancellationException) {
             throw error
+        } catch (error: IOException) {
+            if (!error.isZipDeviceUnavailable()) return emptySet()
+            // The same storage error can happen during discovery, before metadata extraction.
+            BoundedSplitZipStream(file, checkCancelled).use { zip ->
+                val layout = if (extension == "apk") "apks" else extension
+                val candidates = mutableListOf<ZipEntry>()
+                var count = 0
+                while (true) {
+                    checkCancelled()
+                    val entry = zip.nextEntry ?: break
+                    if (++count > maxArchiveEntries) throw SplitArchiveEntryLimitException(maxArchiveEntries)
+                    // Never unwrap an installed app's embedded companion on the fallback path.
+                    if (extension == "apk" && entry.name == "AndroidManifest.xml") return emptySet()
+                    if (!entry.isDirectory && SplitApkFiles.isSplitModuleEntry(entry.name, layout)) candidates += entry
+                }
+                selectContainerEntries(layout, candidates) { names ->
+                    try {
+                        SplitApkInspector.selectBestEntryName(
+                            inspectManifests = true, maxArchiveEntries = maxArchiveEntries,
+                            validateEntryName = {}, validateEntry = {}, checkCancelled = checkCancelled,
+                            source = file, selectedEntries = names
+                        ) != null
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            }
         } catch (_: Exception) {
             emptySet()
         }
@@ -109,8 +192,7 @@ object SplitApkPreparer {
             return PreparationResult(source, merged = false)
         }
 
-        workspace.mkdirs()
-        val workingDir = File(workspace, "split-${System.currentTimeMillis()}")
+        val workingDir = SplitApkFiles.createMergeWorkspace(workspace)
         return try {
             var preparationSource = source
             var mergedApk: File? = null
@@ -128,22 +210,26 @@ object SplitApkPreparer {
                     "Preparing split APK bundle from ${preparationSource.name} " +
                         "(size=${sourceSize} bytes, pass=${flattenPass + 1})"
                 )
-                val entries = extractSplitEntries(preparationSource, modulesDir, onProgress)
+                val entries = extractSplitEntries(preparationSource, modulesDir, onProgress, flattenRetry = flattenPass > 0)
                 coroutineContext.ensureActive()
                 logger.info("Found ${entries.size} split modules: ${entries.joinToString { it.name }}")
                 logger.info("Module sizes: ${entries.joinToString { "${it.name}=${it.file.length()} bytes" }}")
-                val mergeOrder = Merger.listMergeOrder(modulesDir.toPath())
+                val operationContext = coroutineContext
+                val mergeOrder = runInterruptible(Dispatchers.IO) {
+                    SplitManifestInspector.directoryOrder(modulesDir, operationContext::ensureActive)
+                }
                 coroutineContext.ensureActive()
-                val inspection = inspectMergeOrder(mergeOrder)
                 val skippedModules = includedModules
                     ?.map(::normalizeModuleSelectionName)
                     ?.toSet()
                     ?.let { selectedLookup ->
-                        mergeOrder.filterNot {
+                        mergeOrder.drop(1).filterNot {
                             selectedLookup.contains(normalizeModuleSelectionName(it))
                         }.toSet()
                     }
                     ?: buildSet {
+                        if (!stripNativeLibs && !skipUnneededSplits) return@buildSet
+                        val inspection = inspectMergeOrder(mergeOrder)
                         if (stripNativeLibs) {
                             addAll(inspection.unusedAbiModules)
                         }
@@ -170,12 +256,15 @@ object SplitApkPreparer {
                 coroutineContext.ensureActive()
 
                 val validation = validatePreparedApk(passOutput)
-                if (validation.isUsable) {
+                val carriesAppPayloads = SplitApkFiles.inheritsApkPayloads(passOutput, validation.embeddedSplitEntries,
+                    entries.asSequence().filterNot { it.name in skippedModules }.map { it.file })
+                if (validation.isUsable || (carriesAppPayloads && validation.hasRootManifest && validation.hasRootResources)) {
                     mergedApk = passOutput
                     mergeEntries = entries.size
                     break
                 }
-                if (flattenPass >= MAX_FLATTEN_RETRIES || validation.embeddedSplitEntries.isEmpty()) {
+                // A bad merge may fail validation, but an app-owned payload is never its replacement.
+                if (carriesAppPayloads || flattenPass >= MAX_FLATTEN_RETRIES || validation.embeddedSplitEntries.isEmpty()) {
                     throw IOException(
                         "Merged APK is missing required root files: ${validation.describe()}"
                     )
@@ -222,9 +311,8 @@ object SplitApkPreparer {
         val mergeOrder = runInterruptible(Dispatchers.IO) {
             val names = splitApkEntryNames(source, checkCancelled = operationContext::ensureActive)
             ZipFile(source).use { zip ->
-                names.forEach { name -> validateSplitEntry(requireNotNull(zip.getEntry(name))) }
+                checkedArchiveOrder(zip, names, operationContext::ensureActive)
             }
-            SplitManifestInspector.archiveOrder(source, names, operationContext::ensureActive)
         }
         val inspection = inspectMergeOrder(mergeOrder)
         val modules = mergeOrder.map { moduleName ->
@@ -273,7 +361,9 @@ object SplitApkPreparer {
     private fun Collection<String>.toLogList(): String =
         if (isEmpty()) "None" else joinToString(", ")
 
-    private fun inspectMergeOrder(mergeOrder: List<String>): MergeOrderInspection {
+    private fun inspectMergeOrder(baseFirstModules: List<String>): MergeOrderInspection {
+        // A filename qualifier never makes the manifest base optional.
+        val mergeOrder = baseFirstModules.drop(1)
         val localeTokens = deviceLocaleTokens()
         val allowedDensityQualifiers = supportedDensityQualifiers(
             mergeOrder = mergeOrder,
@@ -309,35 +399,27 @@ object SplitApkPreparer {
     // https://github.com/MorpheApp/morphe-manager/commit/0b4d6ee006e098cbaed7b01ec529e5a585e1e8ec
     // APK resources under res/ or assets/ are not split modules. APKS also supports
     // the direct splits/ and standalones/ entries used by bundletool archives.
-    private fun isSplitModuleEntry(entryName: String, extension: String): Boolean {
-        if (!entryName.endsWith(".apk", ignoreCase = true) || entryName.contains('\\')) return false
-        if (!entryName.contains('/')) return true
-        if (extension != "apks") return false
-        val parent = entryName.substringBefore('/')
-        val leaf = entryName.substringAfter('/')
-        return parent in setOf("splits", "standalones") && !leaf.contains('/')
-    }
-
     private fun resolveSplitApkEntryNames(
         zip: ZipFile,
-        extension: String
+        extension: String,
+        flattenRetry: Boolean,
+        checkCancelled: () -> Unit
     ): Set<String> {
+        // A pooled APKS can be named .apk. An installable input owns its root manifest,
+        // even if it ships a companion app as a set of APK files.
+        val layout = if (extension != "apk") extension else when {
+            zip.getEntry("AndroidManifest.xml") == null -> "apks"
+            flattenRetry -> "apk" // Only a failed intermediate merge may be unwrapped again.
+            else -> return emptySet()
+        }
         val candidates = zip.entries().asSequence()
             .filterNot { it.isDirectory }
-            .filter { isSplitModuleEntry(it.name, extension) }
+            .filter { SplitApkFiles.isSplitModuleEntry(it.name, layout) }
             .toList()
         if (candidates.isEmpty()) return emptySet()
 
-        // Host output retains separate APKs. Avoid repeatedly loading all resource tables just
-        // to identify an archive stored under the legacy saved-app .apk filename.
-        if (extension == "apk" && SplitApkFiles.isOutputArchive(zip)) {
-            return candidates.mapTo(LinkedHashSet()) { it.name }
-        }
-        if (extension in SUPPORTED_EXTENSIONS) {
-            return candidates.mapTo(LinkedHashSet()) { it.name }
-        }
-        if (extension == "zip") {
-            return resolveZipApkEntryNames(candidates)
+        if (layout != "apk") return selectContainerEntries(layout, candidates) { names ->
+            checkedArchiveOrder(zip, names, checkCancelled, candidates.asSequence()).isNotEmpty()
         }
 
         if (candidates.size < 2 || candidates.none { isLikelySplitApkEntryName(it.name) }) {
@@ -345,14 +427,32 @@ object SplitApkPreparer {
         }
         // Flatten retries re-feed merged APKs that already have a root manifest,
         // so keep verifying those containers instead of rejecting them early.
-        // Downloaders store containers as base.apk. Without a root manifest this
-        // cannot be an installable APK; identify it like a ZIP instead of extracting
-        // and loading every component on each metadata/progress query.
-        if (!hasRootManifest(zip) && resolveZipApkEntryNames(candidates).isNotEmpty()) {
-            return candidates.mapTo(LinkedHashSet()) { it.name }
-        }
         if (!isVerifiedSplitCandidateSet(zip, candidates)) return emptySet()
         return candidates.mapTo(LinkedHashSet()) { it.name }
+    }
+
+    internal fun checkedArchiveOrder(
+        zip: ZipFile,
+        names: Set<String>,
+        checkCancelled: () -> Unit,
+        entries: Sequence<ZipEntry> = names.asSequence().map { requireNotNull(zip.getEntry(it)) }
+    ): List<String> {
+        // Reaching a nested manifest can inflate a preceding DEX. Check the whole set first.
+        var total = 0L
+        for (entry in entries) {
+            checkCancelled()
+            validateSplitEntry(entry)
+            total = checkedSplitTotal(total, entry)
+        }
+        return SplitManifestInspector.archiveOrder(zip, names, checkCancelled)
+    }
+
+    private fun selectContainerEntries(
+        layout: String, candidates: List<ZipEntry>, verifyBase: (Set<String>) -> Boolean
+    ): Set<String> = when (layout) {
+        "apks" -> SplitApkFiles.apksModuleNames(candidates)
+        "zip" -> resolveZipApkEntryNames(candidates, verifyBase)
+        else -> candidates.mapTo(linkedSetOf()) { it.name }
     }
 
     private fun hasRootManifest(zip: ZipFile): Boolean =
@@ -366,7 +466,7 @@ object SplitApkPreparer {
         }
 
     private fun resolveZipApkEntryNames(
-        candidates: List<java.util.zip.ZipEntry>
+        candidates: List<ZipEntry>, verifyBase: (Set<String>) -> Boolean
     ): Set<String> {
         if (candidates.size == 1) {
             return linkedSetOf(candidates.single().name)
@@ -378,11 +478,9 @@ object SplitApkPreparer {
         // Once a generic ZIP is recognized as a split set, every APK belongs to
         // the set. Dynamic-feature APK names are not required to match the
         // config/base naming heuristics used to identify the archive.
-        if (selectProbableZipBaseEntry(candidates, splitLike) == null) return emptySet()
-        return candidates.mapTo(LinkedHashSet()) { it.name }
-
-
-
+        val names = candidates.mapTo(LinkedHashSet()) { it.name }
+        if (selectProbableZipBaseEntry(candidates, splitLike) == null && !verifyBase(names)) return emptySet()
+        return names
     }
 
     private fun selectProbableZipBaseEntry(
@@ -462,7 +560,7 @@ object SplitApkPreparer {
                 }
             }
             val mergeOrder = runCatching {
-                Merger.listMergeOrder(workingDir.toPath())
+                SplitManifestInspector.directoryOrder(workingDir)
             }.getOrDefault(emptyList())
             mergeOrder.size >= 2 && mergeOrder.any(::isLikelySplitApkEntryName)
         } finally {
@@ -491,7 +589,7 @@ object SplitApkPreparer {
                 val embeddedSplitEntries = zip.entries().asSequence()
                     .filterNot { it.isDirectory }
                     .map { it.name }
-                    .filter { isSplitModuleEntry(it, "apk") }
+                    .filter { SplitApkFiles.isSplitModuleEntry(it, "apk") }
                     .filter { isExplicitBaseApkEntryName(it) || isLikelySplitApkEntryName(it) }
                     .toCollection(LinkedHashSet())
                 PreparedApkValidation(
@@ -908,26 +1006,20 @@ object SplitApkPreparer {
             }
     }
 
-    private fun isBaseModuleName(moduleName: String): Boolean {
-        val lower = moduleName.lowercase(Locale.ROOT)
-        return lower == "base.apk" || lower.startsWith("base-")
-    }
-
     suspend fun extractForInstall(
         source: File,
         targetDir: File,
-        includedModules: Set<String>? = null
-    ): List<File> {
-        require(isSplitArchive(source)) { "Source is not a supported split archive." }
+        includedModules: Set<String>? = null,
+        invalidSourceMessage: String = "Source is not a supported split archive.",
+    ): List<File> = withContext(Dispatchers.IO) {
+        val checkCancelled = coroutineContext::ensureActive
+        require(isSplitArchive(source, checkCancelled = checkCancelled)) { invalidSourceMessage }
         targetDir.mkdirs()
         val included = includedModules?.map(::normalizeModuleSelectionName)?.toSet()
-        return extractSplitEntries(source, targetDir)
-            .filter { included == null || normalizeModuleSelectionName(it.name) in included }
-            .sortedWith(
-                compareBy<ExtractedModule> { !isBaseModuleName(it.name) }
-                    .thenBy { it.name.lowercase(Locale.ROOT) }
-            )
-            .map(ExtractedModule::file)
+        val files = extractSplitEntries(source, targetDir).map(ExtractedModule::file)
+        SplitManifestInspector.fileOrder(files, checkCancelled)
+            .filterIndexed { index, name -> index == 0 || included == null || normalizeModuleSelectionName(name) in included }
+            .map(targetDir::resolve)
     }
 
     internal suspend fun extractEntriesForProcessing(
@@ -942,7 +1034,8 @@ object SplitApkPreparer {
     private suspend fun extractSplitEntries(
         source: File,
         targetDir: File,
-        onProgress: ((String) -> Unit)? = null
+        onProgress: ((String) -> Unit)? = null,
+        flattenRetry: Boolean = false
     ): List<ExtractedModule> {
         val operationContext = coroutineContext
         return runInterruptible(Dispatchers.IO) {
@@ -952,6 +1045,7 @@ object SplitApkPreparer {
             val splitEntryNames = splitApkEntryNames(
                 file = source,
                 maxArchiveEntries = MAX_ARCHIVE_ENTRIES,
+                flattenRetry = flattenRetry,
                 checkCancelled = checkExtractionCancelled
             )
             ZipFile(source).use { zip ->
@@ -1018,20 +1112,10 @@ object SplitApkPreparer {
         }
     }
 
-    internal fun requireSupportedSplitEntry(entry: java.util.zip.ZipEntry) {
-        val name = entry.name
-        require(entry.size >= 0L && entry.compressedSize >= 0L) {
-            "Split archive contains unknown entry sizes."
-        }
-        require(entry.size <= MAX_EXTRACTED_ENTRY_BYTES) {
-            "Split APK entry exceeds the supported size limit: $name"
-        }
-        if (entry.size >= RATIO_CHECK_MIN_SIZE && entry.compressedSize > 0L) {
-            require(entry.size / entry.compressedSize <= MAX_COMPRESSION_RATIO) {
-                "Split archive contains a suspiciously compressed entry: $name"
-            }
-        }
-    }
+    internal fun checkedSplitTotal(previous: Long, entry: ZipEntry): Long =
+        SplitApkFiles.checkedSplitTotal(previous, entry, MAX_TOTAL_EXTRACTED_BYTES)
+
+    internal fun requireSupportedSplitEntry(entry: ZipEntry) = SplitApkFiles.requireSupportedSplitEntry(entry)
 
     private fun validateSplitEntry(entry: java.util.zip.ZipEntry) {
         requireSafeArchiveEntryName(entry.name)
@@ -1097,5 +1181,30 @@ object SplitApkPreparer {
 
     private object defaultLogger : Logger() {
         override fun log(level: LogLevel, message: String) = Unit
+    }
+}
+
+internal fun IOException.isZipDeviceUnavailable(): Boolean = message.orEmpty().let {
+    it.contains("no such device", ignoreCase = true) || it.contains("enodev", ignoreCase = true)
+}
+
+/** Enforce limits and cancellation even when nextEntry drains an entry with no declared size. */
+internal class BoundedSplitZipStream(file: File, private val checkCancelled: () -> Unit) :
+    ZipInputStream(file.inputStream().buffered()) {
+    private var entryBytes = 0L
+    private var totalBytes = 0L
+
+    override fun getNextEntry(): ZipEntry? = super.getNextEntry().also { entryBytes = 0L }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        checkCancelled()
+        return super.read(buffer, offset, length).also { count ->
+            if (count > 0) {
+                entryBytes += count
+                totalBytes += count
+                require(entryBytes <= SplitApkPreparer.MAX_EXTRACTED_ENTRY_BYTES &&
+                    totalBytes <= SplitApkPreparer.MAX_TOTAL_EXTRACTED_BYTES) { "Split archive exceeds inspection limits." }
+            }
+        }
     }
 }

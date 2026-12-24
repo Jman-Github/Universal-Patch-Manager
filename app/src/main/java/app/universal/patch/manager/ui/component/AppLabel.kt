@@ -68,7 +68,7 @@ fun AppLabel(
             packageInfo?.let { resolveAppDisplayLabel(context, it, requireMetadataLabel = true) }
         }
         label = localLabel ?: lookupPackage ?: defaultText
-        lookupPackage?.let { label = appNames.resolve(it, localLabel) }
+        lookupPackage?.let { label = appNames.resolveRetainedLabel(it, localLabel) }
     }
 
     Text(

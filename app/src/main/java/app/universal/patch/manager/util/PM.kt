@@ -235,12 +235,15 @@ class PM(
         }
 
     /** A newer Android requirement prevents PackageManager from returning even the APK identity. */
-    fun getPatchInputInfo(file: File): PackageInfo? {
-        getPackageInfo(file)?.let { return it }
+    fun getPatchInputInfo(file: File): PackageInfo? =
+        getPreviewInputInfo(file) { app.cacheDir.resolve("split-package-info") }
+
+    internal fun getPreviewInputInfo(file: File, splitCache: () -> File): PackageInfo? {
+        getPackageInfo(file, false, splitCache)?.let { return it }
         return runCatching {
-            val input = SharedApkFiles.resolve(file)
+            val input = SharedApkFiles.resolve(file).takeIf { it.isFile } ?: return null
             val base = if (SplitApkPreparer.isSplitArchive(input)) {
-                SplitApkFiles.baseApk(input, app.cacheDir.resolve("split-package-info"), SplitApkPreparer.splitApkEntryNames(input))
+                SplitApkFiles.baseApk(input, splitCache(), SplitApkPreparer.splitApkEntryNames(input))
             } else input
             java.util.zip.ZipFile(base).use { zip ->
                 val entry = zip.getEntry("AndroidManifest.xml") ?: return null
@@ -263,15 +266,32 @@ class PM(
                     }
                 }
             }
-        }.getOrNull()
+        }.getOrElse { error ->
+            if (error is java.util.concurrent.CancellationException) throw error
+            null
+        }
     }
 
-    fun getPackageInfo(file: File, includeSigning: Boolean = false): PackageInfo? {
+    fun getPackageInfo(file: File, includeSigning: Boolean = false): PackageInfo? =
+        getPackageInfo(file, includeSigning) { app.cacheDir.resolve("split-package-info") }
+
+    private fun getPackageInfo(file: File, includeSigning: Boolean, splitCache: () -> File): PackageInfo? =
+        try {
+            readArchiveInfo(file, includeSigning, splitCache)
+        } catch (error: java.util.concurrent.CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // A saved reference can be malformed or lose its backing file during preview.
+            null
+        }
+
+    private fun readArchiveInfo(file: File, includeSigning: Boolean, splitCache: () -> File): PackageInfo? {
         val resolvedFile = SharedApkFiles.resolve(file)
+        if (resolvedFile != file && !resolvedFile.isFile) return null
         val path = if (SplitApkPreparer.isSplitArchive(resolvedFile)) {
             SplitApkFiles.baseApk(
                 resolvedFile,
-                app.cacheDir.resolve("split-package-info"),
+                splitCache(),
                 SplitApkPreparer.splitApkEntryNames(resolvedFile)
             ).absolutePath
         } else resolvedFile.absolutePath
@@ -317,13 +337,16 @@ class PM(
      * Resolves an APK label against that APK's own resource table. PackageManager label loading can
      * resolve the resource ID against a currently mounted package and return an unrelated string.
      */
-    fun getArchiveLabel(file: File, packageInfo: PackageInfo? = getPackageInfo(file)): String? {
+    fun getArchiveLabel(file: File, packageInfo: PackageInfo? = getPackageInfo(file)): String? =
+        resolveArchiveLabel(file, packageInfo)?.display
+
+    internal fun resolveArchiveLabel(file: File, packageInfo: PackageInfo?): PackageLabel? {
         val info = packageInfo ?: return null
         val applicationInfo = info.applicationInfo ?: return null
         applicationInfo.nonLocalizedLabel?.toString()
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-            ?.let { return cleanLabel(it, info.packageName) }
+            ?.let { return resolvePackageLabel(it, info.packageName) }
         if (applicationInfo.labelRes == 0) return null
 
         val assetManager = runCatching {
@@ -343,7 +366,7 @@ class PM(
                 .getOrNull()
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
-                ?.let { cleanLabel(it, info.packageName) }
+                ?.let { resolvePackageLabel(it, info.packageName) }
         } finally {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 runCatching { assetManager.close() }
@@ -378,9 +401,11 @@ class PM(
         return flags and systemFlags != 0
     }
 
-    fun PackageInfo.label(): String {
+    fun PackageInfo.label(): String = resolvedLabel().display
+
+    internal fun PackageInfo.resolvedLabel(): PackageLabel {
         val raw = this.applicationInfo!!.loadLabel(app.packageManager).toString()
-        return cleanLabel(raw, this.packageName)
+        return resolvePackageLabel(raw, packageName)
     }
 
     fun getVersionCode(packageInfo: PackageInfo) = PackageInfoCompat.getLongVersionCode(packageInfo)
@@ -425,11 +450,6 @@ class PM(
         app.startActivity(intent)
         return false
     }
-
-    private fun cleanLabel(raw: String, packageName: String): String {
-        return cleanPackageLabel(raw, packageName)
-    }
-
 }
 
 // Code adapted from Morphe, see third-party/NOTICE for more information
@@ -460,15 +480,21 @@ private fun isIdentifierSegment(segment: String): Boolean {
  * Reduces a launcher label to the part worth showing.
  * Kept free of Android APIs so the identifier rules can be tested directly.
  */
-internal fun cleanPackageLabel(raw: String, packageName: String): String {
+internal fun cleanPackageLabel(raw: String, packageName: String): String =
+    resolvePackageLabel(raw, packageName).display
+
+// A shortened identifier is useful for display, but cannot identify an app in release notes.
+internal data class PackageLabel(val display: String, val evidence: String?)
+
+internal fun resolvePackageLabel(raw: String, packageName: String): PackageLabel {
     val trimmed = raw.trim()
-    if (trimmed.isEmpty()) return trimmed
-    if (!looksLikeIdentifierLabel(trimmed, packageName)) return trimmed
+    if (trimmed.isEmpty()) return PackageLabel(trimmed, null)
+    if (!looksLikeIdentifierLabel(trimmed, packageName)) return PackageLabel(trimmed, trimmed)
 
     val base = trimmed.substringAfterLast('.')
     val withoutSuffix = base.removeSuffix("Application")
     val candidate = withoutSuffix.ifBlank { base }
-    return candidate.ifBlank { trimmed }
+    return PackageLabel(candidate.ifBlank { trimmed }, null)
 }
 
 // Code adapted from Morphe, see third-party/NOTICE for more information

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="patch_warning_report_label">Patched with warnings (%1$d)</string>
+    <string name="patch_warning_report_title">Patch report: %1$s</string>
+    <plurals name="patch_warning_report_count">
+        <item quantity="one">%1$d warning</item>
+        <item quantity="other">%1$d warnings</item>
+    </plurals>
+    <string name="patch_warning_report_limited">Showing %1$d of %2$d warning details.</string>
+</resources>

@@ -163,7 +163,7 @@ Existing URV JSON exports can be imported directly without renaming the files: *
 
 Export/import the signing keystore separately; JSON backups do not include its key material. Files stored privately by URV and Android file-access grants do not move with a JSON backup. Reselect custom backgrounds, local bundle files, APK inputs, or option files if Android no longer grants access to them.
 
-The shared support APK supplies BellSoft Liberica 25 for arm64-v8a, armeabi-v7a, and x86_64. UPM runs it as a child of the patcher service using glibc, adapted from [Morphe Manager PR #1474](https://github.com/MorpheApp/morphe-manager/pull/1474). Update shared support and the manager together to enable Liberica. Reseam and 32-bit x86 continue to use ART.
+The Shared Support APK supplies OpenJDK 25 built for Android on arm64-v8a, armeabi-v7a, and x86_64. The manager launches it as a separate process using the matching executable, adapted from [Morphe Manager PR #1565](https://github.com/MorpheApp/morphe-manager/pull/1565). Reseam and 32-bit x86 use ART.
 
 All four patcher engines are downloaded runtime plugins. Fresh installations and upgrades from bundled runtimes must choose their engines during setup. OpenJDK images and JVM tool hosts are downloaded once as shared support. Runtime source and independent releases live in [Universal-Patch-Manager-Runtimes](https://github.com/Jman-Github/Universal-Patch-Manager-Runtimes); see [runtime documentation](docs/runtimes/README.md).
 

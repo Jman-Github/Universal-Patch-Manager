@@ -16,6 +16,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.FilterChip
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.DataObject
@@ -50,6 +51,7 @@ import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.SdCard
 import androidx.compose.material.icons.outlined.Star
@@ -101,12 +103,16 @@ import app.universal.patch.manager.patcher.split.SplitArchiveDisplayResolver
 import app.universal.patch.manager.patcher.split.SplitApkPreparer
 import app.universal.patch.manager.ui.component.AppTopBar
 import app.universal.patch.manager.ui.component.AppIcon
+import app.universal.patch.manager.ui.component.CollapsibleFloatingActions
 import app.universal.patch.manager.ui.component.ConfirmDialog
+import app.universal.patch.manager.ui.component.DashboardFabClearance
 import app.universal.patch.manager.ui.component.FullscreenDialog
 import app.universal.patch.manager.ui.component.GroupHeader
 import app.universal.patch.manager.ui.component.InterceptBackHandler
 import app.universal.patch.manager.ui.component.LazyColumnWithScrollbar
 import app.universal.patch.manager.ui.component.ShimmerBox
+import app.universal.patch.manager.ui.component.haptics.HapticExtendedFloatingActionButton
+import app.universal.patch.manager.util.longPressOnly
 import app.universal.patch.manager.util.toast
 import app.universal.patch.manager.util.APK_FILE_EXTENSIONS
 import app.universal.patch.manager.util.PM
@@ -229,6 +235,9 @@ fun PathSelectorDialog(
     }
     val refreshInProgress = directoryResult == null
     val entries = directoryResult?.getOrNull().orEmpty()
+    val customDirectoryConfirmation = onConfirm?.takeIf { confirmButtonText != null }
+    val confirmDirectory = customDirectoryConfirmation ?: onSelect.takeIf { allowDirectorySelection }
+    var folderActionCollapsed by rememberSaveable { mutableStateOf(false) }
 
     fun refreshDirectory() {
         permissionGranted = filesystem.hasStoragePermission()
@@ -408,11 +417,6 @@ fun PathSelectorDialog(
                                     )
                                 }
                             }
-                            if (confirmButtonText != null && onConfirm != null) {
-                                TextButton(onClick = { onConfirm(currentDirectory) }) {
-                                    Text(confirmButtonText)
-                                }
-                            }
                         }
                     )
                     PathSelectorFolderTrail(
@@ -422,13 +426,37 @@ fun PathSelectorDialog(
                     )
                 }
             },
+            floatingActionButton = {
+                if (confirmDirectory != null) {
+                    CollapsibleFloatingActions(
+                        collapsed = folderActionCollapsed,
+                        onToggle = { folderActionCollapsed = !folderActionCollapsed }
+                    ) {
+                        val isSaveAction = customDirectoryConfirmation != null
+                        HapticExtendedFloatingActionButton(
+                            onClick = { confirmDirectory(currentDirectory) },
+                            enabled = permissionGranted && (isSaveAction || directoryResult?.isSuccess == true),
+                            icon = {
+                                Icon(
+                                    if (isSaveAction) Icons.Outlined.Save else Icons.Outlined.Check,
+                                    contentDescription = null
+                                )
+                            },
+                            text = {
+                                Text(confirmButtonText?.takeIf { isSaveAction } ?: stringResource(R.string.select))
+                            }
+                        )
+                    }
+                }
+            },
         ) { paddingValues ->
             InterceptBackHandler(enabled = notAtRootDir) {
                 currentDirectory = currentDirectory.parent
             }
 
             LazyColumnWithScrollbar(
-                modifier = Modifier.padding(paddingValues)
+                modifier = Modifier.padding(paddingValues),
+                contentPadding = PaddingValues(bottom = if (confirmDirectory != null) DashboardFabClearance else 0.dp)
             ) {
                 if (refreshInProgress) {
                     item(key = "refresh_current") {
@@ -463,12 +491,17 @@ fun PathSelectorDialog(
                     }
                 } else {
                     item(key = "current") {
-                        PathItem(
-                            onClick = { onSelect(currentDirectory) },
-                            onLongClick = { handleFavoritePress(currentDirectory) },
-                            icon = Icons.Outlined.Folder,
-                            name = currentDirectory.toString(),
-                            enabled = allowDirectorySelection
+                        val favoriteAction = if (currentDirectory.absolutePathString() in favoriteSet) {
+                            R.string.path_selector_favorite_remove_title
+                        } else {
+                            R.string.path_selector_favorite_add_title
+                        }
+                        ListItem(
+                            modifier = Modifier.longPressOnly(stringResource(favoriteAction)) {
+                                handleFavoritePress(currentDirectory)
+                            },
+                            headlineContent = { Text(currentDirectory.toString()) },
+                            leadingContent = { Icon(Icons.Outlined.Folder, contentDescription = null) }
                         )
                     }
 
@@ -1102,13 +1135,11 @@ private fun PathItem(
     icon: ImageVector,
     leadingContent: (@Composable () -> Unit)? = null,
     name: String,
-    enabled: Boolean = true,
     supportingText: String? = null,
     supportingContent: (@Composable () -> Unit)? = null
 ) {
     ListItem(
-        enabled = enabled || onLongClick != null,
-        onClick = { if (enabled) onClick() },
+        onClick = onClick,
         onLongClick = onLongClick,
         headlineContent = { Text(name) },
         supportingContent = supportingContent ?: supportingText?.let { { Text(it) } },

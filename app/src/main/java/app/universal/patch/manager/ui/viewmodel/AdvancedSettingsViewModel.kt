@@ -21,7 +21,6 @@ import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.data.room.apps.installed.InstallType
 import app.universal.patch.manager.domain.manager.SearchForUpdatesBackgroundInterval
 import app.universal.patch.manager.patcher.logger.PatcherLogMode
-import app.universal.patch.manager.patcher.runtime.morphe.MorpheBytecodeMode
 import app.universal.patch.manager.patcher.worker.AnnouncementNotificationWorker
 import app.universal.patch.manager.patcher.worker.AutoPatchWorker
 import app.universal.patch.manager.patcher.worker.reconcileAutoPatchNotificationPermission
@@ -255,10 +254,6 @@ class AdvancedSettingsViewModel(
 
     fun setMergedApkExportFormat(value: String) = viewModelScope.launch(Dispatchers.Default) {
         prefs.mergedApkExportFormat.update(value)
-    }
-
-    fun setMorpheBytecodeMode(mode: MorpheBytecodeMode) = viewModelScope.launch(Dispatchers.Default) {
-        prefs.morpheBytecodeMode.update(mode)
     }
 
     fun setPatcherLogMode(mode: PatcherLogMode) = viewModelScope.launch(Dispatchers.Default) {

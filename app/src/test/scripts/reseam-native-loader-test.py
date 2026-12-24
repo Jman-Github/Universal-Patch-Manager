@@ -81,7 +81,8 @@ with tempfile.TemporaryDirectory(prefix="reseam-native-loader-", dir=ROOT / "bui
         assert args.plugin.is_file(), "Pass --runtime with a previously assembled Reseam runtime APK"
         fixture = ROOT / "app/src/test/fixtures/reseam-native-loader"
         sources = pure_sources + [main / "reseam/ReseamRuntimeBridge.kt", main / "runtime/reseam/ReseamRuntimeAssets.kt",
-            main / "runtime/RuntimePreparationCache.kt", main / "runtime/PatcherRuntimePluginRegistry.kt"]
+            main / "runtime/RuntimePreparationCache.kt", main / "runtime/PatcherRuntimePluginRegistry.kt",
+            main / "patch/BundleMetadata.kt", main / "patch/PatchBundleType.kt"]
         sources += sorted(fixture.glob("*.kt"))
         harness = work / "harness.jar"
         run([java, "-cp", cp(compiler), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect",

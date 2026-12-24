@@ -48,8 +48,26 @@ data class AppliedPatchBundleUi(
     val fallbackNames: List<String>,
     val bundleAvailable: Boolean,
     val hasUpdate: Boolean = false,
-    val fallbackDetails: Map<String, app.universal.patch.manager.data.room.profile.PatchProfilePayload.PatchDisplayInfo> = emptyMap()
+    val fallbackDetails: Map<String, app.universal.patch.manager.data.room.profile.PatchProfilePayload.PatchDisplayInfo> = emptyMap(),
+    // Several historical sources can share one numeric bundle ID.
+    val rowKey: String = "bundle:$uid",
+    val hasAppPatchUpdate: Boolean = false,
+    // Distinct selection keys can collapse into one display row, even on an unsupported build.
+    val appliedByKey: Map<String, PatchInfo?> = emptyMap(),
 )
+
+@Composable
+internal fun AppliedBundleUpdateLabel(bundle: AppliedPatchBundleUi, modifier: Modifier = Modifier) {
+    if (!bundle.hasUpdate) return
+    Text(
+        text = stringResource(
+            if (bundle.hasAppPatchUpdate) R.string.saved_app_patch_update else R.string.saved_app_bundle_update_badge
+        ),
+        style = MaterialTheme.typography.labelMedium,
+        color = if (bundle.hasAppPatchUpdate) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier
+    )
+}
 
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
@@ -162,7 +180,7 @@ fun AppliedPatchesDialog(
                         }
                     }
                 }
-                items(bundles, key = AppliedPatchBundleUi::uid) { bundle ->
+                items(bundles, key = AppliedPatchBundleUi::rowKey) { bundle ->
                     Column(modifier = Modifier.fillMaxWidth()) {
                         val bundleTitle = buildString {
                             append(bundle.title)
@@ -180,6 +198,7 @@ fun AppliedPatchesDialog(
                             modifier = Modifier.padding(bottom = 8.dp)
                         )
 
+                        AppliedBundleUpdateLabel(bundle, Modifier.padding(bottom = 8.dp))
                         bundle.patchInfos.forEachIndexed { index, patch ->
                             val versionKey = "versions-$index"
                             val optionsKey = "options-$index"

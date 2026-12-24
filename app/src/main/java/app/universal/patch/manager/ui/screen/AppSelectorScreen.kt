@@ -75,12 +75,15 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.universal.patch.manager.R
+import app.universal.patch.manager.ui.component.ApkArchitectureDialog
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.ui.component.AppIcon
 import app.universal.patch.manager.ui.component.AppLabel
 import app.universal.patch.manager.ui.component.AppTopBar
 import app.universal.patch.manager.ui.component.AppVersion
 import app.universal.patch.manager.ui.component.suggestedVersionLabel
+import app.universal.patch.manager.ui.component.withoutVersionPrefix
+import app.universal.patch.manager.ui.component.DASHBOARD_SCROLLBAR_THUMB_LENGTH
 import app.universal.patch.manager.ui.component.CheckedFilterChip
 import app.universal.patch.manager.ui.component.ExperimentalVersionBadge
 import app.universal.patch.manager.ui.component.ExpandableText
@@ -121,6 +124,7 @@ import app.universal.patch.manager.ui.component.CenteredDialogTitle
 fun AppSelectorScreen(
     onSelect: (String) -> Unit,
     onStorageSelect: (SelectedApp.Local) -> Unit,
+    onSearchDiscovery: (String) -> Unit,
     onBackClick: () -> Unit,
     autoOpenStorage: Boolean = false,
     returnToDashboardOnStorage: Boolean = false,
@@ -129,6 +133,11 @@ fun AppSelectorScreen(
     onReviewQueue: () -> Unit = {},
     vm: AppSelectorViewModel = koinViewModel()
 ) {
+    fun leavePicker(action: () -> Unit) {
+        vm.cancelBrowserDownload()
+        action()
+    }
+
     val pending = vm.browserDownload
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(pending, lifecycle) {
@@ -187,13 +196,14 @@ fun AppSelectorScreen(
         if (uri != null) {
             coroutineScope.launch {
                 prefs.apkInputLastDirectory.update(uri.toPickerDirectoryUri().toString())
-                vm.handleStorageResult(uri)
             }
+            vm.handleStorageResult(uri)
         } else if (returnToDashboardOnStorage) {
             onBackClick()
         }
     }
     val openStoragePicker = {
+        vm.cancelBrowserDownload()
         if (useCustomFilePicker) {
             if (fs.hasStoragePermission()) {
                 showStorageDialog = true
@@ -231,7 +241,6 @@ fun AppSelectorScreen(
         )
     }
 
-    val suggestedVersions by vm.suggestedAppVersions.collectAsStateWithLifecycle(emptyMap())
     val bundleSuggestionsByApp by vm.bundleSuggestionsByApp.collectAsStateWithLifecycle(emptyMap())
 
     var filterText by rememberSaveable { mutableStateOf("") }
@@ -244,11 +253,12 @@ fun AppSelectorScreen(
         when {
             search -> search = false
             filterText.isNotBlank() -> filterText = ""
-            batchQueueMode -> onBackClick()
+            batchQueueMode -> leavePicker(onBackClick)
         }
     }
 
-    val appList by vm.appList.collectAsStateWithLifecycle(initialValue = emptyList())
+    val loadedApps by vm.appList.collectAsStateWithLifecycle<List<AppInfo>?>(initialValue = null)
+    val appList = loadedApps.orEmpty()
     val notInstalledLabel = stringResource(R.string.not_installed)
     // Keep names for this list even after the bounded repository cache evicts them.
     // Replacing the list or leaving the screen releases this screen-owned data.
@@ -268,7 +278,7 @@ fun AppSelectorScreen(
             resolvedDisplayLabels = resolvedDisplayLabels + localLabels
             batch.filter { localLabels[it.packageName] == it.packageName }.forEach { app ->
                 launch {
-                    val name = appNames.resolve(app.packageName)
+                    val name = appNames.selectorLabel(app.packageName)
                     resolvedDisplayLabels = resolvedDisplayLabels + (app.packageName to name)
                 }
             }
@@ -319,6 +329,9 @@ fun AppSelectorScreen(
             .toList()
     }
 
+    val architectureWarning by vm.architectureCheck.warning.collectAsStateWithLifecycle()
+    architectureWarning?.let { ApkArchitectureDialog(it) }
+
     vm.universalFallbackDialogSubject?.let {
         UniversalFallbackVersionDialog(
             onContinue = vm::continueWithUniversalFallback,
@@ -330,7 +343,7 @@ fun AppSelectorScreen(
         NonSuggestedVersionDialog(
             suggestedVersion = vm.nonSuggestedVersionDialogSuggestedVersion
                 ?.takeUnless { it.isBlank() }
-                ?: suggestedVersions[local.packageName].orEmpty().ifBlank { local.version },
+                ?: local.version,
             suggestedVersionCodes = vm.nonSuggestedVersionDialogSuggestedVersionCodes,
             requiresUniversalPatchesEnabled = vm.nonSuggestedVersionDialogRequiresUniversalEnabled,
             onDismiss = vm::dismissNonSuggestedVersionDialog
@@ -358,7 +371,7 @@ fun AppSelectorScreen(
                             packageInfo = app.packageInfo,
                             packageName = app.packageName,
                             patchCount = app.patches,
-                            onClick = { onSelect(app.packageName) },
+                            onClick = { leavePicker { onSelect(app.packageName) } },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             SuggestedVersionsDropdown(
@@ -371,7 +384,7 @@ fun AppSelectorScreen(
                         }
                     }
                 }
-            } else if (appList.isEmpty()) {
+            } else if (loadedApps == null) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -396,10 +409,11 @@ fun AppSelectorScreen(
                     )
 
                     Text(
-                        text = stringResource(R.string.type_anything),
+                        text = stringResource(if (filterText.isBlank()) R.string.type_anything else R.string.app_filter_no_results),
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    SearchDiscoveryButton(filterText) { query -> leavePicker { onSearchDiscovery(query) } }
                 }
             }
         }
@@ -417,7 +431,7 @@ fun AppSelectorScreen(
                     when {
                         search -> search = false
                         filterText.isNotBlank() -> filterText = ""
-                        else -> onBackClick()
+                        else -> leavePicker(onBackClick)
                     }
                 },
                 actions = {
@@ -476,7 +490,7 @@ fun AppSelectorScreen(
                             stringResource(R.string.batch_queue_review)
                         )
                     },
-                    onClick = onReviewQueue,
+                    onClick = { leavePicker(onReviewQueue) },
                     enabled = batchQueueSize >= 2
                 )
             }
@@ -535,7 +549,7 @@ fun AppSelectorScreen(
                 }
             }
 
-            if (appList.isNotEmpty()) {
+            if (loadedApps != null) {
                 items(
                     items = filteredAppList,
                     key = { it.packageName }
@@ -544,7 +558,7 @@ fun AppSelectorScreen(
                         packageInfo = app.packageInfo,
                         packageName = app.packageName,
                         patchCount = app.patches,
-                        onClick = { onSelect(app.packageName) },
+                        onClick = { leavePicker { onSelect(app.packageName) } },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         val bundleSuggestions = bundleSuggestionsByApp[app.packageName].orEmpty()
@@ -664,6 +678,7 @@ fun AppSelectorScreen(
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            SearchDiscoveryButton(filterText) { query -> leavePicker { onSearchDiscovery(query) } }
                         }
                     }
                 }
@@ -685,8 +700,16 @@ fun AppSelectorScreen(
         }
     }
 
-    if (vm.storageSelectionInProgress) {
+    if (vm.storageSelectionInProgress && architectureWarning == null) {
         TransparentLoadingDialog()
+    }
+}
+
+@Composable
+private fun SearchDiscoveryButton(query: String, onSearchDiscovery: (String) -> Unit) {
+    if (query.isBlank()) return
+    TextButton(onClick = { onSearchDiscovery(query) }) {
+        Text(stringResource(R.string.app_picker_search_discovery))
     }
 }
 
@@ -848,7 +871,7 @@ private fun AppSelectorCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    AppVersion(packageInfo)
+                    AppVersion(packageInfo, prefixVersion = true)
                 }
                 patchCount?.takeIf { it > 0 }?.let { count ->
                     Surface(
@@ -1142,71 +1165,76 @@ private fun OtherSupportedVersionsInfoDialog(
         },
         title = { CenteredDialogTitle(stringResource(R.string.other_supported_versions_title, bundleName)) },
         text = {
-            Column(
+            LazyColumnWithScrollbar(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                thumbLength = DASHBOARD_SCROLLBAR_THUMB_LENGTH,
+                reserveScrollbarSpace = true
             ) {
                 recommendedVersion?.let { version ->
-                    VersionSearchRow(
-                        label = stringResource(
-                            R.string.bundle_version_suggested_label,
-                            suggestedVersionLabel(
-                                versionName = version,
-                                versionCodes = recommendedVersionCodes,
-                                displayVersion = stringResource(R.string.version_label, version)
-                            )
-                        ),
-                        packageName = packageName,
-                        version = version,
-                        versionCodes = recommendedVersionCodes,
-                        searchEngineHost = searchEngineHost,
-                        modifier = Modifier.align(Alignment.CenterHorizontally),
-                        highlighted = true,
-                        experimental = recommendedVersionExperimental
-                    )
+                    item {
+                        VersionSearchRow(
+                            label = stringResource(
+                                R.string.bundle_version_suggested_label,
+                                suggestedVersionLabel(
+                                    versionName = version,
+                                    versionCodes = recommendedVersionCodes,
+                                    displayVersion = stringResource(
+                                        R.string.version_label,
+                                        version.withoutVersionPrefix()
+                                    )
+                                )
+                            ),
+                            packageName = packageName,
+                            version = version,
+                            versionCodes = recommendedVersionCodes,
+                            searchEngineHost = searchEngineHost,
+                            highlighted = true,
+                            experimental = recommendedVersionExperimental
+                        )
+                    }
                 }
+
                 when {
-                    otherVersions.isNotEmpty() -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            otherVersions.chunked(2).forEach { row ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    row.forEach { info ->
-                                        VersionSearchRow(
-                                            label = suggestedVersionLabel(
-                                                versionName = info.version,
-                                                versionCodes = info.versionCodes,
-                                                displayVersion = stringResource(R.string.version_label, info.version)
-                                            ),
-                                            packageName = packageName,
-                                            version = info.version,
-                                            versionCodes = info.versionCodes,
-                                            searchEngineHost = searchEngineHost,
-                                            modifier = Modifier.weight(1f),
-                                            experimental = info.experimental
+                    otherVersions.isNotEmpty() -> items(otherVersions.chunked(2)) { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            row.forEach { info ->
+                                VersionSearchRow(
+                                    label = suggestedVersionLabel(
+                                        versionName = info.version,
+                                        versionCodes = info.versionCodes,
+                                        displayVersion = stringResource(
+                                            R.string.version_label,
+                                            info.version.withoutVersionPrefix()
                                         )
-                                    }
-                                    if (row.size == 1) {
-                                        Spacer(modifier = Modifier.weight(1f))
-                                    }
-                                }
+                                    ),
+                                    packageName = packageName,
+                                    version = info.version,
+                                    versionCodes = info.versionCodes,
+                                    searchEngineHost = searchEngineHost,
+                                    modifier = Modifier.weight(1f),
+                                    experimental = info.experimental
+                                )
+                            }
+                            if (row.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
                         }
                     }
-                    supportsAllVersions -> {
+                    supportsAllVersions -> item {
                         VersionSearchRow(
                             label = stringResource(R.string.other_supported_versions_all),
                             packageName = packageName,
                             version = null,
                             searchEngineHost = searchEngineHost,
-                            modifier = Modifier.align(Alignment.CenterHorizontally),
                             highlighted = true
                         )
                     }
-                    else -> {
+                    else -> item {
                         Text(
                             stringResource(R.string.other_supported_versions_empty),
                             style = MaterialTheme.typography.bodyMedium
@@ -1252,7 +1280,10 @@ private fun BundleSuggestionCard(
                     suggestedVersionLabel(
                         versionName = version,
                         versionCodes = suggestion.recommendedVersionCodes,
-                        displayVersion = stringResource(R.string.version_label, version)
+                        displayVersion = stringResource(
+                            R.string.version_label,
+                            version.withoutVersionPrefix()
+                        )
                     )
                 }
                 ?: stringResource(R.string.bundle_version_all_versions)

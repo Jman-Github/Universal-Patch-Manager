@@ -13,33 +13,28 @@ class BatchRegressionContractTest {
 
     @Test
     fun `active batch only reopens its matching request`() {
+        val current = BatchRunState(emptyList(), BatchPhase.RUNNING, BatchInstallPolicy.SAVE_ONLY)
         val requested = batchPlanRequestKey(listOf("one", "two"))
         val different = batchPlanRequestKey(listOf("three", "four"))
 
         assertTrue(
             canOpenBatchPlan(
-                currentPhase = BatchPhase.RUNNING,
+                current = current.copy(phase = BatchPhase.RUNNING),
                 currentRequestKey = requested,
-                currentPackageNames = requested.packageNames,
-                currentScheduled = false,
                 requestedKey = requested
             )
         )
         assertFalse(
             canOpenBatchPlan(
-                currentPhase = BatchPhase.RUNNING,
+                current = current.copy(phase = BatchPhase.RUNNING),
                 currentRequestKey = requested,
-                currentPackageNames = requested.packageNames,
-                currentScheduled = false,
                 requestedKey = different
             )
         )
         assertTrue(
             canOpenBatchPlan(
-                currentPhase = BatchPhase.FINISHED,
+                current = current.copy(phase = BatchPhase.FINISHED),
                 currentRequestKey = requested,
-                currentPackageNames = requested.packageNames,
-                currentScheduled = false,
                 requestedKey = different
             )
         )

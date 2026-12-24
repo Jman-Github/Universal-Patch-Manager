@@ -40,10 +40,11 @@ data class BundleIcon(
 enum class BundleIconIssue { NotProvided, LookupFailed, RateLimited }
 
 /** Repository metadata and missing root images are checked at most once per day. */
-class BundleIconRepository(
+class BundleIconRepository internal constructor(
     private val app: Application,
     private val http: HttpService,
-    private val api: ExternalBundlesApi
+    private val api: ExternalBundlesApi,
+    private val gitLabIcons: GitLabBundleIcons
 ) {
     private val mutex = Mutex()
     private val memory = mutableMapOf<String, BundleIcon>()
@@ -63,6 +64,19 @@ class BundleIconRepository(
             )
             if (bundleRepositoryUrl(registrySource?.sourceUrl, external?.sourceUrl, remote.endpoint, external?.downloadUrl)
                     .equals(OFFICIAL_PATCH_REPOSITORY, true)) return@withLock BundleIcon(OFFICIAL_ICON_URL)
+            // Only a directly configured source can opt into private requests. Never authorize a
+            // project inferred from the catalog, an avatar, or an artifact URL.
+            val gitLabSource = try {
+                if (registrySource == null && remote is JsonPatchBundle) {
+                    (remote.configuredReleaseSource() as? RepositoryReleaseSource.GitLab)?.also { project ->
+                        gitLabIcons.resolve(project)?.let { return@withLock it }
+                    }
+                } else null
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                return@withLock BundleIcon(issue = BundleIconIssue.LookupFailed)
+            }
             val externalIcon = external?.iconUrl?.trim()?.takeIf(String::isNotBlank)
             val externalAvatar = external?.ownerAvatarUrl?.trim()?.takeIf(String::isNotBlank)
             if (externalIcon != null || externalAvatar != null) {
@@ -113,7 +127,7 @@ class BundleIconRepository(
                 } else {
                     withTimeoutOrNull(ExternalBundlesEndpoints.HOST_QUERY_TIMEOUT_MS) {
                         fromRepository(bundleRepositoryUrl(remote.endpoint, external?.sourceUrl, external?.downloadUrl) ?: remote.endpoint,
-                            now) { avatar ->
+                            now, gitLabSource) { avatar ->
                             // Keep the fetched avatar if the root-image probe fails or times out.
                             fallback = BundleIcon(cached?.url, avatar ?: cached?.avatar)
                         } ?: BundleIcon(checkedAt = now)
@@ -139,11 +153,7 @@ class BundleIconRepository(
             // A temporary fallback must not bypass the next repository lookup.
             if (icon.hasImage && icon.issue == null) {
                 if (external != null && (external.iconUrl.isNullOrBlank() || external.ownerAvatarUrl.isNullOrBlank())) {
-                    val updated = external.copy(
-                        iconUrl = icon.url?.trim()?.takeIf(String::isNotBlank) ?: external.iconUrl?.trim()?.takeIf(String::isNotBlank),
-                        ownerAvatarUrl = icon.avatar?.trim()?.takeIf(String::isNotBlank) ?: external.ownerAvatarUrl?.trim()?.takeIf(String::isNotBlank)
-                    )
-                    ExternalBundleMetadataStore.write(source.bundleDirectory, updated)
+                    ExternalBundleMetadataStore.updateIcons(source.bundleDirectory, external, icon.url, icon.avatar)
                 }
             }
             memory[key] = icon
@@ -155,9 +165,10 @@ class BundleIconRepository(
     private suspend fun fromRepository(
         endpoint: String,
         now: Long,
+        gitLabSource: RepositoryReleaseSource.GitLab?,
         onAvatar: (String?) -> Unit
     ): BundleIcon? {
-        val parsed = RepositoryReleaseSourceParser.parse(endpoint) ?: run {
+        val parsed = gitLabSource ?: RepositoryReleaseSourceParser.parse(endpoint) ?: run {
             val url = runCatching { Url(endpoint) }.getOrNull()
             if (url?.host == "gitlab.com") RepositoryReleaseSource.GitLab(
                 url.encodedPath.trim('/').removeSuffix(".git")
@@ -192,7 +203,8 @@ class BundleIconRepository(
         val rootImage = when (parsed) {
             is RepositoryReleaseSource.GitHub ->
                 "https://raw.githubusercontent.com/$repositoryPath/$encodedBranch/patches-bundle.png"
-            is RepositoryReleaseSource.GitLab -> "$repoUrl/-/raw/$encodedBranch/patches-bundle.png"
+            is RepositoryReleaseSource.GitLab -> parsed.webUrl?.let { "$it/-/raw/$encodedBranch/patches-bundle.png" }
+                ?: "$metadataUrl/repository/files/patches-bundle.png/raw?ref=$encodedBranch&lfs=true"
             is RepositoryReleaseSource.Forgejo -> "$repoUrl/raw/branch/$encodedBranch/patches-bundle.png"
         }
         val imageResponse = http.http.head(rootImage)
@@ -206,7 +218,7 @@ class BundleIconRepository(
         // ReVanced/revanced-branding@73b3a5605e20f140994ecc08d232d6d921fa4bcf
         // assets/revanced-logo/revanced-logo.svg
         const val OFFICIAL_ICON_URL = "file:///android_asset/revanced-bundle.svg"
-        private const val CACHE_TTL_MS = 24 * 60 * 60 * 1000L
-        private const val FAILURE_TTL_MS = 60 * 60 * 1000L
+        internal const val CACHE_TTL_MS = 24 * 60 * 60 * 1000L
+        internal const val FAILURE_TTL_MS = 60 * 60 * 1000L
     }
 }

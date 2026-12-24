@@ -7,6 +7,20 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AppNameParserTest {
+    @Test fun acceptsOnlyRegistryApprovedApkMirrorIcons() {
+        fun icon(url: String) = parseRegistryAppMetadata(
+            """{"package_name":"org.example.app","icon_url":"$url"}""", "org.example.app").second
+        for (host in listOf("apkmirror.com", "www.apkmirror.com", "downloadr2.apkmirror.com", "download.apkmirror.com")) {
+            val url = "https://$host/icon.png"
+            assertEquals(url, icon(url))
+            assertNull(safeStoreAppIconUrl(url, "play"))
+        }
+        assertNull(icon("https://apkmirror.com.invalid/icon.png"))
+        assertNull(icon("https://user@apkmirror.com/icon.png"))
+        assertNull(icon("https://apkmirror.com:8443/icon.png"))
+        assertNull(icon("http://www.apkmirror.com/icon.png"))
+    }
+
     @Test fun readsRegistryMetadata() {
         assertEquals("YouTube" to "https://play-lh.googleusercontent.com/icon.png", parseRegistryAppMetadata(
             """{"package_name":"com.google.android.youtube","app_name":"YouTube","icon_url":"https://play-lh.googleusercontent.com/icon.png"}""",

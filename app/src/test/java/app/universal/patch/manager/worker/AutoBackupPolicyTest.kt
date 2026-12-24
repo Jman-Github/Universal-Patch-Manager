@@ -45,6 +45,7 @@ class AutoBackupPolicyTest {
         val names = listOf(
             "upm-settings-1700000000000-$digest.json",
             "upm-settings-1800000000000-$digest.json",
+            "upm-settings-1800000000000-$digest.json",
             "upm-everything-1900000000000-$digest.json",
             "upm-settings-1800000000000-$digest (1).json",
             "upm-keystore-$digest.keystore",

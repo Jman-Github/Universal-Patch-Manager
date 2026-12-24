@@ -142,8 +142,22 @@ private fun RemoteAppIcon(packageName: String?, description: String?, modifier: 
     }
     // Keep a visible icon when an unrelated lookup evicts its repository cache entry.
     var resolvedUrl by remember(packageName) { mutableStateOf<String?>(null) }
-    val url = cachedUrl ?: resolvedUrl
-    LaunchedEffect(packageName) { resolvedUrl = repository.resolveIconUrl(packageName) }
+    var failedUrl by remember(packageName) { mutableStateOf<String?>(null) }
+    var alternative by remember(packageName) { mutableStateOf<String?>(null) }
+    val url = (cachedUrl ?: resolvedUrl)?.takeUnless { it == failedUrl } ?: alternative
+    LaunchedEffect(packageName, failedUrl) {
+        val failed = failedUrl ?: return@LaunchedEffect
+        alternative = repository.recoverIcon(packageName, failed)
+    }
+    LaunchedEffect(repository, packageName) {
+        var first = true
+        iconFlow.collect { current ->
+            if (failedUrl == null && (first || (current == null && resolvedUrl == null))) {
+                resolvedUrl = repository.resolveRetainedIcon(packageName)
+            }
+            first = false
+        }
+    }
     val context = LocalContext.current
     val request = remember(url, context) {
         ImageRequest.Builder(context).data(url)
@@ -152,6 +166,10 @@ private fun RemoteAppIcon(packageName: String?, description: String?, modifier: 
             .build()
     }
     var loaded by remember(packageName, url) { mutableStateOf(false) }
+    LaunchedEffect(packageName, loaded, url, failedUrl, alternative) {
+        val failed = failedUrl ?: return@LaunchedEffect
+        if (loaded && url != null && url == alternative) repository.confirmIcon(packageName, failed, url)
+    }
     Box(modifier.defaultMinSize(minWidth = 24.dp, minHeight = 24.dp).semantics {
         if (description != null) contentDescription = description
     }) {
@@ -160,7 +178,11 @@ private fun RemoteAppIcon(packageName: String?, description: String?, modifier: 
         if (url != null) AsyncImage(
             model = request, contentDescription = null, modifier = Modifier.matchParentSize(),
             contentScale = ContentScale.Fit,
-            onLoading = { loaded = false }, onSuccess = { loaded = true }, onError = { loaded = false }
+            onLoading = { loaded = false }, onSuccess = { loaded = true }, onError = {
+                loaded = false
+                // Try one alternative, not an unbounded cycle between broken image URLs.
+                if (failedUrl == null) failedUrl = url
+            }
         )
     }
 }

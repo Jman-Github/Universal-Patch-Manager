@@ -1,6 +1,8 @@
 package app.universal.patch.manager.domain.batch
 
+import app.universal.patch.manager.domain.installer.InstallCancelledException
 import app.universal.patch.manager.domain.installer.InstallerManager
+import app.universal.patch.manager.domain.installer.SessionDeadException
 import app.universal.patch.manager.domain.installer.root.RootMountPhase
 import app.universal.patch.manager.domain.installer.root.RootMountResult
 import app.universal.patch.manager.domain.installer.root.RootRecoveryState
@@ -35,6 +37,20 @@ class BatchInstallerRoutingContractTest {
                 RootMountResult.RecoveredToPreviousMount("tx", "diagnostic")
             )
         )
+    }
+
+    @Test
+    fun `cancelling an install confirmation suppresses fallback but a dead session does not`() {
+        val cancellation = InstallCancelledException()
+        val cancelled = BatchInstallAttempt(cancellation)
+        assertFalse(cancelled.succeeded)
+        assertEquals(cancellation.message, cancelled.failure)
+        assertFalse(cancelled.allowFallback)
+
+        val failed = BatchInstallAttempt(SessionDeadException(cancellation.message))
+        assertFalse(failed.succeeded)
+        assertTrue(failed.allowFallback)
+        assertFalse(BatchInstallAttempt(SessionDeadException(null)).succeeded)
     }
 
     @Test

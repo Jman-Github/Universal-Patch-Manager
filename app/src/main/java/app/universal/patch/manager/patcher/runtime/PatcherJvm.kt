@@ -9,20 +9,24 @@ package app.universal.patch.manager.patcher.runtime
 // https://github.com/MorpheApp/morphe-manager/commit/76b5477eca7a97b393a95cc5880d90d1ab47354a
 
 // https://github.com/MorpheApp/morphe-manager/commit/ded5f5bcbdb7c47d3dc551a882b4546dcf803b8c
-// https://github.com/MorpheApp/morphe-manager/pull/1474
+// https://github.com/MorpheApp/morphe-manager/pull/1565
 
 import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import app.universal.patch.manager.BuildConfig
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.manager.PreferencesManager
 import app.universal.patch.manager.patcher.host.RuntimeProtocol
+import app.universal.patch.manager.patcher.runtime.jvm.EmbeddedJvmWorker
 import app.universal.patch.manager.patcher.runtime.jvm.JvmInstallation
 import app.universal.patch.manager.patcher.runtime.jvm.JvmLaunch
+import app.universal.patch.manager.util.describe
 import app.universal.patch.manager.util.managerStorageContext
+import app.universal.patch.manager.util.processExits
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
@@ -114,7 +118,7 @@ class PatcherJvm private constructor(
             // A debug override can change cache-sensitive flags; do not cache those runs.
             val aot = if (allowAot && debug.isEmpty() && !aotBusy.get()) runCatching {
                 JvmAotCache(app.managerStorageContext.cacheDir.resolve("jvm-aot"),
-                    installed.home, installed.hostJar).also { it.prepare() }
+                    installed.home, installed.hostJar, requestedHeapMb).also { it.prepare() }
             }.getOrNull() else null
             val recording = aot != null && !aot.cache.isFile &&
                 runCatching { aot.canRecord() }.getOrDefault(false) && aotBusy.compareAndSet(false, true)
@@ -123,25 +127,31 @@ class PatcherJvm private constructor(
                 aot?.cache?.isFile == true -> aot.useOptions()
                 else -> emptyList()
             }
-            val tuning = JvmTuning.options(Process.is64Bit(), aotOptions) + debug
+            val tuning = JvmTuning.options(Process.is64Bit(), requestedHeapMb, aotOptions) + debug
             val options = listOf(
                 "-Djava.class.path=" + installed.hostJar, "-Djava.io.tmpdir=" + fs.tempDir,
                 // Bundled JNI libraries load from unnamed modules.
                 // https://github.com/MorpheApp/morphe-manager/commit/e785b35cc5159a9f65e28b3d240f345d3c6555d3
                 "--enable-native-access=ALL-UNNAMED",
-                "-Djdk.lang.Process.launchMechanism=FORK", "-Xmx" + requestedHeapMb + "m",
+                "-Xmx" + requestedHeapMb + "m",
                 // https://github.com/MorpheApp/morphe-manager/commit/42ddd283dc17c44937711dc28a242f5759a6a30b
                 "-Xms${minOf(512, requestedHeapMb)}m", "-Xrs",
                 "-XX:-UsePerfData", "-XX:ErrorFile=" + errorFile
             ) + tuning
             val launch = JvmLaunch(installed.command, options,
                 "app.universal.patch.manager.patcher.host.HostMainKt", engine.entry,
-                localeDirectory = installed.home.resolve("glibc/locale").takeIf {
-                    it.resolve("C.UTF-8/LC_CTYPE").isFile
-                }?.path)
+                jvmLibraryDirectory = installed.libraryDirectory,
+                keepForegroundWhilePatching = engine != RuntimeEngine.TOOLS)
+            // HyperOS can reclaim the secondary Android service while the manager's
+            // foreground worker stays alive. Keep OpenJDK isolated in its own process,
+            // but supervise it from the manager on the affected device family.
+            val directWorker = if (launch.keepForegroundWhilePatching &&
+                useManagerJvmSupervisor(Build.MANUFACTURER, Build.BRAND)
+            ) EmbeddedJvmWorker(launch) else null
             errorFile.delete()
+            val attemptStartedAt = System.currentTimeMillis()
             val runtime = try {
-                BoundArtRuntimes.get(app).takeJvm(launch)
+                if (directWorker == null) BoundArtRuntimes.get(app).takeJvm(launch) else null
             } catch (error: Throwable) {
                 if (recording) aotBusy.set(false)
                 if (error is CancellationException) throw error
@@ -152,7 +162,11 @@ class PatcherJvm private constructor(
                 }
                 throw JvmUnavailableException("Could not prepare the embedded JVM", error)
             }
-            val cancel: () -> Unit = { runtime.close() }
+            val cancel: () -> Unit = { directWorker?.close() ?: runtime?.close() }
+            suspend fun closeWorker() {
+                cancel()
+                if (directWorker != null) withContext(NonCancellable) { directWorker.awaitExit() }
+            }
             cancelAction.set(cancel)
             var succeeded = false
             var started = false
@@ -162,7 +176,9 @@ class PatcherJvm private constructor(
                 val channel = readEvents(events)
                 try {
                     val pid = try {
-                        sink.use { runtime.run(request.path, it) }
+                        sink.use {
+                            directWorker?.start(request.path, it) ?: checkNotNull(runtime).run(request.path, it)
+                        }
                     } catch (_: android.os.RemoteException) {
                         // A fast JVM failure may close Binder before the reply, with diagnostics
                         // already in the pipe. Read it before deciding whether to fall back.
@@ -176,15 +192,21 @@ class PatcherJvm private constructor(
                             heapNotReserved = earlyExit.heapNotReserved, usedAot = aotOptions.isNotEmpty())
                     }
                     if (first?.get("type") != "started") {
-                        val threads = if (first == null && pid > 0) describeStartupThreads(pid) else ""
-                        throw StartupFailure((first?.get("error") as? String ?: "The embedded JVM did not start reporting") + threads,
+                        val diagnostic = if (first == null) {
+                            runtime?.let { describeWorkerExit(it.pid, attemptStartedAt) }
+                                ?.let { ". Patcher service exit: $it" }
+                                ?: if (pid > 0) describeStartupThreads(pid) else ""
+                        } else ""
+                        throw StartupFailure((first?.get("error") as? String ?: "The embedded JVM did not start reporting") + diagnostic,
                             usedAot = aotOptions.isNotEmpty())
                     }
                     started = true
+                    val runtimeMode = if (runtime == null) "manager-supervised JVM worker" else "bound JVM worker"
+                    val supervisor = if (runtime == null) "managerPid=${Process.myPid()}" else "servicePid=${runtime.pid}"
                     onMessage("log", mapOf("level" to "INFO", "message" to
-                        "Runtime mode: bound JVM worker (Liberica 25); requested memory budget: ${requestedHeapMb}MB"))
+                        "Runtime mode: $runtimeMode (OpenJDK 25); requested memory budget: ${requestedHeapMb}MB"))
                     onMessage("log", mapOf("level" to "INFO", "message" to
-                        "Patcher process: pid=$pid servicePid=${runtime.pid} vm=JVM engine=${engine.name} heap=requested-${requestedHeapMb}MB bits=${if (Process.is64Bit()) 64 else 32} age=0s"))
+                        "Patcher process: pid=$pid $supervisor vm=JVM engine=${engine.name} heap=requested-${requestedHeapMb}MB bits=${if (Process.is64Bit()) 64 else 32} age=0s"))
                     onMessage("log", mapOf("level" to "INFO", "message" to
                         "Patcher JVM options: ${tuning.joinToString(" ")}"))
                     onMessage("started", first)
@@ -202,6 +224,9 @@ class PatcherJvm private constructor(
                                 throw BoundRuntimeFailureException(it, originalStackTrace = it)
                             }
                             succeeded = true
+                            if (recording && launch.keepForegroundWhilePatching && runtime != null) {
+                                runCatching { runtime.finishForegroundWork() }
+                            }
                             return@withLock
                         }
                         if (type == "memory" && !memoryReported) {
@@ -211,7 +236,11 @@ class PatcherJvm private constructor(
                         onMessage(type, event)
                     }
                     checkCancelled()
-                    throw BoundRuntimeFailureException("The JVM worker ended during patching. Android may have stopped its process.")
+                    val exit = runtime?.let { describeWorkerExit(it.pid, attemptStartedAt) }
+                    checkCancelled()
+                    val details = exit?.let { "Patcher service exit: $it" }
+                        ?: "Android may have stopped its process."
+                    throw BoundRuntimeFailureException("The JVM worker ended during patching. $details")
                 } finally {
                     channel.cancel()
                 }
@@ -238,20 +267,20 @@ class PatcherJvm private constructor(
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         runLock.withLock {
                             try {
-                                withTimeout(120_000L) { runtime.awaitExit() }
-                                runtime.close()
+                                withTimeout(120_000L) { directWorker?.awaitExit() ?: runtime?.awaitExit() }
+                                closeWorker()
                                 createAotCache(aot!!, launch)
                             } catch (error: Exception) {
                                 runCatching { aot?.failed(error) }
                             } finally {
-                                runtime.close()
+                                closeWorker()
                                 aot?.discardRecording()
                                 aotBusy.set(false)
                             }
                         }
                     }
                 } else {
-                    runtime.close()
+                    closeWorker()
                     if (recording) {
                         aot?.discardRecording()
                         aotBusy.set(false)
@@ -261,15 +290,29 @@ class PatcherJvm private constructor(
         }
     }
 
+    private suspend fun describeWorkerExit(pid: Int, attemptStartedAt: Long): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        // Android can record the service exit shortly after the event pipe closes.
+        repeat(4) { attempt ->
+            val exit = try {
+                app.processExits(limit = 1, pid = pid).firstOrNull()
+            } catch (_: RuntimeException) {
+                return null
+            }
+            if (exit != null && exit.timestamp >= attemptStartedAt) return exit.describe()
+            if (attempt < 3) delay(100L)
+        }
+        return null
+    }
+
     // Adapted from Morphe commit ded5f5bcbdb7c47d3dc551a882b4546dcf803b8c.
     private suspend fun createAotCache(aot: JvmAotCache, launch: JvmLaunch) {
         if (!aot.directory.isDirectory) return // Cache cleared during recording.
         check(aot.configuration.isFile) { "The JVM recorded no AOT configuration" }
-        val tuning = JvmTuning.options(Process.is64Bit(), aot.createOptions())
-        val createLaunch = launch.copy(options = launch.options.filterNot {
-            it.startsWith("-XX:AOT") || it.startsWith("-Xlog:aot") ||
-                it.startsWith("-XX:TieredStopAtLevel")
-        } + tuning)
+        val createLaunch = launch.copy(
+            options = launch.options - aot.recordOptions().toSet() + aot.createOptions(),
+            keepForegroundWhilePatching = false
+        )
         val worker = BoundArtRuntimes.get(app).takeJvm(createLaunch)
         try {
             val (events, sink) = ParcelFileDescriptor.createPipe()

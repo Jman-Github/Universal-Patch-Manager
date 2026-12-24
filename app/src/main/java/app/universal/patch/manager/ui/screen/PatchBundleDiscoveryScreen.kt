@@ -51,6 +51,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -111,6 +112,7 @@ import app.universal.patch.manager.domain.bundles.RemotePatchBundle
 import app.universal.patch.manager.data.platform.Filesystem
 import app.universal.patch.manager.domain.repository.PatchBundleRepository
 import app.universal.patch.manager.network.dto.ExternalBundleSnapshot
+import app.universal.patch.manager.network.dto.parseReleaseTimestamp
 import app.universal.patch.manager.ui.component.AppTopBar
 import app.universal.patch.manager.ui.component.CheckedFilterChip
 import app.universal.patch.manager.ui.component.ConfirmDialog
@@ -139,7 +141,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
 import kotlinx.datetime.Instant
 import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
+import kotlinx.datetime.toInstant
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import coil3.compose.AsyncImage
@@ -232,7 +234,10 @@ fun PatchBundleDiscoveryScreen(
         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer
     )
     val requestedFilters = currentFilters.copy(query = query.trim(), packageName = packageQuery.trim())
-    LaunchedEffect(requestedFilters, appsTab) {
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.cancelRefresh() }
+    }
+    LaunchedEffect(viewModel, requestedFilters, appsTab) {
         viewModel.configure(requestedFilters, appsTab)
     }
     LaunchedEffect(selectedSource) { viewModel.clearVersions() }
@@ -279,7 +284,7 @@ fun PatchBundleDiscoveryScreen(
         }
     }
 
-    val listReady = viewModel.isAppsTab == appsTab && viewModel.filters == requestedFilters &&
+    val listReady = !viewModel.isPreview && viewModel.isAppsTab == appsTab && viewModel.filters == requestedFilters &&
         (if (appsTab) viewModel.apps != null else groupedBundles != null)
     LaunchedEffect(listState, currentFilters, appsTab, listReady) {
         if (!listReady) return@LaunchedEffect
@@ -310,16 +315,7 @@ fun PatchBundleDiscoveryScreen(
             repoDescription = latest.repoDescription ?: fallback.repoDescription,
             sourceUrl = latest.sourceUrl.ifBlank { fallback.sourceUrl },
             repoStars = if (latest.repoStars == 0) fallback.repoStars else latest.repoStars,
-            repoPushedAt = latest.repoPushedAt ?: fallback.repoPushedAt,
-            lastRefreshedAt = latest.lastRefreshedAt ?: fallback.lastRefreshedAt,
-            bundleType = latest.bundleType.ifBlank { fallback.bundleType },
-            createdAt = latest.createdAt.ifBlank { fallback.createdAt },
-            description = latest.description ?: fallback.description,
-            version = latest.version.ifBlank { fallback.version },
-            downloadUrl = latest.downloadUrl ?: fallback.downloadUrl,
-            signatureDownloadUrl = latest.signatureDownloadUrl ?: fallback.signatureDownloadUrl,
-            patchCount = latest.patchCount,
-            patches = latest.patches
+            repoPushedAt = latest.repoPushedAt ?: fallback.repoPushedAt
         )
     }
 
@@ -336,11 +332,10 @@ fun PatchBundleDiscoveryScreen(
         }
     }
     val variantOverrides = remember { mutableStateMapOf<String, Boolean>() }
-    val latestOverrides = remember { mutableStateMapOf<String, Boolean>() }
-    val latestSnapshots = remember { mutableStateMapOf<String, ExternalBundleSnapshot?>() }
-    fun latestKey(groupKey: String, prerelease: Boolean): String =
-        "$groupKey|${if (prerelease) "prerelease" else "release"}"
-    var activeBundleMenu by remember { mutableStateOf<BundleMenuState?>(null) }
+    // A late response for a previous catalog must not override a refreshed bundle or a reused ID.
+    val latestSnapshots = remember(viewModel.refreshToken) { mutableStateMapOf<String, ExternalBundleSnapshot>() }
+    var activeBundleMenu by remember(viewModel.refreshToken) { mutableStateOf<BundleMenuState?>(null) }
+    var resolvingLatest by remember(viewModel.refreshToken) { mutableStateOf(false) }
     var activeExportBundle by remember { mutableStateOf<ExternalBundleSnapshot?>(null) }
     var pendingDocumentExportBundle by remember { mutableStateOf<ExternalBundleSnapshot?>(null) }
     var exportFileDialogState by remember { mutableStateOf<BundleExportFileDialogState?>(null) }
@@ -538,19 +533,25 @@ fun PatchBundleDiscoveryScreen(
                             )
                         },
                         text = latestLabel,
-                        enabled = !menu.latestLocked
+                        enabled = !menu.latestLocked && !resolvingLatest
                     ) {
-                        val newValue = !menu.useLatest
-                        latestOverrides[menu.groupKey] = newValue
-                        activeBundleMenu = menu.copy(useLatest = newValue)
-                        if (newValue) {
-                            if (menu.bundle.sourceUrl.isNotBlank() ||
-                                (menu.bundle.ownerName.isNotBlank() && menu.bundle.repoName.isNotBlank())) {
-                                coroutineScope.launch {
-                                    latestSnapshots[latestKey(menu.groupKey, false)] =
-                                        viewModel.fetchLatestBundle(menu.bundle, prerelease = false)
-                                    latestSnapshots[latestKey(menu.groupKey, true)] =
-                                        viewModel.fetchLatestBundle(menu.bundle, prerelease = true)
+                        if (menu.useLatest) {
+                            latestSnapshots.remove(menu.groupKey)
+                            activeBundleMenu = null
+                        } else {
+                            resolvingLatest = true
+                            coroutineScope.launch {
+                                try {
+                                    val latest = viewModel.fetchLatestBundle(menu.bundle)
+                                    if (activeBundleMenu != menu) return@launch
+                                    if (latest == null) {
+                                        context.toast(context.getString(R.string.patch_bundle_discovery_error))
+                                    } else {
+                                        latestSnapshots[menu.groupKey] = latest
+                                        activeBundleMenu = null
+                                    }
+                                } finally {
+                                    resolvingLatest = false
                                 }
                             }
                         }
@@ -577,7 +578,25 @@ fun PatchBundleDiscoveryScreen(
         }
     }
 
+    val retrySeconds = viewModel.retrySeconds
+    val status = when {
+        viewModel.isPreview && !viewModel.isFirstPageRefreshInProgress -> stringResource(R.string.discovery_preview_failed)
+        viewModel.isPreview -> stringResource(R.string.discovery_preview)
+        viewModel.isFirstPageRefreshInProgress && !isLoading -> stringResource(R.string.discovery_refreshing_saved)
+        else -> null
+    }
     Scaffold(
+        bottomBar = {
+            if (status != null || retrySeconds != null) {
+                Surface(color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp)) {
+                        if (status != null) Text(status, style = MaterialTheme.typography.bodyMedium)
+                        if (retrySeconds != null) Text(stringResource(R.string.discovery_retry_delay, retrySeconds),
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        },
         topBar = {
             AppTopBar(
                 title = stringResource(R.string.patch_bundle_discovery_title),
@@ -798,6 +817,7 @@ fun PatchBundleDiscoveryScreen(
                                     )
                                     CatalogFilterMenu(
                                         label = stringResource(R.string.catalog_bundle_version),
+                                        chipLabel = selectedVersion.ifBlank { stringResource(R.string.catalog_bundle_version) },
                                         selected = selectedVersion,
                                         options = viewModel.versions.map { it to it },
                                         enabled = selectedSource.isNotBlank(),
@@ -910,7 +930,9 @@ fun PatchBundleDiscoveryScreen(
                     if (isLoading && applications == null) {
                         items(3) { BundleDiscoveryPlaceholderItem() }
                     } else if (applications.isNullOrEmpty()) {
-                        item { Text(stringResource(R.string.catalog_apps_empty)) }
+                        if (errorMessage.isNullOrBlank() && !isLoading) {
+                            item { Text(stringResource(R.string.catalog_apps_empty)) }
+                        }
                     } else {
                         items(applications, key = { "app|${it.name}" }) { application ->
                             CatalogAppItem(application) {
@@ -977,31 +999,12 @@ fun PatchBundleDiscoveryScreen(
 
                 else -> {
                     items(visibleBundles, key = { it.key }) { group ->
-                        val useLatest = latestSelected || latestOverrides[group.key] == true
-                        val latestRelease = if (useLatest) {
-                            latestSnapshots[latestKey(group.key, false)]
-                        } else {
-                            null
-                        }
-                        val latestPrerelease = if (useLatest) {
-                            latestSnapshots[latestKey(group.key, true)]
-                        } else {
-                            null
-                        }
-                        val effectiveRelease = if (useLatest) {
-                            mergeLatest(latestRelease, group.release)
-                        } else {
-                            group.release
-                        }
-                        val effectivePrerelease = if (useLatest) {
-                            mergeLatest(latestPrerelease, group.prerelease)
-                        } else {
-                            group.prerelease
-                        }
+                        val latest = latestSnapshots[group.key]?.let { mergeLatest(it, group.release ?: group.prerelease) }
+                        val useLatest = latestSelected || latest != null
                         BundleDiscoveryItem(
                             groupKey = group.key,
-                            releaseBundle = effectiveRelease,
-                            prereleaseBundle = effectivePrerelease,
+                            releaseBundle = if (latest == null) group.release else latest.takeUnless { it.isPrerelease },
+                            prereleaseBundle = if (latest == null) group.prerelease else latest.takeIf { it.isPrerelease },
                             allowRelease = showRelease || latestSelected,
                             allowPrerelease = showPrerelease || latestSelected,
                             showPrereleaseOverride = variantOverrides[group.key],
@@ -1204,7 +1207,7 @@ private fun BundleDiscoveryItem(
         showPrerelease = effectiveShowPrerelease,
         toggleVisible = toggleVisible,
         toggleEnabled = toggleEnabled,
-        latestVisible = bundle.ownerName.isNotBlank() && bundle.repoName.isNotBlank(),
+        latestVisible = bundle.sourceUrl.isNotBlank() || (bundle.ownerName.isNotBlank() && bundle.repoName.isNotBlank()),
         useLatest = useLatest,
         latestLocked = latestLocked,
         displayName = displayName
@@ -1587,7 +1590,7 @@ private fun formatRepoUpdatedLabel(context: Context, raw: String?): String? {
     val trimmed = raw?.trim().orEmpty()
     if (trimmed.isEmpty()) return null
     val relative = runCatching {
-        Instant.parse(trimmed).toLocalDateTime(TimeZone.UTC).relativeTime(context)
+        parseReleaseTimestamp(trimmed).relativeTime(context)
     }.getOrNull() ?: return null
     return context.getString(R.string.bundle_updated_at, relative)
 }
@@ -1596,7 +1599,7 @@ private fun formatBundleRefreshedLabel(context: Context, raw: String?): String? 
     val trimmed = raw?.trim().orEmpty()
     if (trimmed.isEmpty()) return null
     val relative = runCatching {
-        Instant.parse(trimmed).toLocalDateTime(TimeZone.UTC).relativeTime(context)
+        parseReleaseTimestamp(trimmed).relativeTime(context)
     }.getOrNull() ?: return null
     return context.getString(R.string.bundle_refreshed_at, relative)
 }
@@ -1607,7 +1610,7 @@ private fun parseBundleInstant(bundle: ExternalBundleSnapshot?): Instant? {
         .firstOrNull { !it.isNullOrBlank() }
         ?.trim()
         ?: return null
-    return runCatching { Instant.parse(candidate) }.getOrNull()
+    return runCatching { parseReleaseTimestamp(candidate).toInstant(TimeZone.UTC) }.getOrNull()
 }
 
 private fun pickLatestBundle(
@@ -1640,18 +1643,9 @@ private fun groupDisplayNameSortKey(group: BundleGroup): String {
 }
 
 private fun groupUpdatedSortKey(group: BundleGroup): Long {
-    val releaseEpoch = parseBundleUpdatedInstant(group.release)?.toEpochMilliseconds() ?: Long.MIN_VALUE
-    val prereleaseEpoch = parseBundleUpdatedInstant(group.prerelease)?.toEpochMilliseconds() ?: Long.MIN_VALUE
+    val releaseEpoch = parseBundleInstant(group.release)?.toEpochMilliseconds() ?: Long.MIN_VALUE
+    val prereleaseEpoch = parseBundleInstant(group.prerelease)?.toEpochMilliseconds() ?: Long.MIN_VALUE
     return maxOf(releaseEpoch, prereleaseEpoch)
-}
-
-private fun parseBundleUpdatedInstant(bundle: ExternalBundleSnapshot?): Instant? {
-    if (bundle == null) return null
-    val candidate = listOf(bundle.createdAt, bundle.repoPushedAt, bundle.lastRefreshedAt)
-        .firstOrNull { !it.isNullOrBlank() }
-        ?.trim()
-        ?: return null
-    return runCatching { Instant.parse(candidate) }.getOrNull()
 }
 
 private enum class BundleDiscoverySortMode(

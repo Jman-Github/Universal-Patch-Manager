@@ -338,7 +338,7 @@ class MountInstallerRoutingContractTest {
     fun `patcher does not treat a mounted payload as stock proof`() {
         val patcher = source("ui/viewmodel/PatcherViewModel.kt")
         val rootMount = patcher.substringAfter("private suspend fun performRootMount(")
-            .substringBefore("fun confirmRootDowngrade()")
+            .substringBefore("fun confirmRootDowngrade(")
 
         assertTrue(rootMount.contains("val appMounted ="))
         assertTrue(rootMount.contains("rootMountStockReplacementRequired("))
@@ -353,7 +353,7 @@ class MountInstallerRoutingContractTest {
         val patcher = source("ui/viewmodel/PatcherViewModel.kt")
         val worker = source("patcher/worker/PatcherWorker.kt")
         val rootMount = patcher.substringAfter("private suspend fun performRootMount(")
-            .substringBefore("fun confirmRootDowngrade()")
+            .substringBefore("fun confirmRootDowngrade(")
 
         assertFalse(patcher.contains("rootMountInputSupported"))
         assertTrue(worker.contains("INPUT_VERSION_NAME_KEY"))
@@ -436,7 +436,7 @@ class MountInstallerRoutingContractTest {
         val failureHandler = patcher.substringAfter("private suspend fun showInstallFailure(")
             .substringBefore("private fun showSignatureMismatchPrompt(")
         val rootMount = patcher.substringAfter("private suspend fun performRootMount(")
-            .substringBefore("fun confirmRootDowngrade()")
+            .substringBefore("fun confirmRootDowngrade(")
 
         assertTrue(failureHandler.contains("val fallbackPrompt = if (allowFallback && target != null && lastToken != null)"))
         assertTrue(failureHandler.contains("buildFallbackPrompt(adjusted, target, lastToken, expectedPackage ?: packageName, useMount)"))
@@ -665,6 +665,26 @@ class MountInstallerRoutingContractTest {
         assertTrue(screen.contains("delete_root_mount_saved_app_description"))
         assertTrue(screen.contains("if (viewModel.isDeletingSavedRootApp)"))
         assertTrue(screen.contains("delete_root_mount_saved_app_progress"))
+    }
+
+    @Test
+    fun `both downgrade prompts identify the package including batch fallback`() {
+        val dialog = source("ui/screen/RootDowngradeDialog.kt")
+        val description = dialog.substringAfter("description = if (fallback) {").substringBefore("icon =")
+        val fallback = description.substringBefore("} else {")
+        assertTrue(description.substringAfter("} else {").contains("target.installed.packageName"))
+        assertTrue(fallback.contains("root_mount_downgrade_confirmation"))
+        assertTrue(fallback.contains("target.installed.packageName"), "Missing fallback target")
+    }
+
+    @Test
+    fun `signature injection waits until cleanup before offering either downgrade`() {
+        val screen = source("ui/screen/SignatureMetadataInjectorSection.kt")
+        val vm = source("ui/viewmodel/SignatureMetadataInjectorViewModel.kt")
+        val install = vm.substringAfter("private fun startInstall(").substringBefore("fun confirmRootDowngrade(")
+        assertTrue(install.contains("if (currentState.working) return"))
+        assertTrue(install.substringAfter("splitInstallWorkspace?.deleteRecursively()").contains("installing = false"))
+        assertTrue(screen.contains("state.rootDowngradeTarget?.takeUnless { state.working }"), "Early approval enabled")
     }
 
     private fun source(relativePath: String): String = sequenceOf(

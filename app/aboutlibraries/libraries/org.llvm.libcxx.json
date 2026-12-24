@@ -1,0 +1,10 @@
+{
+  "uniqueId": "org.llvm:libc++",
+  "name": "libc++",
+  "description": "The C++ standard library from the Android NDK used by the patcher JVM.",
+  "website": "https://libcxx.llvm.org/",
+  "licenses": [
+    "Apache-2.0",
+    "LLVM-exception"
+  ]
+}

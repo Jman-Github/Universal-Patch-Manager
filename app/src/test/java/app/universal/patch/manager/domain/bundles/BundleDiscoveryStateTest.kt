@@ -52,6 +52,28 @@ class BundleDiscoveryStateTest {
         assertEquals(DiscoveryScrollPosition(2, 3), restored.appsScroll)
     }
 
+    @Test fun pickerSearchOpensAppsAtTopWithTheSameTextAndNoStaleRestrictions() {
+        val before = BundleDiscoveryState(filtersExpanded = false,
+            bundlesFilters = CatalogFilters(query = "keep this"), bundlesScroll = DiscoveryScrollPosition(20, 7),
+            appsFilters = CatalogFilters(packageName = "old.package", exactPackage = true, sourceUrl = "old source",
+                version = "v1", sort = "BUNDLE_NAME_ASC"), appsScroll = DiscoveryScrollPosition(30, 9))
+        val query = "  Мusic & video/#  "
+        val after = before.searchAppsFromPicker(query)
+        assertTrue(after.appsTab)
+        assertTrue(after.filtersExpanded)
+        assertEquals(CatalogFilters(query = query, release = "all", sort = "BUNDLE_NAME_ASC"), after.appsFilters)
+        assertEquals(DiscoveryScrollPosition(), after.appsScroll)
+        assertEquals(before.bundlesFilters, after.bundlesFilters)
+        assertEquals(before.bundlesScroll, after.bundlesScroll)
+    }
+
+    @Test fun openingAnAppRetainsTheCompatibilityVersionNotThePackageSearch() {
+        val apps = CatalogFilters(packageName = "exam@1.2", query = "music", version = "v4", release = "release")
+        val before = BundleDiscoveryState(appsTab = true, appsFilters = apps)
+        assertEquals(apps.copy(packageName = "com.example@1.2", query = "", exactPackage = true),
+            before.showBundlesForPackage("com.example").bundlesFilters)
+    }
+
     @Test fun openingAnAppSelectsItsBundlesAndKeepsTheBundleSort() {
         val before = BundleDiscoveryState(appsTab = true,
             bundlesFilters = CatalogFilters(sort = "BUNDLE_NAME_DESC"),

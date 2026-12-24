@@ -45,6 +45,7 @@ import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.InstallMobile
+import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.SettingsBackupRestore
 import androidx.compose.material.icons.outlined.Update
@@ -380,10 +381,18 @@ private fun InstalledAppCard(
             stringResource(R.string.saved_app_created_at, createdAt.relativeTime(context))
         }
 
+    val patchCount = if (showBundleUpdateBadges) bundleSummaries.count { it.hasAppPatchUpdate } else 0
+    val bundleCount = if (showBundleUpdateBadges) {
+        bundleSummaries.count { it.hasUpdate && !it.hasAppPatchUpdate }
+    } else 0
+    val patchChanges = if (patchCount > 0) {
+        pluralStringResource(R.plurals.saved_app_patch_changes, patchCount, patchCount)
+    } else null
+    val bundleUpdates = if (bundleCount > 0) {
+        pluralStringResource(R.plurals.saved_app_bundle_update_badge_quantity, bundleCount, bundleCount)
+    } else null
+
     if (layout != DashboardListLayout.CARDS) {
-        val bundleUpdateCount = if (showBundleUpdateBadges) {
-            bundleSummaries.count { it.hasUpdate }
-        } else 0
         val summary = InstalledAppSummary(
             packageInfo = packageInfo,
             appLabel = appLabel,
@@ -403,15 +412,9 @@ private fun InstalledAppCard(
             } else {
                 stringResource(displayInstallType.stringResource)
             },
-            statusIcon = when {
-                isMissingInstall -> Icons.Outlined.ErrorOutline to stringResource(R.string.patches_missing)
-                bundleUpdateCount > 0 -> Icons.Outlined.Update to pluralStringResource(
-                    R.plurals.saved_app_bundle_update_badge_quantity,
-                    bundleUpdateCount
-                )
-                else -> null
-            },
-            statusIsError = isMissingInstall
+            isMissingInstall = isMissingInstall,
+            patchChanges = patchChanges,
+            bundleUpdates = bundleUpdates
         )
         InstalledAppSummaryEntry(
             layout = layout,
@@ -540,16 +543,6 @@ private fun InstalledAppCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f)
                         )
-                        if (showBundleUpdateBadges && bundleSummaries.any { it.hasUpdate }) {
-                            AppMetaPill(
-                                text = pluralStringResource(
-                                    R.plurals.saved_app_bundle_update_badge_quantity,
-                                    bundleSummaries.count { it.hasUpdate }
-                                ),
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        }
                         if (isMissingInstall) {
                             StatusChip(
                                 text = stringResource(R.string.patches_missing),
@@ -558,6 +551,20 @@ private fun InstalledAppCard(
                             )
                         }
                     }
+                }
+                if (patchChanges != null) {
+                    AppMetaPill(
+                        text = patchChanges,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+                if (bundleUpdates != null) {
+                    Text(
+                        text = bundleUpdates,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 val hasPatchContext = installedApp.selectionPayload != null || bundleSummaries.isNotEmpty()
                 if (hasPatchContext && savedActionKeys.isNotEmpty()) {
@@ -692,8 +699,9 @@ private class InstalledAppSummary(
     val version: String?,
     val bundleLine: String?,
     val installTypeLabel: String,
-    val statusIcon: Pair<androidx.compose.ui.graphics.vector.ImageVector, String>?,
-    val statusIsError: Boolean
+    val isMissingInstall: Boolean,
+    val patchChanges: String?,
+    val bundleUpdates: String?
 )
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -711,14 +719,33 @@ private fun InstalledAppSummaryEntry(
     onLongClick: () -> Unit
 ) {
     val status: @Composable () -> Unit = {
-        summary.statusIcon?.let { (icon, description) ->
-            Icon(
-                icon,
-                contentDescription = description,
-                tint = if (summary.statusIsError) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp)
-            )
+        if (summary.isMissingInstall || summary.patchChanges != null || summary.bundleUpdates != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (summary.isMissingInstall) {
+                    Icon(
+                        Icons.Outlined.ErrorOutline,
+                        contentDescription = stringResource(R.string.patches_missing),
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                summary.patchChanges?.let {
+                    Icon(
+                        Icons.Outlined.Update,
+                        contentDescription = it,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                summary.bundleUpdates?.let {
+                    Icon(
+                        Icons.Outlined.Layers,
+                        contentDescription = it,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
         }
     }
     val checkbox: @Composable () -> Unit = {
