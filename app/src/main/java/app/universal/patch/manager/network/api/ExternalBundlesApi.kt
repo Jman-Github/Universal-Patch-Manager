@@ -49,6 +49,9 @@ internal interface CatalogEnvironment {
     val cacheDir: File
     fun getString(id: Int, vararg args: Any): String
     fun networkWarningMessage(error: Throwable): String?
+    fun retryNow(): Long = System.currentTimeMillis()
+    fun retryJitter(maxMillis: Long): Long = kotlin.random.Random.nextLong(50L, maxMillis + 1)
+    suspend fun waitForRetry(millis: Long) = delay(millis)
 }
 
 internal class AndroidCatalogEnvironment(private val app: Application) : CatalogEnvironment {
@@ -271,6 +274,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                 throw cancel
             } catch (failure: Exception) {
                 if (failure.message.orEmpty().contains("Catalog changed", true)) {
+                    browse.budget.reset()
                     return readBundles(limit, offset, filters, true, browse)
                 }
             }
@@ -286,13 +290,16 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                     // Reuse a light index while the user edits filters instead of repeatedly
                     // asking the worker to search/sort its entire release history.
                     val reload = forceRefresh && offset == 0
-                    val index = discoveryIndex(filters.discoveryWhere(), reload, browse)
+                    val targeted = filters.isAppHistory()
+                    val index = if (targeted) appHistoryIndex(filters, reload, browse)
+                        else discoveryIndex(filters.discoveryWhere(), reload, browse)
                     var matches = index.bundle.filter(filters::matchesBundle)
-                    if (filters.packageName.isNotBlank() && matches.isNotEmpty() && matches.all { it.catalogId != null }) {
+                    val checkPackage = !targeted && filters.packageName.isNotBlank() && matches.isNotEmpty()
+                    if (checkPackage && matches.all { it.catalogId != null }) {
                         val supported = appsIndex.matchingBundles(filters.copy(query = ""), matches,
                             index.catalogGeneration, reload)
                         matches = matches.filter { it.id in supported }
-                    } else if (filters.packageName.isNotBlank() && matches.isNotEmpty()) {
+                    } else if (checkPackage) {
                         val names = matchingPackages(filters, reload)
                         val supported = mutableSetOf<Int>()
                         val budget = CatalogRequestBudget()
@@ -346,6 +353,12 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
         val ordered = selected.sortedWith(order.thenBy { it.id })
         return if (sort.endsWith("desc", ignoreCase = true)) ordered.asReversed() else ordered
     }
+
+    private fun CatalogFilters.isAppHistory() = exactPackage && packageName.substringBefore('@').isNotBlank() &&
+        sourceUrl.isBlank() && release in setOf("all", "release", "prerelease")
+
+    // Search and ordering are applied locally to the complete package scope.
+    private fun CatalogFilters.appHistoryKey() = "app:" + client.json.encodeToString(copy(query = "", sort = ""))
 
     private fun CatalogFilters.discoveryWhere() = copy(query = "", packageName = "", version = "",
         bundleType = "", release = if (sourceUrl.isBlank() || release == "latest") "latest" else "all").bundleWhere()
@@ -422,6 +435,11 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
 
     // A picker refresh invalidates live reads but says nothing about a source's releases.
     private fun savedScope(filters: CatalogFilters): BundlesQueryData? {
+        if (filters.isAppHistory()) {
+            val cached = discoveryIndexes[filters.appHistoryKey()]?.second ?: return null
+            val generation = appCacheGeneration()
+            return cached.takeIf { generation == null || it.catalogGeneration == generation }
+        }
         val key = filters.discoveryWhere().toString()
         discoveryIndexes[key]?.let { return it.second }
         if (filters.sourceUrl.isBlank()) return savedGlobalIndex()?.takeIf { !it.catalogGeneration.isNullOrBlank() }
@@ -439,7 +457,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
             ?: return@withContext null
         val rows = index.bundle.forSavedSource(filters.sourceUrl).filter(filters::matchesBundle)
         // Without the compatibility index a package filter can only prove an empty scope.
-        if (filters.packageName.isNotBlank() && rows.isNotEmpty()) return@withContext null
+        if (filters.packageName.isNotBlank() && !filters.isAppHistory() && rows.isNotEmpty()) return@withContext null
         ExternalBundlesPage(orderedBundles(rows, filters).map { it.toSnapshot() },
             ExternalBundlesEndpoints.REGISTRY_HOST, null, index.catalogGeneration)
     }
@@ -450,6 +468,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
             val rows = discoveryMutex.withLock {
                 val scoped = savedScope(filters)
                 val index = scoped ?: when {
+                    filters.isAppHistory() -> null
                     filters.sourceUrl.isBlank() -> savedGlobalIndex()
                     // An empty cache after invalidation cannot establish the global snapshot's generation.
                     generation == null && filters.release == "latest" && discoveryIndexes.isNotEmpty() -> savedGlobalIndex()?.takeIf { global ->
@@ -460,7 +479,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                 index?.takeIf { generation == null || it.catalogGeneration == generation }?.bundle
             } ?: return@withContext null
             val matching = rows.forSavedSource(filters.sourceUrl).filter(filters::matchesBundle)
-            if (filters.packageName.isNotBlank() && matching.isNotEmpty()) return@withContext null
+            if (filters.packageName.isNotBlank() && !filters.isAppHistory() && matching.isNotEmpty()) return@withContext null
             orderedBundles(matching, filters).map { it.toSnapshot() }
         }
 
@@ -503,8 +522,24 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
         }.getOrElse { linkedMapOf() }
     }
 
+    // Keep the first-page generation across restarts without evicting complete offline scopes.
+    // Access only under discoveryMutex, including publication by a later bundle lookup.
+    private val appGenerationFile = File(app.cacheDir, "registry-app-generation-v1.json")
+    private var appGeneration: String? = null
+
+    private fun appCacheGeneration(): String? = appGeneration ?: runCatching {
+        Json.decodeFromString<String>(appGenerationFile.readText()).takeIf { it.isNotBlank() }
+    }.getOrNull()?.also { appGeneration = it } ?: discoveryIndexes.values.firstOrNull()?.second?.catalogGeneration
+
+    private fun rememberAppGeneration(generation: String?) {
+        if (generation.isNullOrBlank() || generation == appGeneration) return
+        appGeneration = generation
+        saveCompleteIndex(appGenerationFile, generation)
+    }
+
     // Called under discoveryMutex after a complete list or a fresh registry lookup.
     private fun invalidateOtherGenerations(generation: String?, publishingIndex: Boolean = false) {
+        rememberAppGeneration(generation)
         // Expire live reads without discarding the last complete offline page.
         var historyChanged = false
         for (entry in historyPages.entries) {
@@ -594,22 +629,75 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
 
     // Wait outside the transport lock. Keep the completed prefix and retry only this offset.
     private suspend fun <T> BrowseRead?.retryPage(read: suspend () -> APIResponse<T>): APIResponse<T> {
-        var retries = 0
+        var ordinaryRetries = 0
+        var probes = 0
+        var cooldowns = 0
         while (true) {
             val result = read()
             val retry = (result as? APIResponse.Failure)?.error?.cause as? RetryPage ?: return result
-            if (this == null || retries >= 2) return result
-            val requested = (retry.until - System.currentTimeMillis()).coerceAtLeast(0L)
-            val wait = requested + kotlin.random.Random.nextLong(50L, 251L)
+            if (this == null || budget.remaining <= 0) return result
+            val remaining = (retry.until - app.retryNow()).coerceAtLeast(0L)
+            val hint = retry.d1Millis
+            // A cooldown can be followed by another reader's 30s probe. Count the
+            // original short hints separately, not the time left on a shared deadline.
+            val requested = when {
+                hint == null -> {
+                    if (ordinaryRetries >= 2) return result
+                    ordinaryRetries++
+                    remaining
+                }
+                hint < 3_000L -> {
+                    if (probes >= 4) return result
+                    val backoff = hint shl probes
+                    probes++
+                    maxOf(remaining, backoff)
+                }
+                else -> {
+                    if (cooldowns >= 4 || hint > 30_000L) return result
+                    cooldowns++
+                    maxOf(remaining, hint)
+                }
+            }
+            // 11s + 2/4/8/16s leaves 1s of the shared 42s for five jitters.
+            // The first wait may be an origin cooldown inherited from a strict lookup.
+            val wait = requested + app.retryJitter(200L)
             if (wait > budget.remainingWait) return result
             budget.remainingWait -= wait
-            retries++
             onRetry?.invoke(((requested + 999) / 1000).toInt().coerceAtLeast(1))
-            delay(wait)
+            app.waitForRetry(wait)
         }
     }
 
-    private class RetryPage(val until: Long, message: String) : IOException(message)
+    private class RetryPage(val until: Long, message: String, val d1Millis: Long? = null) : IOException(message)
+
+    private suspend fun appHistoryIndex(filters: CatalogFilters, force: Boolean, browse: BrowseRead): BundlesQueryData {
+        val key = filters.appHistoryKey()
+        val generation = appCacheGeneration()
+        discoveryIndexes[key]?.takeIf {
+            !force && it.second.catalogGeneration == generation &&
+                System.currentTimeMillis() - it.first in 0 until CACHE_TTL_MS
+        }?.let { return it.second }
+        val selection = appsIndex.exactAppBundles(filters.copy(query = ""), force, browse.budget,
+            cacheGeneration = generation)
+        val scope = filters.appBundleScope()
+        val seen = mutableSetOf<Int>()
+        val rows = mutableListOf<BundleNode>()
+        // Use the same bounded ID groups as Apps qualification, never a global history scan.
+        for (ids in selection.ids.chunked(70)) {
+            val where = buildJsonObject {
+                scope.forEach { (key, value) -> put(key, value) }
+                put("catalog_id", buildJsonObject { put("_in", JsonArray(ids.map(::JsonPrimitive))) })
+            }
+            val batch = readBundleIndex(where, force, browse = browse, expectedGeneration = selection.generation)
+            val remaining = ids.toMutableSet()
+            check(batch.bundle.all { remaining.remove(it.catalogId) && seen.add(it.id) }) {
+                "Catalog returned invalid pages"
+            }
+            rows += batch.bundle.filter { it.hasCurrentPatchMetadata() }
+        }
+        // Only the complete package index is reusable. It cannot replace the global Latest snapshot.
+        return rememberDiscoveryIndex(key, BundlesQueryData(rows, catalogGeneration = selection.generation))
+    }
 
     private suspend fun discoveryIndex(
         where: JsonObject, force: Boolean, browse: BrowseRead? = null
@@ -630,6 +718,10 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
         // Save complete offline results at publication, not when an unrelated
         // refresh or the live cache size limit evicts them.
         saveOfflineIndex(where, index)
+        return rememberDiscoveryIndex(key, index)
+    }
+
+    private fun rememberDiscoveryIndex(key: String, index: BundlesQueryData): BundlesQueryData {
         invalidateOtherGenerations(index.catalogGeneration, publishingIndex = true)
         discoveryIndexes.remove(key)
         discoveryIndexes[key] = System.currentTimeMillis() to index
@@ -640,21 +732,23 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
 
     private suspend fun readBundleIndex(
         where: JsonObject, force: Boolean, newestFirst: Boolean = false, browse: BrowseRead? = null,
-        limit: Int? = null, includeFallback: Boolean = true, validate: Boolean = true
+        limit: Int? = null, includeFallback: Boolean = true, validate: Boolean = true,
+        expectedGeneration: String? = null
     ): BundlesQueryData {
         val rows = mutableListOf<BundleNode>()
         val exactSource = where.exactSourceUrl()
         val seenIds = mutableSetOf<Int>()
         var pageSize = 100
-        var generation: String? = null
+        var generation = expectedGeneration
         var stoppedEarly = false
         while (true) {
             val page = try {
                 browse.retryPage {
                     queryBundles(where, pageSize, rows.size, forceRefresh = force,
-                        includeReleaseNotes = false, cacheResponse = false, newestFirst = newestFirst, browse = browse)
+                        includeReleaseNotes = false, cacheResponse = false, newestFirst = newestFirst,
+                        browse = browse, historyGeneration = expectedGeneration)
                 }.getOrThrow().let { data ->
-                    check(rows.isEmpty() || generation == data.catalogGeneration) {
+                    check(generation == null || generation == data.catalogGeneration) {
                         "Catalog changed; refresh the catalog"
                     }
                     generation = data.catalogGeneration
@@ -718,7 +812,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
             sourceUrl = "", version = "", bundleType = "", release = "all")
         var offset = 0
         while (true) {
-            val page = getApps(lookup, offset, force).getOrThrow()
+            val page = readAppsPage(lookup, offset, force).getOrThrow().apps
             names += page.mapNotNull { it.name }
             if (page.size < 30) break
             offset += page.size
@@ -961,10 +1055,22 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
 
     suspend fun getAppsPage(filters: CatalogFilters, offset: Int = 0, forceRefresh: Boolean = false):
         APIResponse<ExternalAppsPage> {
+        if (offset != 0) return readAppsPage(filters, offset, forceRefresh)
+        // Serialize first pages with bundle refreshes in the same lock order as readBundles.
+        return withContext(Dispatchers.IO) {
+            discoveryMutex.withLock {
+                readAppsPage(filters, offset, forceRefresh, if (forceRefresh) null else appCacheGeneration())
+                    .also { rememberAppGeneration(it.getOrNull()?.catalogGeneration) }
+            }
+        }
+    }
+
+    private suspend fun readAppsPage(filters: CatalogFilters, offset: Int, forceRefresh: Boolean,
+        cacheGeneration: String? = null): APIResponse<ExternalAppsPage> {
         if (filters.release != "all" || filters.sourceUrl.isNotBlank() ||
             filters.bundleType.isNotBlank() || filters.version.isNotBlank() ||
             filters.packageName.substringAfter('@', "").isNotBlank()) {
-            return appsIndex.getAppsPage(filters, offset, forceRefresh && offset == 0)
+            return appsIndex.getAppsPage(filters, offset, forceRefresh && offset == 0, cacheGeneration)
                 .transform { ExternalAppsPage(it.apps, it.catalogGeneration) }
         }
         val where = buildJsonObject {
@@ -991,7 +1097,8 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
         return browse.retryPage {
             graphql<AppsQueryData>(APPS_QUERY, buildJsonObject {
                 put("where", where); put("offset", offset)
-            }, forceRefresh = forceRefresh, browse = browse)
+            }, forceRefresh = forceRefresh, browse = browse,
+                cacheMatches = { cacheGeneration == null || it.catalogGeneration == cacheGeneration })
         }.transform { ExternalAppsPage(it.packages, it.catalogGeneration) }
     }
 
@@ -1306,11 +1413,12 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
         // field opts out of that path; the response header carries the same snapshot identity.
         val query = when {
             !registry -> LEGACY_BUNDLES_QUERY
-            browse != null -> BROWSE_QUERY
+            browse != null && historyGeneration == null -> BROWSE_QUERY
             else -> BUNDLES_QUERY
         }
         if (source == null) return graphql<BundlesQueryData>(query,
             variables, host, forceRefresh, browse = browse, cacheIdentity = historyGeneration?.let { "history:$it" }.orEmpty(),
+            requestBudget = if (historyGeneration != null) browse?.budget else null,
             cacheResponse = cacheResponse, cacheable = { cacheSource(it.bundle) },
             // A different generation triggers a restart, not an identity error or a cache write.
             cacheMatches = { historyGeneration == null || it.catalogGeneration == historyGeneration }
@@ -1344,6 +1452,11 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
         // Document chunks select only document, not the release identity.
         val detail = (data as? JsonObject)?.get("historical_release") as? JsonObject
         if (detail != null && ("id" in detail || "bundle_ids" in detail) && !validRelease(detail)) return false
+        val bundles = (data as? JsonObject)?.get("bundle") as? JsonArray
+        if (bundles != null && bundles.any { row ->
+                val id = (row as? JsonObject)?.get("catalog_id")
+                id != null && id !is JsonNull && !validId(id)
+            }) return false
         val history = (data as? JsonObject)?.get("historical_bundles") as? JsonArray
         if (history != null && history.any { row ->
                 val id = (row as? JsonObject)?.get("catalog_id") as? JsonPrimitive
@@ -1416,7 +1529,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                 }
             }
             val origin = host.lowercase()
-            val coolingDown = now < (retryAt[origin] ?: 0L)
+            val coolingDown = app.retryNow() < (retryAt[origin] ?: 0L)
             if (coolingDown || (!forceRefresh && now < (failedRequests[key]?.first ?: 0L))) {
                 if (coolingDown && browse != null) return@withLock APIResponse.Failure(
                     APIFailure(RetryPage(retryAt.getValue(origin), app.getString(R.string.catalog_unavailable)), null))
@@ -1431,7 +1544,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                     }
                     if (attempt != 0) {
                         val base = kotlin.random.Random.nextLong(750L, 1_001L)
-                        val remaining = retryAt[origin]?.let { it - System.currentTimeMillis() } ?: 0L
+                        val remaining = retryAt[origin]?.let { it - app.retryNow() } ?: 0L
                         delay(maxOf(base, remaining.coerceAtLeast(0L)))
                     }
                     // Check after waiting for the request lock or retry delay. A local denial is not a server failure.
@@ -1461,7 +1574,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                     }
                     val (response, body) = read
                     if (!response.status.isSuccess()) {
-                        val failedAt = System.currentTimeMillis()
+                        val failedAt = app.retryNow()
                         val retry = response.headers[HttpHeaders.RetryAfter]
                         val retryMillis = parseRetryAfterMillis(retry, failedAt)
                         val cpuLimit = body.trim() == "error code: 1102"
@@ -1485,7 +1598,12 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                         }
                         val message = app.getString(R.string.catalog_request_http_error, status, "")
                         if (browse != null && retryMillis != null && status in setOf(429, 500, 502, 503, 504)) {
-                            return@withLock APIResponse.Failure(APIFailure(RetryPage(retryAt.getValue(origin), message), null))
+                            val d1Millis = retryMillis.takeIf {
+                                it > 0 && status == 503 && host.equals(ExternalBundlesEndpoints.REGISTRY_HOST, true) &&
+                                    code in setOf("D1_OVERLOADED", "D1_TIMEOUT", "D1_UNAVAILABLE")
+                            }
+                            val retryPage = RetryPage(retryAt.getValue(origin), message, d1Millis)
+                            return@withLock APIResponse.Failure(APIFailure(retryPage, null))
                         }
                         // Headerless transient failures already retry once. Keep that behavior when
                         // the same response carries a short Retry-After, unless the caller owns waits.
@@ -1522,7 +1640,7 @@ class ExternalBundlesApi internal constructor(private val client: HttpService, p
                         }
                         if (message.contains("D1 DB is overloaded", ignoreCase = true)) {
                             if (attempt == 0) continue
-                            retryAt[origin] = System.currentTimeMillis() + OVERLOAD_TTL_MS
+                            retryAt[origin] = app.retryNow() + OVERLOAD_TTL_MS
                         }
                         recordFailure(key, message)
                         return@withLock failure(message)
@@ -1755,8 +1873,10 @@ private const val MAX_RETRY_AFTER_SECONDS = 86_400L
 private const val INLINE_RETRY_WAIT_LIMIT_MS = 5_000L
 
 internal fun parseRetryAfterMillis(retry: String?, failedAt: Long): Long? {
-    retry?.toLongOrNull()?.let { seconds ->
-        return seconds.takeIf { it >= 0 }?.coerceAtMost(MAX_RETRY_AFTER_SECONDS)?.times(1000L)
+    if (retry.isNullOrEmpty()) return null
+    if (retry.all { it in '0'..'9' }) {
+        val seconds = retry.toLongOrNull() ?: MAX_RETRY_AFTER_SECONDS
+        return seconds.coerceAtMost(MAX_RETRY_AFTER_SECONDS) * 1000L
     }
     return runCatching {
         ZonedDateTime.parse(retry, DateTimeFormatter.RFC_1123_DATE_TIME)

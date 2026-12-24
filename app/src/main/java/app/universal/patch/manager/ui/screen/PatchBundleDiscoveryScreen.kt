@@ -930,7 +930,9 @@ fun PatchBundleDiscoveryScreen(
                     if (isLoading && applications == null) {
                         items(3) { BundleDiscoveryPlaceholderItem() }
                     } else if (applications.isNullOrEmpty()) {
-                        item { Text(stringResource(R.string.catalog_apps_empty)) }
+                        if (errorMessage.isNullOrBlank() && !isLoading) {
+                            item { Text(stringResource(R.string.catalog_apps_empty)) }
+                        }
                     } else {
                         items(applications, key = { "app|${it.name}" }) { application ->
                             CatalogAppItem(application) {

@@ -291,6 +291,22 @@ class RegistryRefreshTest {
         assertEquals(listOf("100", "50"), requests.map { it.getValue("limit").toString() })
     }
 
+    @Test fun filteredAppsRegrowIndexPageAfterShrink() = runBlocking {
+        fun apps(start: Int, count: Int, bundle: String) = (start until start + count).joinToString(",") {
+            """{"package_name":"org.app$it","bundles":[{"bundle_id":"$bundle","unrestricted":true}]}"""
+        }
+        replies += Reply("""{"code":"response_too_large"}""", 422)
+        replies += Reply("""{"data":{"catalog_generation":"g","historical_apps":[${apps(0, 50, "miss")}]}}""")
+        replies += Reply("""{"data":{"catalog_generation":"g","m0":[]}}""")
+        replies += Reply("""{"data":{"catalog_generation":"g","historical_apps":[${apps(50, 100, "hit")}]}}""")
+        replies += Reply("""{"data":{"catalog_generation":"g","m0":[{"catalog_id":"hit"}]}}""")
+        val page = newApi().getAppsPage(CatalogFilters(release = "latest"), 0, forceRefresh = true).getOrThrow()
+        assertEquals(30, page.apps.size)
+        assertEquals(listOf("100", "50", "100"), requests
+            .filter { it.containsKey("offset") && it.containsKey("limit") }
+            .map { it.getValue("limit").jsonPrimitive.content })
+    }
+
     @Test fun stalePreviewDoesNotSeedACleanInstall() = runBlocking {
         replies += browsePage(1..2, stale = true)
         var preview: ExternalBundlesPage? = null
@@ -326,6 +342,122 @@ class RegistryRefreshTest {
         assertEquals(1, requests.size)
         replies += page(listOf(row(1)))
         assertEquals(1, api.getBundleById(1, ExternalBundlesEndpoints.STABLE_HOST).getOrThrow()?.bundleId)
+    }
+
+    private fun d1Busy(seconds: String, code: String = "D1_OVERLOADED") =
+        Reply("""{"error":"Catalog request failed; retry shortly","code":"$code"}""", 503, seconds)
+
+    private inner class RetryClock : CatalogEnvironment by environment {
+        var now = System.currentTimeMillis()
+        val waits = mutableListOf<Long>()
+        val registry = ExternalBundlesApi(HttpService(json, client, guardedClient = client), this)
+        override fun retryNow() = now
+        override fun retryJitter(maxMillis: Long) = maxMillis
+        override suspend fun waitForRetry(millis: Long) {
+            waits += millis
+            now += millis
+        }
+    }
+
+    @Test fun d1CooldownThenProbeResumesSamePage() = runBlocking {
+        val clock = RetryClock()
+        replies += browsePage(1..100)
+        replies += d1Busy("11")
+        repeat(4) { replies += d1Busy("2") }
+        replies += browsePage(101..101)
+        val notices = mutableListOf<Int>()
+        val result = clock.registry.getBundles(onRetry = { notices += it })
+        assertEquals(listOf(11, 2, 4, 8, 16), notices)
+        assertEquals(listOf(11_200L, 2_200L, 4_200L, 8_200L, 16_200L), clock.waits)
+        assertEquals(listOf(0, 100, 100, 100, 100, 100, 100), requests.map { it.getValue("offset").jsonPrimitive.int })
+        assertEquals("gen", result.getOrThrow().catalogGeneration)
+        assertEquals(101, newApi().savedBundles(CatalogFilters())!!.size)
+    }
+
+    @Test fun inheritedCooldownStillLeavesRoomForProbe() = runBlocking {
+        val clock = RetryClock()
+        replies += d1Busy("11")
+        assertIs<APIResponse.Failure<*>>(clock.registry.getBundleById(1))
+        repeat(4) { replies += d1Busy("2") }
+        replies += browsePage(1..1)
+        val notices = mutableListOf<Int>()
+        val result = clock.registry.getBundles(onRetry = { notices += it })
+        assertEquals(listOf(11, 2, 4, 8, 16), notices)
+        assertEquals(1, result.getOrThrow().bundles.single().bundleId)
+        assertEquals(6, requests.size)
+    }
+
+    @Test fun probeAndCooldownCapsAreIndependent() = runBlocking {
+        val clock = RetryClock()
+        repeat(4) { replies += d1Busy("3", "D1_TIMEOUT") }
+        repeat(5) { replies += d1Busy("1", "D1_UNAVAILABLE") }
+        assertIs<APIResponse.Failure<*>>(clock.registry.getBundles())
+        assertEquals(listOf(3_200L, 3_200L, 3_200L, 3_200L, 1_200L, 2_200L, 4_200L, 8_200L), clock.waits)
+        assertEquals(9, requests.size)
+        assertNull(newApi().savedBundles(CatalogFilters()))
+        clock.now += 1_000L
+        replies += browsePage(1..1)
+        assertEquals(1, clock.registry.getBundles().getOrThrow().bundles.single().bundleId)
+        assertEquals(10, requests.size)
+    }
+
+    @Test fun repeatedCooldownStopsBeforeBudgetRunsOut() = runBlocking {
+        val clock = RetryClock()
+        repeat(5) { replies += d1Busy("3") }
+        assertIs<APIResponse.Failure<*>>(clock.registry.getBundles())
+        assertEquals(List(4) { 3_200L }, clock.waits)
+        assertEquals(5, requests.size)
+    }
+
+    @Test fun d1WaitBudgetIsSharedAcrossPages() = runBlocking {
+        val clock = RetryClock()
+        replies += d1Busy("11")
+        replies += d1Busy("30")
+        replies += browsePage(1..100)
+        replies += d1Busy("2")
+        val notices = mutableListOf<Int>()
+        assertIs<APIResponse.Failure<*>>(clock.registry.getBundles(onRetry = { notices += it }))
+        assertEquals(listOf(11, 30), notices)
+        assertEquals(listOf(11_200L, 30_200L), clock.waits)
+        assertEquals(4, requests.size)
+        assertNull(newApi().savedBundles(CatalogFilters()))
+    }
+
+    @Test fun onlyRegistryD1AdviceExtendsRetries() = runBlocking {
+        for (reply in listOf(d1Busy("2").copy(status = 429), d1Busy("2").copy(status = 502),
+            d1Busy("2", "OTHER"), Reply("busy", 503, "2"), d1Busy("0"))) {
+            val clock = RetryClock()
+            val before = requests.size
+            repeat(3) { replies += reply }
+            assertIs<APIResponse.Failure<*>>(clock.registry.getBundles())
+            assertEquals(2, clock.waits.size)
+            assertEquals(before + 3, requests.size)
+        }
+    }
+
+    @Test fun strictLookupDoesNotJoinProbeLoop() = runBlocking {
+        val clock = RetryClock()
+        replies += d1Busy("11")
+        assertIs<APIResponse.Failure<*>>(clock.registry.getBundleById(1))
+        assertTrue(clock.waits.isEmpty())
+        assertEquals(1, requests.size)
+        assertTrue("catalog_generation" in queries.single())
+    }
+
+    @Test fun ordinaryRetryAllowanceIsIndependentOfD1Probes() = runBlocking {
+        val clock = RetryClock()
+        replies += d1Busy("2")
+        replies += Reply("busy", 503, "1")
+        replies += Reply("busy", 503, "1")
+        replies += browsePage(1..1)
+        val result = clock.registry.getBundles()
+        assertEquals(listOf(2_200L, 1_200L, 1_200L), clock.waits)
+        assertEquals(1, result.getOrThrow().bundles.single().bundleId)
+        assertEquals(4, requests.size)
+    }
+
+    @Test fun retryAfterRejectsSignedNumbers() {
+        for (value in listOf("+2", "-0", "-2")) assertNull(parseRetryAfterMillis(value, 0L), value)
     }
 
     @Test fun retryNoticeMatchesServerDelay() = runBlocking {
@@ -2400,6 +2532,337 @@ class RegistryRefreshTest {
         assertIs<APIResponse.Failure<*>>(clientApi.getHistoricalBundles(release, "g"))
         assertEquals(1, clientApi.getHistoricalBundles(release, "g").getOrThrow().single().bundleId)
         assertEquals(2, requests.size)
+    }
+
+    private val selectedApp = CatalogFilters(packageName = "com.example@1.2", exactPackage = true, release = "all")
+
+    private fun appIndex(ids: IntRange, generation: String = "g"): Reply {
+        val links = ids.joinToString(",") { """{"bundle_id":"c$it","unrestricted":true}""" }
+        return Reply("""{"data":{"catalog_generation":"$generation","historical_apps":[
+            {"package_name":"com.example.other","bundles":[{"bundle_id":"other","unrestricted":true}]},
+            {"package_name":"com.example","bundles":[{"bundle_id":"wrong","versions":["2"]},
+            {"bundle_id":"c1","versions":["1.2"]},$links]}]}}""")
+    }
+
+    private fun appRelease(id: Int, preview: Boolean = false) = JsonObject(row(id) + mapOf(
+        "catalog_id" to JsonPrimitive("c$id"), "is_prerelease" to JsonPrimitive(preview),
+        "metadata_status" to JsonPrimitive("verified")))
+
+    private fun simpleApps(generation: String) = Reply(
+        """{"data":{"catalog_generation":"$generation","packages":[{"name":"com.example","app_name":"App"}]}}"""
+    )
+
+    private suspend fun refreshedAppHistory(filtered: Boolean, populated: Boolean, reopen: Boolean) {
+        if (populated) {
+            replies += appIndex(2..2, "a")
+            replies += page(listOf(appRelease(2)), "a")
+        } else replies += Reply("""{"data":{"catalog_generation":"a","historical_apps":[]}}""")
+        val old = api.getBundles(filters = selectedApp).getOrThrow()
+        assertEquals(if (populated) listOf(2) else emptyList(), old.bundles.map { it.bundleId })
+        assertEquals("a", old.catalogGeneration)
+
+        val filters = if (filtered) selectedApp.copy(release = "latest") else CatalogFilters(release = "all")
+        if (filtered) {
+            replies += appIndex(3..3, "b")
+            replies += Reply("""{"data":{"catalog_generation":"b","m0":[{"catalog_id":"c3"}]}}""")
+        } else replies += simpleApps("b")
+        val apps = api.getAppsPage(filters, forceRefresh = true).getOrThrow()
+        assertEquals("b", apps.catalogGeneration)
+        assertEquals(listOf("com.example"), apps.apps.map { it.name })
+
+        val reader = if (reopen) newApi() else api
+        val before = requests.size
+        if (!filtered) replies += appIndex(3..3, "b")
+        replies += page(listOf(appRelease(3)), "b")
+        repeat(2) {
+            val current = reader.getBundles(filters = selectedApp).getOrThrow()
+            assertEquals("b", current.catalogGeneration)
+            assertEquals(listOf(3), current.bundles.map { it.bundleId })
+        }
+        assertEquals(if (filtered) 1 else 2, requests.size - before)
+        assertEquals(listOf(3), newApi().savedBundles(selectedApp, "b")?.map { it.bundleId })
+    }
+
+    @Test fun simpleAppsRefreshSupersedesEmptyHistory() = runBlocking {
+        refreshedAppHistory(filtered = false, populated = false, reopen = false)
+    }
+
+    @Test fun simpleAppsRefreshSupersedesPopulatedHistoryAfterReopen() = runBlocking {
+        refreshedAppHistory(filtered = false, populated = true, reopen = true)
+    }
+
+    @Test fun filteredAppsRefreshSupersedesPopulatedHistory() = runBlocking {
+        refreshedAppHistory(filtered = true, populated = true, reopen = false)
+    }
+
+    @Test fun filteredAppsRefreshSupersedesEmptyHistoryAfterReopen() = runBlocking {
+        refreshedAppHistory(filtered = true, populated = false, reopen = true)
+    }
+
+    @Test fun appsRefreshCannotOvertakeNewerBundleRefresh() = runBlocking {
+        val ready = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        replies += simpleApps("a")
+        replies += page(listOf(catalogRow(5)), "b")
+        val policy = CatalogRequestPolicy { ready.complete(Unit); resume.await(); null }
+        val apps = async(policy, start = CoroutineStart.UNDISPATCHED) {
+            api.getAppsPage(CatalogFilters(release = "all"), forceRefresh = true)
+        }
+        kotlinx.coroutines.withTimeout(10_000) { ready.await() }
+        val refresh = async(start = CoroutineStart.UNDISPATCHED) { api.getBundles(forceRefresh = true) }
+        resume.complete(Unit)
+        assertEquals("a", apps.await().getOrThrow().catalogGeneration)
+        assertEquals("b", refresh.await().getOrThrow().catalogGeneration)
+        replies += appIndex(3..3, "b")
+        replies += page(listOf(appRelease(3)), "b")
+        repeat(2) {
+            assertEquals("b", api.getBundles(filters = selectedApp).getOrThrow().catalogGeneration)
+        }
+        assertEquals(4, requests.size)
+    }
+
+    @Test fun simpleAppsRefreshRejectsRawMissWithoutHistory() = runBlocking {
+        replies += Reply("""{"data":{"catalog_generation":"a","historical_apps":[]}}""")
+        assertTrue(api.getApps(selectedApp).getOrThrow().isEmpty())
+        replies += simpleApps("b")
+        api.getAppsPage(CatalogFilters(release = "all"), forceRefresh = true).getOrThrow()
+        // The server can move again between the Apps refresh and opening the package.
+        replies += appIndex(3..3, "c")
+        replies += page(listOf(appRelease(3)), "c")
+        repeat(2) {
+            val current = api.getBundles(filters = selectedApp).getOrThrow()
+            assertEquals("c", current.catalogGeneration)
+            assertEquals(listOf(3), current.bundles.map { it.bundleId })
+        }
+        assertEquals(4, requests.size)
+    }
+
+    @Test fun appsRefreshRetiresSavedAppHistoryForOfflineReads() = runBlocking {
+        replies += appIndex(2..2, "a")
+        replies += page(listOf(appRelease(2)), "a")
+        assertEquals(listOf(2), api.getBundles(filters = selectedApp).getOrThrow().bundles.map { it.bundleId })
+
+        replies += simpleApps("b")
+        api.getAppsPage(CatalogFilters(release = "all"), forceRefresh = true).getOrThrow()
+
+        assertNull(api.savedBundles(selectedApp))
+        assertNull(api.savedScopedPage(selectedApp))
+        val reopened = newApi()
+        assertNull(reopened.savedBundles(selectedApp))
+        assertNull(reopened.savedScopedPage(selectedApp))
+    }
+
+    @Test fun appsRefreshRetiresEmptySavedAppHistoryForOfflineReads() = runBlocking {
+        replies += Reply("""{"data":{"catalog_generation":"a","historical_apps":[]}}""")
+        assertTrue(api.getBundles(filters = selectedApp).getOrThrow().bundles.isEmpty())
+
+        replies += simpleApps("b")
+        api.getAppsPage(CatalogFilters(release = "all"), forceRefresh = true).getOrThrow()
+
+        assertNull(api.savedBundles(selectedApp))
+        assertNull(api.savedScopedPage(selectedApp))
+        assertNull(newApi().savedBundles(selectedApp))
+    }
+
+    @Test fun exactAppLookupRestoresFullIndexPagesAfterAShrink() = runBlocking {
+        fun rows(prefix: String, count: Int) = (1..count).joinToString(",") {
+            """{"package_name":"$prefix.$it"}"""
+        }
+        replies += Reply("""{"data":{"catalog_generation":"g","historical_apps":[${rows("other", 100)}]}}""")
+        replies += Reply("""{"code":"response_too_large"}""", 422)
+        replies += Reply("""{"data":{"catalog_generation":"g","historical_apps":[${rows("middle", 50)}]}}""")
+        replies += Reply("""{"data":{"catalog_generation":"g","historical_apps":[
+            {"package_name":"com.example","bundles":[{"bundle_id":"c1","unrestricted":true}]}]}}""")
+        replies += page(listOf(appRelease(1)))
+        val result = api.getBundles(filters = selectedApp).getOrThrow()
+        assertEquals(listOf(1), result.bundles.map { it.bundleId })
+        assertEquals(listOf("100", "100", "50", "100"),
+            requests.take(4).map { it.getValue("limit").jsonPrimitive.content })
+    }
+
+    @Test fun appHistoryRestartGetsAFreshRequestBudget() = runBlocking {
+        fun appsPage(generation: String, first: Int) = Reply(
+            """{"data":{"catalog_generation":"$generation","historical_apps":[${(first until first + 100).joinToString(",") { """{"package_name":"other.$it"}""" }}]}}"""
+        )
+        repeat(40) { replies += appsPage("g", it * 100) }
+        replies += Reply("""{"errors":[{"message":"Catalog changed; restart history pagination"}]}""")
+        repeat(40) { replies += appsPage("new", it * 100) }
+        replies += Reply("""{"data":{"catalog_generation":"new","historical_apps":[
+            {"package_name":"com.example","bundles":[{"bundle_id":"c1","unrestricted":true}]}]}}""")
+        replies += page(listOf(appRelease(1)), "new")
+        val result = api.getBundles(filters = selectedApp).getOrThrow()
+        assertEquals(listOf(1), result.bundles.map { it.bundleId })
+        assertEquals("new", result.catalogGeneration)
+        assertEquals(83, requests.size)
+    }
+
+    @Test fun appHistoryCannotPublishAnOlderCachedMissAfterRefresh() = runBlocking {
+        replies += Reply("""{"data":{"catalog_generation":"old","historical_apps":[]}}""")
+        assertTrue(api.getApps(selectedApp).getOrThrow().isEmpty())
+        replies += page(listOf(catalogRow(5)))
+        api.getBundles(forceRefresh = true).getOrThrow()
+        replies += appIndex(2..2)
+        replies += page(listOf(appRelease(1)))
+        assertEquals(listOf(1), api.getBundles(filters = selectedApp).getOrThrow().bundles.map { it.bundleId })
+        assertEquals(4, requests.size)
+    }
+
+    @Test fun appHistoryRejectsNumericCatalogIdInsteadOfCoercingIt() = runBlocking {
+        replies += Reply("""{"data":{"catalog_generation":"g","historical_apps":[
+            {"package_name":"com.example","bundles":[{"bundle_id":"123","unrestricted":true}]}]}}""")
+        replies += page(listOf(JsonObject(row(1) + ("catalog_id" to JsonPrimitive(123)))))
+        assertIs<APIResponse.Failure<*>>(api.getBundles(filters = selectedApp))
+        assertEquals(2, requests.size)
+        assertNull(newApi().savedBundles(selectedApp))
+    }
+
+    @Test fun appHistorySharesOneBudgetAcrossIndexAndBundleBatches() = runBlocking {
+        replies += appIndex(2..4480)
+        repeat(64) { replies += page(emptyList()) }
+        assertIs<APIResponse.Failure<*>>(api.getBundles(filters = selectedApp))
+        assertEquals(64, requests.size)
+        assertNull(newApi().savedBundles(selectedApp))
+    }
+
+    @Test fun appHistoryStopsAtAnIncompatibleExactRecordOnTheSecondPage() = runBlocking {
+        val rows = (1..100).joinToString(",") { """{"package_name":"app.$it"}""" }
+        val more = (101..199).joinToString(",") { """{"package_name":"org.$it"}""" }
+        replies += Reply("""{"data":{"catalog_generation":"g","historical_apps":[$rows]}}""")
+        replies += Reply("""{"data":{"catalog_generation":"g","historical_apps":[
+            {"package_name":"com.example","bundles":[{"bundle_id":"123","versions":["2"]}]},$more
+        ]}}""")
+        assertTrue(api.getBundles(filters = selectedApp).getOrThrow().bundles.isEmpty())
+        assertEquals(2, requests.size)
+        assertEquals(JsonPrimitive(100), requests.last()["offset"])
+        assertEquals(JsonPrimitive("g"), requests.last()["generation"])
+    }
+
+    @Test fun exactAppHistoryBatchesIdsBeforeSortingAndPaging() = runBlocking {
+        replies += page(emptyList())
+        api.getBundles().getOrThrow()
+        replies += appIndex(2..71)
+        val sorted = (1..71).sortedBy { "c$it" }
+        sorted.chunked(70).forEach { replies += page(it.map { id -> appRelease(id) }) }
+        val first = api.getBundles(filters = selectedApp, limit = 2).getOrThrow()
+        assertEquals(listOf(71, 70), first.bundles.map { it.bundleId })
+        assertEquals(listOf(69, 68), api.getBundles(filters = selectedApp, limit = 2, offset = 2)
+            .getOrThrow().bundles.map { it.bundleId })
+        assertEquals(4, requests.size)
+        assertEquals(sorted.map { "c$it" }, requests.drop(2).flatMap {
+            val where = it.getValue("where").jsonObject
+            assertFalse("is_latest" in where || "patches" in where)
+            where.getValue("catalog_id").jsonObject.getValue("_in").jsonArray.map { id -> id.jsonPrimitive.content }
+        })
+        val reopened = newApi()
+        assertEquals(emptyList(), reopened.savedBundles(CatalogFilters()))
+        assertEquals(first.bundles, reopened.savedScopedPage(selectedApp)?.bundles?.take(2))
+        assertNull(reopened.savedBundles(selectedApp, "other"))
+    }
+
+    @Test fun exactAppHistoryRespectsBothReleaseChannels() = runBlocking {
+        for (preview in listOf(false, true)) {
+            val filters = selectedApp.copy(release = if (preview) "prerelease" else "release")
+            replies += appIndex(2..2)
+            replies += page(listOf(appRelease(1), appRelease(2, true)))
+            val result = api.getBundles(filters = filters, forceRefresh = true).getOrThrow()
+            assertEquals(listOf(if (preview) 2 else 1), result.bundles.map { it.bundleId })
+            val where = requests.last().getValue("where").jsonObject
+            assertEquals(JsonPrimitive(preview), where.getValue("is_prerelease").jsonObject["_eq"])
+        }
+    }
+
+    @Test fun exactAppHistoryRestartsOnGenerationChangeAndRejectsStaleOrForeignRows() = runBlocking {
+        replies += appIndex(2..2)
+        replies += page(listOf(appRelease(1)), "new")
+        replies += appIndex(2..2, "new")
+        replies += page(listOf(appRelease(2)), "new")
+        val current = api.getBundles(filters = selectedApp).getOrThrow()
+        assertEquals(listOf(2), current.bundles.map { it.bundleId })
+        assertEquals("new", current.catalogGeneration)
+        for (bad in listOf(page(listOf(appRelease(1))).copy(stale = true), page(listOf(appRelease(3))))) {
+            replies += appIndex(2..2)
+            replies += bad
+            assertIs<APIResponse.Failure<*>>(api.getBundles(filters = selectedApp, forceRefresh = true))
+            assertEquals(current.bundles, newApi().savedBundles(selectedApp))
+        }
+        assertEquals(8, requests.size)
+        assertTrue(queries.all { "catalog_generation" in it })
+    }
+
+    @Test fun exactAppLatestAndSourceHistoryKeepTheirExistingScope() = runBlocking {
+        replies += page(listOf(appRelease(1)))
+        replies += appIndex(2..2)
+        val latest = api.getBundles(filters = selectedApp.copy(release = "latest")).getOrThrow()
+        assertEquals(listOf(1), latest.bundles.map { it.bundleId })
+        assertTrue("is_latest" in requests.first().getValue("where").jsonObject)
+        replies += sourcePage(listOf(appRelease(2)))
+        val scoped = api.getBundles(filters = selectedApp.copy(sourceUrl = source)).getOrThrow()
+        assertEquals(listOf(2), scoped.bundles.map { it.bundleId })
+        assertTrue("source" in requests.last())
+    }
+
+    @Test fun releaseAppsUseIndexedMatchesAndStopAfterConfirmedHits() = runBlocking {
+        val links = (1..400).joinToString(",") { """{"bundle_id":"b$it"}""" }
+        val rows = (1..30).joinToString(",") { """{"package_name":"org.app$it","bundles":[$links]}""" }
+        replies += Reply("""{"data":{"catalog_generation":"g","historical_apps":[$rows]}}""")
+        replies += Reply("""{"data":{"catalog_generation":"g","m0":[{"catalog_id":"b1"}],"m1":[],"m2":[],"m3":[]}}""")
+        val page = newApi().getAppsPage(CatalogFilters(release = "release"), 0, forceRefresh = true)
+        assertTrue("distinct_on" !in queries.elementAt(1))
+        assertEquals(30, page.getOrThrow().apps.size)
+        assertEquals(2, requests.size)
+    }
+
+    @Test fun releaseAppsCheckLateMatchesBeforeExcludingAnApp() = runBlocking {
+        val links = (100..380).joinToString(",") { """{"bundle_id":"b$it"}""" }
+        replies += Reply("""{"data":{"catalog_generation":"g","historical_apps":[
+            {"package_name":"org.late","bundles":[$links]},
+            {"package_name":"org.miss","bundles":[{"bundle_id":"b100"}]}
+        ]}}""")
+        replies += Reply("""{"data":{"catalog_generation":"g","m0":[],"m1":[],"m2":[],"m3":[]}}""")
+        replies += Reply("""{"data":{"catalog_generation":"g","m0":[{"catalog_id":"b380"}]}}""")
+        val page = newApi().getAppsPage(CatalogFilters(release = "release"), 0, forceRefresh = true)
+        assertEquals(listOf("org.late"), page.getOrThrow().apps.map { it.name })
+        assertEquals(3, requests.size)
+    }
+
+    @Test fun latestAppsMatchCandidatesWithoutScanningTheCatalog() = runBlocking {
+        val rows = (1..60).joinToString(",") {
+            """{"package_name":"org.app$it","bundles":[{"bundle_id":"current"}]}"""
+        }
+        replies += Reply("""{"data":{"catalog_generation":"g","historical_apps":[
+            {"package_name":"org.old","bundles":[{"bundle_id":"old"}]},$rows
+        ]}}""")
+        replies += Reply("""{"data":{"catalog_generation":"g","m0":[{"catalog_id":"current"}]}}""")
+        val filters = CatalogFilters(release = "latest")
+        val reader = newApi()
+        val first = reader.getAppsPage(filters, 0, forceRefresh = true)
+        assertTrue("AppBundleMatches" in queries.elementAt(1))
+        val match = requests.elementAt(1)
+        assertEquals(JsonPrimitive(true), match.getValue("scope").jsonObject.getValue("is_latest").jsonObject["_eq"])
+        assertEquals(setOf("old", "current"), match.getValue("ids0").jsonArray.map { it.jsonPrimitive.content }.toSet())
+        assertEquals((1..30).map { "org.app$it" }, first.getOrThrow().apps.map { it.name })
+        assertEquals((31..60).map { "org.app$it" }, reader.getAppsPage(filters, 30).getOrThrow().apps.map { it.name })
+        assertEquals(2, requests.size)
+    }
+
+    @Test fun deepLatestAppsUseScopedLookup() = runBlocking {
+        fun pageOf(start: Int) = Reply("""{"data":{"catalog_generation":"g","historical_apps":[${(start until start + 100).joinToString(",") { """{"package_name":"org.app$it","bundles":[{"bundle_id":"b1","unrestricted":true}]}""" }}]}}""")
+        replies += pageOf(0)
+        replies += Reply("""{"data":{"catalog_generation":"g","bundle":[{"catalog_id":"b1"}]}}""")
+        for (start in 100..500 step 100) replies += pageOf(start)
+        val page = newApi().getAppsPage(CatalogFilters(release = "latest"), 512)
+        assertEquals(30, page.getOrThrow().apps.size)
+        assertEquals("org.app512", page.getOrThrow().apps.first().name)
+        assertTrue(queries.any { "AppScopeBundles" in it })
+    }
+
+    @Test fun scopedAppsUseIndexedBundleLookup() = runBlocking {
+        replies += appIndex(2..3)
+        replies += Reply("""{"data":{"catalog_generation":"g","bundle":[{"catalog_id":"c1"}]}}""")
+        val page = newApi().getAppsPage(CatalogFilters(release = "latest", sourceUrl = source), 0, forceRefresh = true)
+        assertTrue("AppScopeBundles" in queries.last())
+        assertEquals(listOf("com.example"), page.getOrThrow().apps.map { it.name })
+        assertTrue("distinct_on" !in queries.last())
     }
 
     @Test fun filteredAppsPageKeepsCatalogGeneration() = runBlocking {

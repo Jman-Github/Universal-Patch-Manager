@@ -18,8 +18,20 @@ import java.security.MessageDigest
 
 internal class SmallerPage(message: String) : IOException(message)
 
-internal class CatalogRequestBudget(var remaining: Int = 64, var remainingWait: Long = 42_000L) {
-    var indexPageSize = 100
+private const val CATALOG_REQUEST_LIMIT = 64
+private const val CATALOG_WAIT_LIMIT = 42_000L
+private const val CATALOG_INDEX_PAGE_SIZE = 100
+private const val CATALOG_QUALIFIED_CACHE_SIZE = 512
+
+internal class CatalogRequestBudget(var remaining: Int = CATALOG_REQUEST_LIMIT,
+    var remainingWait: Long = CATALOG_WAIT_LIMIT) {
+    var indexPageSize = CATALOG_INDEX_PAGE_SIZE
+
+    fun reset() {
+        remaining = CATALOG_REQUEST_LIMIT
+        remainingWait = CATALOG_WAIT_LIMIT
+        indexPageSize = CATALOG_INDEX_PAGE_SIZE
+    }
 }
 
 internal data class CatalogAppsPage(val apps: List<PackageNode>, val catalogGeneration: String?)
@@ -50,6 +62,16 @@ internal fun CatalogFilters.appBundleIds(app: CatalogApp): List<String> {
         .map { it.bundleId }.distinct().sorted()
 }
 
+internal fun CatalogFilters.appBundleScope() = buildJsonObject {
+    copy(query = "", packageName = "").bundleWhere(currentOnly = false)
+        .forEach { (key, value) -> put(key, value) }
+    put("metadata_status", buildJsonObject { put("_eq", "verified") })
+    put("need_patches_update", buildJsonObject { put("_eq", false) })
+    put("patcher_failure_fingerprint", buildJsonObject { put("_is_null", true) })
+}
+
+internal data class AppBundleIds(val generation: String, val ids: List<String>)
+
 /** Browse the precomputed compatibility index, never the global patch relationships. */
 internal class CatalogAppsIndex(
     private val request: suspend (String, JsonObject, Boolean, String, CatalogRequestBudget) -> APIResponse<JsonObject>,
@@ -64,13 +86,14 @@ internal class CatalogAppsIndex(
     suspend fun getApps(filters: CatalogFilters, offset: Int, force: Boolean): APIResponse<List<PackageNode>> =
         getAppsPage(filters, offset, force).transform { it.apps }
 
-    suspend fun getAppsPage(filters: CatalogFilters, offset: Int, force: Boolean): APIResponse<CatalogAppsPage> =
+    suspend fun getAppsPage(filters: CatalogFilters, offset: Int, force: Boolean,
+        cacheGeneration: String? = null): APIResponse<CatalogAppsPage> =
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 try {
                     val rows = try {
                         read(filters, offset.coerceAtLeast(0), force,
-                            if (offset > 0) pageGenerations[filters] else null)
+                            if (offset > 0) pageGenerations[filters] else null, cacheGeneration)
                     } catch (failure: Exception) {
                         if (failure is CancellationException) throw failure
                         if (offset != 0 || !failure.message.orEmpty().contains("Catalog changed", true)) throw failure
@@ -87,6 +110,34 @@ internal class CatalogAppsIndex(
                 }
             }
         }
+
+    // The registry builds one compatibility record per package. Stop at the selected
+    // record even when its version filter eliminates every bundle.
+    suspend fun exactAppBundles(filters: CatalogFilters, force: Boolean, budget: CatalogRequestBudget,
+        cacheGeneration: String?): AppBundleIds {
+        val name = filters.packageName.substringBefore('@').trim()
+        require(filters.exactPackage && name.isNotEmpty())
+        var generation: String? = null
+        var offset = 0
+        while (true) {
+            // The first page can discover a newer generation, but a cached miss from
+            // before the last Discovery refresh cannot prove this app is absent.
+            val page = indexPage(offset, generation ?: cacheGeneration, force, budget)
+            val pageSize = budget.indexPageSize
+            budget.indexPageSize = minOf(100, pageSize * 2)
+            val current = page.pageGeneration()
+            check(generation == null || generation == current) { "Catalog changed; refresh the catalog" }
+            generation = current
+            val rows = page.getValue("historical_apps").jsonArray
+            check(rows.size <= pageSize) { "Catalog returned invalid pages" }
+            for (row in rows) {
+                val app = json.decodeFromJsonElement<CatalogApp>(row)
+                if (app.packageName == name) return AppBundleIds(current, filters.appBundleIds(app))
+            }
+            if (rows.size < pageSize) return AppBundleIds(current, emptyList())
+            offset += rows.size
+        }
+    }
 
     suspend fun matchingBundles(filters: CatalogFilters, candidates: List<app.universal.patch.manager.network.dto.BundleNode>,
         expectedGeneration: String?, force: Boolean): Set<Int> = withContext(Dispatchers.IO) {
@@ -105,6 +156,8 @@ internal class CatalogAppsIndex(
                     page = indexPage(offset, generation, true, budget)
                     current = page.pageGeneration()
                 }
+                val pageSize = budget.indexPageSize
+                budget.indexPageSize = minOf(CATALOG_INDEX_PAGE_SIZE, pageSize * 2)
                 check(generation == null || current == generation) { "Catalog changed; refresh the catalog" }
                 generation = current
                 val rows = page.getValue("historical_apps").jsonArray
@@ -112,7 +165,7 @@ internal class CatalogAppsIndex(
                 rows.forEach { app ->
                     filters.appBundleIds(app).mapNotNullTo(found) { byCatalogId[it]?.id }
                 }
-                if (rows.size < budget.indexPageSize || found.size == byCatalogId.size) break
+                if (rows.size < pageSize || found.size == byCatalogId.size) break
                 offset += rows.size
             }
             found
@@ -138,21 +191,17 @@ internal class CatalogAppsIndex(
     private data class AppPage(val generation: String?, val apps: List<PackageNode>)
 
     private suspend fun read(filters: CatalogFilters, offset: Int, force: Boolean,
-        expectedGeneration: String?): AppPage {
+        expectedGeneration: String?, cacheGeneration: String? = null): AppPage {
         val budget = CatalogRequestBudget()
         var generation = expectedGeneration
         var indexOffset = 0
         val result = mutableListOf<PackageNode>()
         var skipped = 0
-        val scope = buildJsonObject {
-            filters.copy(query = "", packageName = "").bundleWhere(currentOnly = false)
-                .forEach { (key, value) -> put(key, value) }
-            put("metadata_status", buildJsonObject { put("_eq", "verified") })
-            put("need_patches_update", buildJsonObject { put("_eq", false) })
-            put("patcher_failure_fingerprint", buildJsonObject { put("_is_null", true) })
-        }
+        val scope = filters.appBundleScope()
         while (result.size < 30) {
-            val page = indexPage(indexOffset, generation, force, budget)
+            val page = indexPage(indexOffset, generation ?: cacheGeneration, force, budget)
+            val pageSize = budget.indexPageSize
+            budget.indexPageSize = minOf(CATALOG_INDEX_PAGE_SIZE, pageSize * 2)
             val current = page.pageGeneration()
             check(generation == null || current == generation) { "Catalog changed; refresh the catalog" }
             generation = current
@@ -163,8 +212,12 @@ internal class CatalogAppsIndex(
                     Candidate(app, ids, digest("$current|$scope|${ids.joinToString(",")}"))
                 }
             }
-            if (candidates.isNotEmpty() && (filters.release == "latest" ||
-                filters.sourceUrl.isNotBlank() || filters.version.isNotBlank())) {
+            // Latest is cheapest to qualify from candidate IDs for early pages. Once the
+            // qualification cache cannot cover the requested offset, one scoped lookup
+            // avoids spending the per-page request budget on every historical page.
+            val useScoped = filters.sourceUrl.isNotBlank() || filters.version.isNotBlank() ||
+                (filters.release == "latest" && offset >= CATALOG_QUALIFIED_CACHE_SIZE)
+            if (candidates.isNotEmpty() && useScoped) {
                 val ids = scopedBundleIds(scope, current, force, budget)
                 candidates.forEach { qualified[it.key] = it.ids.any(ids::contains) }
             } else qualify(candidates, scope, current, force, budget)
@@ -175,8 +228,8 @@ internal class CatalogAppsIndex(
                     appName = candidate.app.appName, iconUrl = candidate.app.iconUrl)
                 if (result.size == 30) break
             }
-            while (qualified.size > 512) qualified.remove(qualified.keys.first())
-            if (rows.size < budget.indexPageSize) break
+            while (qualified.size > CATALOG_QUALIFIED_CACHE_SIZE) qualified.remove(qualified.keys.first())
+            if (rows.size < pageSize) break
             indexOffset += rows.size
         }
         return AppPage(generation, result)
@@ -209,11 +262,25 @@ internal class CatalogAppsIndex(
         generation: String, force: Boolean, budget: CatalogRequestBudget) {
         val pending = candidates.distinctBy { it.key }.filter { it.key !in qualified }
         val prefix = "$generation|$scope|"
-        // Apps frequently share bundles. Resolve each catalog ID once rather than
-        // searching each app's compatibility relationships or all source history.
-        val chunks = pending.flatMap { it.ids }.distinct()
-            .filter { prefix + it !in bundleMatches }.chunked(70)
-        for (batch in chunks.chunked(4)) {
+        // Interleave apps so one long release history cannot occupy every batch.
+        // A positive match is final, but a miss requires checking every remaining ID.
+        val remaining = pending.associateWith { it.ids.iterator() }
+        while (true) {
+            val cursors = remaining.filterKeys { candidate ->
+                candidate.ids.none { bundleMatches[prefix + it] == true }
+            }.values
+            val next = linkedSetOf<String>()
+            while (next.size < 4 * 70 && cursors.any { it.hasNext() }) {
+                for (cursor in cursors) {
+                    if (!cursor.hasNext()) continue
+                    val id = cursor.next()
+                    if (prefix + id !in bundleMatches) next += id
+                    if (next.size == 4 * 70) break
+                }
+            }
+            if (next.isEmpty()) break
+            // Bundle IDs are unique. Adding distinct_on disables the registry's indexed SQL path.
+            val batch = next.chunked(70)
             val declarations = mutableListOf("\$scope: bundle_bool_exp!")
             val fields = mutableListOf("catalog_generation")
             val variables = buildJsonObject {
@@ -221,7 +288,7 @@ internal class CatalogAppsIndex(
                 batch.forEachIndexed { index, ids ->
                     declarations += "\$ids$index: [String!]!"
                     fields += "m$index: bundle(where: {_and: [\$scope, {catalog_id: {_in: \$ids$index}}]}, " +
-                        "limit: 70, distinct_on: [id], order_by: {id: asc}) { catalog_id }"
+                        "limit: 70, order_by: {id: asc}) { catalog_id }"
                     put("ids$index", JsonArray(ids.map(::JsonPrimitive)))
                 }
             }
@@ -266,7 +333,7 @@ internal class CatalogAppsIndex(
             query AppScopeBundles(${"$"}where: bundle_bool_exp!, ${"$"}offset: Int!) {
               catalog_generation
               bundle(where: ${"$"}where, limit: 100, offset: ${"$"}offset,
-                     distinct_on: [id], order_by: {id: asc}) { catalog_id }
+                     order_by: {id: asc}) { catalog_id }
             }
         """
         private const val INDEX_QUERY = """

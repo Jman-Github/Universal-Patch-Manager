@@ -67,6 +67,13 @@ class BundleDiscoveryStateTest {
         assertEquals(before.bundlesScroll, after.bundlesScroll)
     }
 
+    @Test fun openingAnAppRetainsTheCompatibilityVersionNotThePackageSearch() {
+        val apps = CatalogFilters(packageName = "exam@1.2", query = "music", version = "v4", release = "release")
+        val before = BundleDiscoveryState(appsTab = true, appsFilters = apps)
+        assertEquals(apps.copy(packageName = "com.example@1.2", query = "", exactPackage = true),
+            before.showBundlesForPackage("com.example").bundlesFilters)
+    }
+
     @Test fun openingAnAppSelectsItsBundlesAndKeepsTheBundleSort() {
         val before = BundleDiscoveryState(appsTab = true,
             bundlesFilters = CatalogFilters(sort = "BUNDLE_NAME_DESC"),
